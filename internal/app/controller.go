@@ -77,6 +77,7 @@ type Controller struct {
 	mu                sync.Mutex
 	state             State
 	muted             bool
+	greetingActive    bool
 	volume            int
 	session           *gemini.Session
 	resumeHandle      string
@@ -168,6 +169,7 @@ func (c *Controller) Start() {
 	}
 	c.syncLEDState()
 	go c.housekeepLoop()
+	go c.playStartupGreeting()
 }
 
 func (c *Controller) Stop() {
@@ -547,6 +549,65 @@ func (c *Controller) PlayTestChime() {
 	c.playback.PlayChime(audio.ChimeStart)
 }
 
+// playStartupGreeting speaks the configured greeting line once, shortly
+// after boot, in a throwaway Gemini session that is closed as soon as
+// the line has been spoken (see onGeminiTurnComplete). It is skipped
+// when the speaker is muted, in Bluetooth mode, or already in a
+// conversation, and it gives up quietly if the session cannot connect
+// (e.g. no API key or no network yet).
+func (c *Controller) playStartupGreeting() {
+	cfg := c.cfgMgr.Get()
+	if !cfg.Audio.GreetingEnabled {
+		return
+	}
+	text := strings.TrimSpace(cfg.Audio.GreetingText)
+	if text == "" {
+		return
+	}
+
+	// Let capture/playback settle before opening the session.
+	select {
+	case <-c.stopCh:
+		return
+	case <-time.After(1200 * time.Millisecond):
+	}
+
+	c.mu.Lock()
+	busy := c.muted || c.session != nil
+	c.mu.Unlock()
+	if busy || c.btMgr.IsActive() {
+		return
+	}
+
+	if err := c.StartConversation(); err != nil {
+		log.Printf("startup greeting skipped: %v", err)
+		return
+	}
+
+	c.mu.Lock()
+	sess := c.session
+	if sess != nil {
+		c.greetingActive = true
+		c.state = StateThinking
+		c.lastActivityAt = time.Now()
+	}
+	c.mu.Unlock()
+	if sess == nil {
+		return
+	}
+	c.syncLEDState()
+	c.broadcastStatus()
+
+	prompt := "请一字不差地说出这句开场白，不要添加任何其他内容：" + text
+	if err := sess.SendText(prompt); err != nil {
+		log.Printf("startup greeting send failed: %v", err)
+		c.mu.Lock()
+		c.greetingActive = false
+		c.mu.Unlock()
+		c.StopConversation()
+	}
+}
+
 func (c *Controller) connectSession() error {
 	cfg := c.cfgMgr.Get()
 	c.mu.Lock()
@@ -623,6 +684,7 @@ func (c *Controller) closeSession() {
 	c.mu.Lock()
 	sess := c.session
 	c.session = nil
+	c.greetingActive = false
 	c.mu.Unlock()
 	if sess != nil {
 		sess.Close()
@@ -753,8 +815,20 @@ func (c *Controller) onGeminiTurnComplete(interactionStatus string) {
 	c.activeModelIdx = -1
 	c.lastTurnDoneAt = time.Now()
 	c.lastActivityAt = time.Now()
+	// The startup greeting is a one-shot: once its turn completes, close
+	// the throwaway session and fall back to idle. If the user took over
+	// the session in the meantime (state moved to Listening via a button
+	// press), leave it alone.
+	greetingDone := c.greetingActive && (c.state == StateSpeaking || c.state == StateThinking)
+	if greetingDone {
+		c.greetingActive = false
+	}
 	c.mu.Unlock()
 	c.broadcastStatus()
+	if greetingDone {
+		log.Printf("startup greeting finished; closing greeting session")
+		c.StopConversation()
+	}
 }
 
 func (c *Controller) onGeminiSessionHandle(handle string) {

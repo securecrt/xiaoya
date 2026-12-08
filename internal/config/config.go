@@ -34,11 +34,13 @@ type GeminiConfig struct {
 }
 
 type AudioConfig struct {
-	Volume       int     `json:"volume"`
-	MicChannel   string  `json:"mic_channel"`
-	MicGain      float64 `json:"mic_gain"`
-	EchoMode     string  `json:"echo_mode"`
-	ChimeEnabled bool    `json:"chime_enabled"`
+	Volume          int     `json:"volume"`
+	MicChannel      string  `json:"mic_channel"`
+	MicGain         float64 `json:"mic_gain"`
+	EchoMode        string  `json:"echo_mode"`
+	ChimeEnabled    bool    `json:"chime_enabled"`
+	GreetingEnabled bool    `json:"greeting_enabled"`
+	GreetingText    string  `json:"greeting_text"`
 }
 
 type LEDConfig struct {
@@ -136,11 +138,13 @@ func DefaultConfig() Config {
 			SessionIdleTimeoutSec: 120,
 		},
 		Audio: AudioConfig{
-			Volume:       160,
-			MicChannel:   "avg4",
-			MicGain:      4.0,
-			EchoMode:     "guard",
-			ChimeEnabled: true,
+			Volume:          160,
+			MicChannel:      "avg4",
+			MicGain:         4.0,
+			EchoMode:        "guard",
+			ChimeEnabled:    true,
+			GreetingEnabled: true,
+			GreetingText:    "Hi，我是小雅",
 		},
 		LED: LEDConfig{
 			Brightness:       180,
@@ -209,6 +213,9 @@ func (c *Config) normalize() {
 	case "guard", "aec", "none":
 	default:
 		c.Audio.EchoMode = def.Audio.EchoMode
+	}
+	if strings.TrimSpace(c.Audio.GreetingText) == "" {
+		c.Audio.GreetingText = def.Audio.GreetingText
 	}
 
 	if c.LED.Brightness < 0 {
