@@ -80,6 +80,9 @@ type Controller struct {
 	turenStarted   bool
 	spotterStarted bool
 
+	lastWakeKeyword string
+	lastWakeAt      time.Time
+
 	micMu    sync.Mutex
 	micOwner micOwnerKind
 
@@ -1134,6 +1137,25 @@ func (c *Controller) appendTranscript(role, text string, interim bool) {
 }
 
 func (c *Controller) spotterStatus() kws.Status {
+	if c.turenWakeConfigured() {
+		// Report the stock engine's state in the spotter's shape so
+		// the admin UI badge works for either engine. Ready means
+		// "armed": the subscription loop is running and re-connects
+		// on its own (it drops while a conversation owns the mic).
+		st := kws.Status{
+			Enabled:   c.cfgMgr.Get().WakeWord.Enabled,
+			Available: true,
+			Running:   c.turenStarted,
+			Ready:     c.turenStarted && c.cfgMgr.Get().WakeWord.Enabled,
+		}
+		c.mu.Lock()
+		st.LastKeyword = c.lastWakeKeyword
+		if !c.lastWakeAt.IsZero() {
+			st.LastTriggeredAt = c.lastWakeAt.Format("15:04:05")
+		}
+		c.mu.Unlock()
+		return st
+	}
 	if c.spotter != nil {
 		return c.spotter.Status()
 	}
@@ -1142,6 +1164,10 @@ func (c *Controller) spotterStatus() kws.Status {
 
 func (c *Controller) onWakeWord(keyword string) {
 	log.Printf("wake word triggered: %q", keyword)
+	c.mu.Lock()
+	c.lastWakeKeyword = keyword
+	c.lastWakeAt = time.Now()
+	c.mu.Unlock()
 	c.broadcast("wake", map[string]any{"keyword": keyword})
 	c.mu.Lock()
 	canStart := c.state == StateIdle && !c.muted && !c.btMgr.IsActive()

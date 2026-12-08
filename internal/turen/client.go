@@ -22,6 +22,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"sync/atomic"
 	"time"
 )
 
@@ -45,7 +46,14 @@ type Client struct {
 	Addr    string // empty means DefaultAddr
 	OnWake  func()
 	OnEvent func(typ int) // optional observer, called for every event
+
+	connected atomic.Bool
 }
+
+// Connected reports whether the event subscription is live right
+// now. It drops during conversations (turenproc is stopped then)
+// and whenever the engine is down.
+func (c *Client) Connected() bool { return c.connected.Load() }
 
 // Run maintains the subscription until stopCh closes.
 func (c *Client) Run(stopCh <-chan struct{}) {
@@ -75,12 +83,14 @@ func (c *Client) session(addr string, stopCh <-chan struct{}) error {
 		return fmt.Errorf("connect %s: %w", addr, err)
 	}
 	defer conn.Close()
+	defer c.connected.Store(false)
 
 	hdr := make([]byte, headerLen)
 	copy(hdr, ClientName)
 	if _, err := conn.Write(hdr); err != nil {
 		return fmt.Errorf("send header: %w", err)
 	}
+	c.connected.Store(true)
 	log.Printf("turen: subscribed to event channel %s as %q", addr, ClientName)
 
 	lenbuf := make([]byte, 4)
