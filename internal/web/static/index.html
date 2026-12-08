@@ -300,6 +300,11 @@
         <input id="greetingEnabled" type="checkbox" />
       </div>
       <div><label>问候语内容</label><input id="greetingText" type="text" /></div>
+      <div class="switch-row">
+        <span>唤醒应答 (唤醒后先回一句)</span>
+        <input id="wakeAckEnabled" type="checkbox" />
+      </div>
+      <div><label>唤醒应答内容</label><input id="wakeAckText" type="text" /></div>
     </div>
 
     <!-- Offline Wake Word -->
@@ -568,6 +573,8 @@ function populateForm(s) {
   document.getElementById('chimeEnabled').checked = !!a.chime_enabled;
   document.getElementById('greetingEnabled').checked = !!a.greeting_enabled;
   document.getElementById('greetingText').value = a.greeting_text || '';
+  document.getElementById('wakeAckEnabled').checked = !!a.wake_ack_enabled;
+  document.getElementById('wakeAckText').value = a.wake_ack_text || '';
 
   const l = s.config.led;
   document.getElementById('ledBrightness').value = l.brightness;
@@ -609,7 +616,9 @@ async function saveConfig() {
       echo_mode: document.getElementById('echoMode').value,
       chime_enabled: document.getElementById('chimeEnabled').checked,
       greeting_enabled: document.getElementById('greetingEnabled').checked,
-      greeting_text: document.getElementById('greetingText').value.trim()
+      greeting_text: document.getElementById('greetingText').value.trim(),
+      wake_ack_enabled: document.getElementById('wakeAckEnabled').checked,
+      wake_ack_text: document.getElementById('wakeAckText').value.trim()
     },
     led: {
       brightness: parseInt(document.getElementById('ledBrightness').value, 10) || 180,

@@ -41,6 +41,8 @@ type AudioConfig struct {
 	ChimeEnabled    bool    `json:"chime_enabled"`
 	GreetingEnabled bool    `json:"greeting_enabled"`
 	GreetingText    string  `json:"greeting_text"`
+	WakeAckEnabled  bool    `json:"wake_ack_enabled"`
+	WakeAckText     string  `json:"wake_ack_text"`
 }
 
 type LEDConfig struct {
@@ -145,6 +147,8 @@ func DefaultConfig() Config {
 			ChimeEnabled:    true,
 			GreetingEnabled: true,
 			GreetingText:    "Hi，我是小雅",
+			WakeAckEnabled:  true,
+			WakeAckText:     "我在",
 		},
 		LED: LEDConfig{
 			Brightness:       180,
@@ -216,6 +220,9 @@ func (c *Config) normalize() {
 	}
 	if strings.TrimSpace(c.Audio.GreetingText) == "" {
 		c.Audio.GreetingText = def.Audio.GreetingText
+	}
+	if strings.TrimSpace(c.Audio.WakeAckText) == "" {
+		c.Audio.WakeAckText = def.Audio.WakeAckText
 	}
 
 	if c.LED.Brightness < 0 {

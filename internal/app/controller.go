@@ -1058,8 +1058,46 @@ func (c *Controller) onWakeWord(keyword string) {
 		go func() {
 			if err := c.StartConversation(); err != nil {
 				log.Printf("warn: wake start conversation: %v", err)
+				return
 			}
+			c.playWakeAck()
 		}()
+	}
+}
+
+// playWakeAck makes the assistant answer a wake-word activation with a
+// short spoken acknowledgement (default "我在") before the user starts
+// talking, so the exchange feels like calling out to a person. It runs
+// inside the session the wake word just opened and leaves the session
+// running: once the line is spoken the normal turn flow returns to
+// listening. Failures are logged only — the conversation itself is
+// unaffected.
+func (c *Controller) playWakeAck() {
+	cfg := c.cfgMgr.Get()
+	if !cfg.Audio.WakeAckEnabled {
+		return
+	}
+	text := strings.TrimSpace(cfg.Audio.WakeAckText)
+	if text == "" {
+		return
+	}
+
+	c.mu.Lock()
+	sess := c.session
+	if sess != nil {
+		c.state = StateThinking
+		c.lastActivityAt = time.Now()
+	}
+	c.mu.Unlock()
+	if sess == nil {
+		return
+	}
+	c.syncLEDState()
+	c.broadcastStatus()
+
+	prompt := "请一字不差地说出这句话，不要添加任何其他内容：" + text
+	if err := sess.SendText(prompt); err != nil {
+		log.Printf("wake ack send failed: %v", err)
 	}
 }
 
