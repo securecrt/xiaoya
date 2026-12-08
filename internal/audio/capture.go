@@ -46,9 +46,9 @@ type Capture struct {
 	lastMicRMS   float64
 	lastRefRMS   float64
 	running      bool
-	stopCh       chan struct{}
-	doneCh       chan struct{}
-	once         sync.Once
+	runMu        sync.Mutex
+	genStop      chan struct{}
+	genDone      chan struct{}
 }
 
 func NewCapture(settings CaptureSettings, isPlayingFn func() bool, onFrame func(Frame)) *Capture {
@@ -59,8 +59,6 @@ func NewCapture(settings CaptureSettings, isPlayingFn func() bool, onFrame func(
 		dcMic:       NewDCBlocker(0.995),
 		dcRef:       NewDCBlocker(0.995),
 		aec:         NewNLMS(128, 0.25, 1e-4),
-		stopCh:      make(chan struct{}),
-		doneCh:      make(chan struct{}),
 	}
 }
 
@@ -76,35 +74,54 @@ func (c *Capture) Telemetry() (micRMS, refRMS float64, chRMS [8]float64, running
 	return c.lastMicRMS, c.lastRefRMS, c.lastChRMS, c.running
 }
 
+// Start launches the capture loop. It is idempotent and the Capture can
+// be started again after Stop — the mic handover between turenproc and
+// the app depends on that.
 func (c *Capture) Start() {
-	go c.loop()
+	c.runMu.Lock()
+	if c.genStop != nil {
+		c.runMu.Unlock()
+		return
+	}
+	stopCh := make(chan struct{})
+	doneCh := make(chan struct{})
+	c.genStop, c.genDone = stopCh, doneCh
+	c.runMu.Unlock()
+	go c.loop(stopCh, doneCh)
 }
 
+// Stop ends the current capture generation and waits for its loop to
+// exit, releasing the ALSA device. Safe to call when not started.
 func (c *Capture) Stop() {
-	c.once.Do(func() {
-		close(c.stopCh)
-	})
-	<-c.doneCh
+	c.runMu.Lock()
+	stopCh, doneCh := c.genStop, c.genDone
+	c.genStop, c.genDone = nil, nil
+	c.runMu.Unlock()
+	if stopCh == nil {
+		return
+	}
+	close(stopCh)
+	<-doneCh
 }
 
-func (c *Capture) loop() {
-	defer close(c.doneCh)
+func (c *Capture) loop(stopCh chan struct{}, doneCh chan struct{}) {
+	defer close(doneCh)
 	for {
 		select {
-		case <-c.stopCh:
+		case <-stopCh:
 			return
 		default:
 		}
-		_ = c.runOnce()
+		_ = c.runOnce(stopCh)
 		select {
-		case <-c.stopCh:
+		case <-stopCh:
 			return
 		case <-time.After(1 * time.Second):
 		}
 	}
 }
 
-func (c *Capture) runOnce() error {
+func (c *Capture) runOnce(stopCh chan struct{}) error {
 	cmd := executil.Command("arecord", "-D", "hw:0,3", "-f", "S32_LE", "-r", "48000", "-c", "8", "-t", "raw")
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -135,7 +152,7 @@ func (c *Capture) runOnce() error {
 	defer close(doneWatcher)
 	go func() {
 		select {
-		case <-c.stopCh:
+		case <-stopCh:
 			if cmd.Process != nil {
 				_ = cmd.Process.Kill()
 			}
