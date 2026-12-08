@@ -43,6 +43,13 @@
       background: var(--card2); border: 1px solid var(--border);
     }
     .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(330px, 1fr)); gap: 14px; }
+    .tabs { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 14px; }
+    .tab-btn { padding: 8px 18px; border-radius: 999px; font-size: 0.9rem; }
+    .tab-btn.active { background: linear-gradient(135deg, #0ea5e9, #2563eb); border-color: transparent; color: #fff; }
+    .tab-panel { display: none; }
+    .tab-panel.active { display: grid; grid-template-columns: repeat(auto-fit, minmax(330px, 1fr)); gap: 14px; }
+    #panel-chat.active { grid-template-columns: minmax(300px, 1fr) 2fr; }
+    @media (max-width: 760px) { #panel-chat.active { grid-template-columns: 1fr; } }
     .card {
       background: var(--card); border: 1px solid var(--border); border-radius: 14px;
       padding: 16px; box-shadow: 0 8px 24px rgba(0,0,0,0.22);
@@ -134,7 +141,16 @@
 
   <div id="errBanner" class="err-banner"></div>
 
-  <div class="grid">
+  <div class="tabs">
+    <button class="tab-btn active" onclick="switchTab('chat', this)">对话</button>
+    <button class="tab-btn" onclick="switchTab('gemini', this)">Gemini 配置</button>
+    <button class="tab-btn" onclick="switchTab('hardware', this)">硬件与唤醒</button>
+    <button class="tab-btn" onclick="switchTab('system', this)">系统</button>
+    <span style="flex:1"></span>
+    <button class="primary" style="padding:10px 22px;font-size:0.95rem;" onclick="saveConfig()">保存全部配置</button>
+  </div>
+
+  <div class="tab-panel active" id="panel-chat">
     <!-- Quick Controls -->
     <div class="card">
       <h2>快捷控制</h2>
@@ -169,6 +185,9 @@
       </form>
     </div>
 
+  </div>
+
+  <div class="tab-panel" id="panel-gemini">
     <!-- Gemini Configuration -->
     <div class="card">
       <h2>Gemini Live 配置</h2>
@@ -230,6 +249,9 @@
       </div>
     </div>
 
+  </div>
+
+  <div class="tab-panel" id="panel-hardware">
     <!-- Audio & LED Config -->
     <div class="card">
       <h2>音频阵列 & RGB 灯环</h2>
@@ -345,6 +367,9 @@
       <div class="kv" style="margin-top:8px;"><span>最近唤醒</span><span id="kwsLastWake">暂无</span></div>
     </div>
 
+  </div>
+
+  <div class="tab-panel" id="panel-system">
     <!-- Save & System Telemetry -->
     <div class="card full" style="display:flex;flex-wrap:wrap;gap:16px;align-items:center;justify-content:space-between;">
       <div style="flex:1;min-width:260px;">
@@ -352,9 +377,6 @@
         <div class="kv"><span>/data 闪存可用</span><span id="sysDisk">--</span></div>
         <div class="kv"><span>Wi-Fi 状态</span><span id="sysWifi">--</span></div>
         <div class="kv"><span>运行时间 / 负载 / 蓝牙</span><span id="sysMisc">--</span></div>
-      </div>
-      <div style="display:flex;gap:10px;align-items:center;">
-        <button class="primary" style="padding:12px 24px;font-size:0.95rem;" onclick="saveConfig()">保存全部配置</button>
       </div>
     </div>
   </div>
@@ -513,6 +535,11 @@ function updateSystem(sys, bt, kws) {
       ? `${kws.last_keyword} (${kws.last_triggered_at || ''})`
       : (kws.last_error ? kws.last_error : '暂无');
   }
+}
+
+function switchTab(name, btn) {
+  document.querySelectorAll('.tab-panel').forEach(p => p.classList.toggle('active', p.id === 'panel-' + name));
+  document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b === btn));
 }
 
 function setKwsPreset(val) {
