@@ -318,12 +318,12 @@
         <input id="kwsEnabled" type="checkbox" />
       </div>
       <label>唤醒引擎</label>
-      <select id="kwsSource">
+      <select id="kwsSource" onchange="applyWakeSourceUI()">
         <option value="turen">原厂 turen (推荐, 低占用)</option>
         <option value="kws">内置 KWS (sherpa-onnx, 以下参数仅此模式生效)</option>
       </select>
       <label>唤醒词拼音配置 (每行一条: 声母 韵母 @显示名)</label>
-      <div class="presets" style="margin-top:4px;">
+      <div class="presets" id="kwsPresets" style="margin-top:4px;">
         <span class="preset-pill" onclick="setKwsPreset('x iǎo y ǎ x iǎo y ǎ @小雅小雅\nx iáo y ǎ x iáo y ǎ @小雅小雅')">小雅小雅</span>
         <span class="preset-pill" onclick="setKwsPreset('x iǎo y ǎ x iǎo y ǎ @小雅小雅\nx iáo y ǎ x iáo y ǎ @小雅小雅\nn ǐ h ǎo x iǎo y ǎ @你好小雅')">小雅小雅 + 你好小雅</span>
       </div>
@@ -519,6 +519,19 @@ function setKwsPreset(val) {
   document.getElementById('kwsKeywords').value = val;
 }
 
+// The keyword/threshold/score/thread settings only apply to the
+// built-in KWS engine; the stock turen engine has its own fixed
+// wake word (晓雅晓雅) and tuning, so grey those fields out.
+function applyWakeSourceUI() {
+  const turen = document.getElementById('kwsSource').value !== 'kws';
+  for (const id of ['kwsKeywords', 'kwsThreshold', 'kwsScore', 'kwsThreads']) {
+    document.getElementById(id).disabled = turen;
+  }
+  const p = document.getElementById('kwsPresets');
+  p.style.opacity = turen ? '0.4' : '';
+  p.style.pointerEvents = turen ? 'none' : '';
+}
+
 function renderTranscripts(list) {
   const box = document.getElementById('chatBox');
   if (!list || list.length === 0) {
@@ -595,6 +608,7 @@ function populateForm(s) {
   const k = s.config.wake_word || {};
   document.getElementById('kwsEnabled').checked = k.enabled !== false;
   document.getElementById('kwsSource').value = k.source || 'turen';
+  applyWakeSourceUI();
   document.getElementById('kwsKeywords').value = k.keywords || 'x iǎo y ǎ x iǎo y ǎ @小雅小雅\nx iáo y ǎ x iáo y ǎ @小雅小雅';
   document.getElementById('kwsThreshold').value = k.threshold || 0.25;
   document.getElementById('kwsScore').value = k.score || 1.5;
