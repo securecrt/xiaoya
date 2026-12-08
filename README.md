@@ -160,6 +160,9 @@
   - [x] 逆向原厂 turen 唤醒事件协议并改为默认引擎（30200 事件订阅 + 麦克风分时交接），`sherpa-onnx` 降为备选
 - [ ] **Phase 4 — 工具调用与智能家居联动**
   - 通过 Gemini Function Calling / MCP 接入 Home Assistant、闹钟提醒与局域网设备控制
+- [ ] **Phase 5 — 多助手分流（小雅小雅 / 魔镜魔镜 / 贾维斯）**
+  - 三唤醒词分流：本地命令层、Gemini 对话与数字管家、Muse 代理（Gadget SDK），设计见 [`docs/voice-assistants.md`](docs/voice-assistants.md)
+  - 汽水音乐服务（NUC Docker）已完成第一阶段，见 [`sodam-svc/`](sodam-svc/)
 
 ---
 
