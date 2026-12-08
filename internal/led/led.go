@@ -1,0 +1,426 @@
+// Package led controls the 12-LED SN3236 RGB ring and 4 monochrome status LEDs via sysfs.
+package led
+
+import (
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"xiaoya-ai/internal/config"
+)
+
+const (
+	defaultSysfsDir = "/sys/class/leds"
+	numRingLEDs     = 12
+)
+
+type State string
+
+const (
+	StateIdle       State = "idle"
+	StateConnecting State = "connecting"
+	StateListening  State = "listening"
+	StateThinking   State = "thinking"
+	StateSpeaking   State = "speaking"
+	StateMuted      State = "muted"
+	StateBluetooth  State = "bluetooth"
+	StateError      State = "error"
+)
+
+type Controller struct {
+	mu          sync.Mutex
+	sysfsDir    string
+	available   bool
+	cfg         config.LEDConfig
+	state       State
+	audioLevel  float64
+	volLevel    int
+	volUntil    time.Time
+	demoUntil   time.Time
+	errorUntil  time.Time
+	lastRing    [numRingLEDs][3]uint8
+	lastGlobal  uint8
+	lastStatus  map[string]uint8
+	cacheInit   bool
+	stopCh      chan struct{}
+	doneCh      chan struct{}
+	nowFunc     func() time.Time
+}
+
+// New creates an LED controller. If sysfsPath is empty, /sys/class/leds is used.
+func New(sysfsPath string, cfg config.LEDConfig) *Controller {
+	if sysfsPath == "" {
+		sysfsPath = defaultSysfsDir
+	}
+	_, err := os.Stat(filepath.Join(sysfsPath, "rgb_global", "brightness"))
+	if err == nil {
+		// Suppress kernel KERN_INFO printk spam ([LED]sn3xxx_led_set) on serial console.
+		_ = os.WriteFile("/proc/sys/kernel/printk", []byte("3 4 1 3\n"), 0o644)
+	}
+	c := &Controller{
+		sysfsDir:   sysfsPath,
+		available:  err == nil,
+		cfg:        cfg,
+		state:      StateIdle,
+		lastStatus: make(map[string]uint8),
+		stopCh:     make(chan struct{}),
+		doneCh:     make(chan struct{}),
+		nowFunc:    time.Now,
+	}
+	return c
+}
+
+// Start begins the 20 FPS LED animation loop.
+func (c *Controller) Start() {
+	go c.loop()
+}
+
+// Stop stops the animation loop and turns off all LEDs.
+func (c *Controller) Stop() {
+	select {
+	case <-c.stopCh:
+		return
+	default:
+		close(c.stopCh)
+	}
+	<-c.doneCh
+	c.TurnOff()
+}
+
+func (c *Controller) UpdateConfig(cfg config.LEDConfig) {
+	c.mu.Lock()
+	c.cfg = cfg
+	c.mu.Unlock()
+}
+
+func (c *Controller) SetState(st State) {
+	c.mu.Lock()
+	c.state = st
+	c.mu.Unlock()
+}
+
+func (c *Controller) SetAudioLevel(level float64) {
+	if level < 0 {
+		level = 0
+	} else if level > 1 {
+		level = 1
+	}
+	c.mu.Lock()
+	c.audioLevel = level
+	c.mu.Unlock()
+}
+
+// ShowVolumeOverlay displays a 12-LED volume bar for 1.5 seconds.
+func (c *Controller) ShowVolumeOverlay(vol int) {
+	c.mu.Lock()
+	c.volLevel = vol
+	c.volUntil = c.nowFunc().Add(1500 * time.Millisecond)
+	c.mu.Unlock()
+}
+
+// TriggerError flashes an error ring pattern for 2 seconds.
+func (c *Controller) TriggerError() {
+	c.mu.Lock()
+	c.errorUntil = c.nowFunc().Add(2 * time.Second)
+	c.mu.Unlock()
+}
+
+// RunDemo triggers a 2.5-second rainbow rotation demo overlay.
+func (c *Controller) RunDemo() {
+	c.mu.Lock()
+	c.demoUntil = c.nowFunc().Add(2500 * time.Millisecond)
+	c.mu.Unlock()
+}
+
+// TurnOff forces all RGB and status LEDs off immediately.
+func (c *Controller) TurnOff() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.available {
+		return
+	}
+	var zeros [numRingLEDs][3]uint8
+	c.applyFrameLocked(zeros, 0, map[string]uint8{
+		"net-led":    0,
+		"remote-led": 0,
+		"sys-led":    0,
+		"xmla-led":   0,
+	})
+}
+
+func (c *Controller) loop() {
+	defer close(c.doneCh)
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	start := c.nowFunc()
+
+	for {
+		select {
+		case <-c.stopCh:
+			return
+		case now := <-ticker.C:
+			c.renderFrame(now, now.Sub(start).Seconds())
+		}
+	}
+}
+
+func (c *Controller) renderFrame(now time.Time, elapsed float64) {
+	c.mu.Lock()
+	cfg := c.cfg
+	st := c.state
+	audioLvl := c.audioLevel
+	volLvl := c.volLevel
+	showVol := now.Before(c.volUntil)
+	showDemo := now.Before(c.demoUntil)
+	showErr := now.Before(c.errorUntil)
+	c.mu.Unlock()
+
+	if !c.available {
+		return
+	}
+
+	var ring [numRingLEDs][3]uint8
+	global := uint8(clampInt(cfg.Brightness, 0, 255))
+	inNight := isNightWindow(now, cfg.NightModeEnabled, cfg.NightStart, cfg.NightEnd)
+	if inNight && !showVol && !showDemo {
+		global = uint8(clampInt(cfg.NightBrightness, 0, 255))
+	}
+
+	status := map[string]uint8{
+		"net-led":    0,
+		"remote-led": 0,
+		"sys-led":    0,
+		"xmla-led":   0,
+	}
+
+	switch {
+	case showDemo:
+		if global < 80 {
+			global = 180
+		}
+		for i := 0; i < numRingLEDs; i++ {
+			hue := math.Mod(elapsed*180+float64(i)*30, 360)
+			r, g, b := hsvToRGB(hue, 1.0, 1.0)
+			ring[i] = [3]uint8{r, g, b}
+		}
+		status["sys-led"] = 255
+	case showVol:
+		if global < 40 {
+			global = 120
+		}
+		lit := (volLvl*numRingLEDs + 127) / 255
+		if volLvl > 0 && lit == 0 {
+			lit = 1
+		}
+		for i := 0; i < numRingLEDs; i++ {
+			if i < lit {
+				if i >= 9 {
+					ring[i] = [3]uint8{255, 140, 0}
+				} else {
+					ring[i] = [3]uint8{0, 220, 255}
+				}
+			}
+		}
+	case showErr || st == StateError:
+		pulse := 0.25 + 0.75*math.Abs(math.Sin(elapsed*8))
+		val := uint8(255 * pulse)
+		for i := 0; i < numRingLEDs; i++ {
+			ring[i] = [3]uint8{val, uint8(float64(val) * 0.2), 0}
+		}
+		status["remote-led"] = 255
+	case st == StateMuted:
+		for i := 0; i < numRingLEDs; i++ {
+			ring[i] = [3]uint8{220, 15, 15}
+		}
+		status["remote-led"] = 255
+	case st == StateBluetooth:
+		for i := 0; i < numRingLEDs; i++ {
+			ring[i] = [3]uint8{90, 60, 255}
+		}
+		status["net-led"] = 255
+	case st == StateConnecting:
+		head := int(elapsed*16) % numRingLEDs
+		for i := 0; i < numRingLEDs; i++ {
+			d := (head - i + numRingLEDs) % numRingLEDs
+			if d == 0 {
+				ring[i] = [3]uint8{0, 220, 255}
+			} else if d == 1 {
+				ring[i] = [3]uint8{0, 110, 140}
+			} else if d == 2 {
+				ring[i] = [3]uint8{0, 40, 60}
+			}
+		}
+		status["net-led"] = 180
+	case st == StateListening:
+		baseR, baseG, baseB := parseHexColor(cfg.ListeningColor, 0, 220, 255)
+		breath := 0.35 + 0.65*(0.5+0.5*math.Sin(elapsed*3.2))
+		boost := math.Min(1.0, breath+audioLvl*0.4)
+		for i := 0; i < numRingLEDs; i++ {
+			ring[i] = scaleRGB(baseR, baseG, baseB, boost)
+		}
+		status["sys-led"] = 180
+	case st == StateThinking:
+		baseR, baseG, baseB := parseHexColor(cfg.ThinkingColor, 32, 120, 255)
+		head := math.Mod(elapsed*14, numRingLEDs)
+		for i := 0; i < numRingLEDs; i++ {
+			dist := math.Mod(head-float64(i)+numRingLEDs, numRingLEDs)
+			fade := math.Max(0.06, 1.0-dist/5.0)
+			if dist > 5.0 {
+				fade = 0.06
+			}
+			ring[i] = scaleRGB(baseR, baseG, baseB, fade)
+		}
+		status["xmla-led"] = 180
+	case st == StateSpeaking:
+		baseR, baseG, baseB := parseHexColor(cfg.SpeakingColor, 0, 235, 110)
+		wave := 0.35 + 0.20*math.Sin(elapsed*5.0) + 0.45*audioLvl
+		if wave > 1.0 {
+			wave = 1.0
+		}
+		for i := 0; i < numRingLEDs; i++ {
+			ripple := 0.85 + 0.15*math.Sin(elapsed*6.0+float64(i)*0.52)
+			ring[i] = scaleRGB(baseR, baseG, baseB, wave*ripple)
+		}
+		status["sys-led"] = 255
+	default: // StateIdle
+		if cfg.IdleGlow && global > 0 {
+			baseR, baseG, baseB := parseHexColor(cfg.IdleColor, 16, 40, 56)
+			for i := 0; i < numRingLEDs; i++ {
+				ring[i] = [3]uint8{baseR, baseG, baseB}
+			}
+		} else {
+			global = 0
+		}
+	}
+
+	c.mu.Lock()
+	c.applyFrameLocked(ring, global, status)
+	c.mu.Unlock()
+}
+
+func (c *Controller) applyFrameLocked(ring [numRingLEDs][3]uint8, global uint8, status map[string]uint8) {
+	if !c.cacheInit || c.lastGlobal != global {
+		c.writeValue("rgb_global", global)
+		c.lastGlobal = global
+	}
+	for i := 0; i < numRingLEDs; i++ {
+		if !c.cacheInit || c.lastRing[i] != ring[i] {
+			prefix := fmt.Sprintf("rgb%02d", i)
+			if !c.cacheInit || c.lastRing[i][0] != ring[i][0] {
+				c.writeValue(prefix+"_red", ring[i][0])
+			}
+			if !c.cacheInit || c.lastRing[i][1] != ring[i][1] {
+				c.writeValue(prefix+"_green", ring[i][1])
+			}
+			if !c.cacheInit || c.lastRing[i][2] != ring[i][2] {
+				c.writeValue(prefix+"_blue", ring[i][2])
+			}
+			c.lastRing[i] = ring[i]
+		}
+	}
+	for name, val := range status {
+		if prev, ok := c.lastStatus[name]; !c.cacheInit || !ok || prev != val {
+			c.writeValue(name, val)
+			c.lastStatus[name] = val
+		}
+	}
+	c.cacheInit = true
+}
+
+func (c *Controller) writeValue(ledName string, val uint8) {
+	p := filepath.Join(c.sysfsDir, ledName, "brightness")
+	_ = os.WriteFile(p, []byte(strconv.Itoa(int(val))+"\n"), 0o644)
+}
+
+func isNightWindow(now time.Time, enabled bool, startStr, endStr string) bool {
+	if !enabled {
+		return false
+	}
+	startMin, ok1 := parseHHMM(startStr)
+	endMin, ok2 := parseHHMM(endStr)
+	if !ok1 || !ok2 || startMin == endMin {
+		return false
+	}
+	cur := now.Hour()*60 + now.Minute()
+	if startMin < endMin {
+		return cur >= startMin && cur < endMin
+	}
+	// Overnight wrap (e.g. 23:00 -> 07:00)
+	return cur >= startMin || cur < endMin
+}
+
+func parseHHMM(s string) (int, bool) {
+	parts := strings.Split(strings.TrimSpace(s), ":")
+	if len(parts) != 2 {
+		return 0, false
+	}
+	h, err1 := strconv.Atoi(parts[0])
+	m, err2 := strconv.Atoi(parts[1])
+	if err1 != nil || err2 != nil || h < 0 || h > 23 || m < 0 || m > 59 {
+		return 0, false
+	}
+	return h*60 + m, true
+}
+
+func parseHexColor(s string, dr, dg, db uint8) (uint8, uint8, uint8) {
+	if len(s) != 7 || s[0] != '#' {
+		return dr, dg, db
+	}
+	r, err1 := strconv.ParseUint(s[1:3], 16, 8)
+	g, err2 := strconv.ParseUint(s[3:5], 16, 8)
+	b, err3 := strconv.ParseUint(s[5:7], 16, 8)
+	if err1 != nil || err2 != nil || err3 != nil {
+		return dr, dg, db
+	}
+	return uint8(r), uint8(g), uint8(b)
+}
+
+func scaleRGB(r, g, b uint8, factor float64) [3]uint8 {
+	if factor < 0 {
+		factor = 0
+	} else if factor > 1 {
+		factor = 1
+	}
+	return [3]uint8{
+		uint8(math.Round(float64(r) * factor)),
+		uint8(math.Round(float64(g) * factor)),
+		uint8(math.Round(float64(b) * factor)),
+	}
+}
+
+func hsvToRGB(h, s, v float64) (uint8, uint8, uint8) {
+	c := v * s
+	x := c * (1 - math.Abs(math.Mod(h/60.0, 2)-1))
+	m := v - c
+	var r, g, b float64
+	switch {
+	case h < 60:
+		r, g, b = c, x, 0
+	case h < 120:
+		r, g, b = x, c, 0
+	case h < 180:
+		r, g, b = 0, c, x
+	case h < 240:
+		r, g, b = 0, x, c
+	case h < 300:
+		r, g, b = x, 0, c
+	default:
+		r, g, b = c, 0, x
+	}
+	return uint8((r + m) * 255), uint8((g + m) * 255), uint8((b + m) * 255)
+}
+
+func clampInt(v, lo, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}

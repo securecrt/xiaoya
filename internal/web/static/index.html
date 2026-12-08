@@ -1,0 +1,665 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>晓雅 Mini · Gemini Live 控制台</title>
+  <style>
+    :root {
+      --bg: #0b101b;
+      --card: #131b2c;
+      --card2: #19243a;
+      --border: #253451;
+      --text: #e6edf7;
+      --muted: #8b9cb8;
+      --accent: #00d2ff;
+      --green: #10d876;
+      --amber: #f59e0b;
+      --red: #ef4444;
+      --purple: #7c5cff;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: radial-gradient(circle at top right, #14223d, var(--bg) 55%);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .wrap { max-width: 1120px; margin: 0 auto; padding: 18px 16px 40px; }
+    header {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 12px; margin-bottom: 16px; padding-bottom: 14px; border-bottom: 1px solid var(--border);
+    }
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .ring-dot {
+      width: 16px; height: 16px; border-radius: 50%; background: var(--accent);
+      box-shadow: 0 0 12px var(--accent); transition: all 0.25s;
+    }
+    .brand h1 { margin: 0; font-size: 1.25rem; font-weight: 700; }
+    .brand small { color: var(--muted); display: block; font-size: 0.78rem; }
+    .badge {
+      padding: 5px 12px; border-radius: 999px; font-size: 0.82rem; font-weight: 600;
+      background: var(--card2); border: 1px solid var(--border);
+    }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(330px, 1fr)); gap: 14px; }
+    .card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 14px;
+      padding: 16px; box-shadow: 0 8px 24px rgba(0,0,0,0.22);
+    }
+    .card.full { grid-column: 1 / -1; }
+    .card h2 {
+      margin: 0 0 12px; font-size: 0.98rem; color: #cfe0ff;
+      display: flex; align-items: center; justify-content: space-between;
+    }
+    .btn-row { display: flex; flex-wrap: wrap; gap: 8px; }
+    button {
+      border: 1px solid var(--border); background: var(--card2); color: var(--text);
+      padding: 8px 14px; border-radius: 9px; font-size: 0.88rem; font-weight: 600;
+      cursor: pointer; transition: 0.15s;
+    }
+    button:hover { border-color: var(--accent); transform: translateY(-1px); }
+    button.primary { background: linear-gradient(135deg, #0ea5e9, #2563eb); border-color: transparent; }
+    button.danger { background: rgba(239,68,68,0.16); border-color: rgba(239,68,68,0.45); color: #fecaca; }
+    button.active { background: rgba(124,92,255,0.25); border-color: var(--purple); color: #ddd6fe; }
+    button.sm { padding: 5px 10px; font-size: 0.8rem; }
+    label { display: block; font-size: 0.8rem; color: var(--muted); margin: 10px 0 4px; }
+    input[type="text"], input[type="password"], input[type="number"], input[type="time"], select, textarea {
+      width: 100%; background: #0d1424; color: var(--text); border: 1px solid var(--border);
+      border-radius: 8px; padding: 8px 10px; font-size: 0.88rem; outline: none;
+    }
+    input:focus, select:focus, textarea:focus { border-color: var(--accent); }
+    textarea { min-height: 86px; resize: vertical; font-family: inherit; }
+    .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .row3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+    .switch-row {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 8px 0; border-bottom: 1px dashed rgba(255,255,255,0.06); font-size: 0.86rem;
+    }
+    .presets { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+    .preset-pill {
+      padding: 5px 10px; border-radius: 999px; font-size: 0.8rem;
+      background: #0f172a; border: 1px solid var(--border); cursor: pointer;
+    }
+    .preset-pill.selected { border-color: var(--accent); background: rgba(0,210,255,0.14); color: #7ce8ff; }
+    .meter-wrap { margin-top: 10px; }
+    .meter-bar { height: 8px; background: #0a0f1c; border-radius: 99px; overflow: hidden; border: 1px solid var(--border); }
+    .meter-fill { height: 100%; width: 0%; background: linear-gradient(90deg, var(--accent), var(--green)); transition: width 0.12s; }
+    .ch-grid { display: grid; grid-template-columns: repeat(8, 1fr); gap: 6px; margin-top: 10px; align-items: end; height: 76px; }
+    .ch-col { display: flex; flex-direction: column; align-items: center; height: 100%; justify-content: flex-end; }
+    .ch-bar-bg { width: 100%; height: 48px; background: #0a0f1c; border: 1px solid var(--border); border-radius: 5px; display: flex; align-items: flex-end; overflow: hidden; }
+    .ch-bar { width: 100%; background: var(--accent); height: 0%; transition: height 0.18s; }
+    .ch-bar.dead { background: #475569; }
+    .ch-bar.loop { background: var(--purple); }
+    .ch-lbl { font-size: 0.68rem; color: var(--muted); margin-top: 3px; }
+    .chat-box {
+      height: 250px; overflow-y: auto; background: #0b1120; border: 1px solid var(--border);
+      border-radius: 10px; padding: 10px; display: flex; flex-direction: column; gap: 8px;
+    }
+    .msg { padding: 8px 11px; border-radius: 10px; max-width: 88%; font-size: 0.88rem; }
+    .msg.user { align-self: flex-end; background: #1d3557; border: 1px solid #2b4c7e; }
+    .msg.model { align-self: flex-start; background: #162238; border: 1px solid var(--border); }
+    .msg .meta { font-size: 0.7rem; color: var(--muted); margin-bottom: 2px; }
+    .speak-row { display: flex; gap: 8px; margin-top: 10px; }
+    .speak-row input { flex: 1; }
+    .kv { display: flex; justify-content: space-between; font-size: 0.84rem; padding: 4px 0; border-bottom: 1px solid rgba(255,255,255,0.04); }
+    .kv span:first-child { color: var(--muted); }
+    .err-banner {
+      display: none; margin-bottom: 12px; padding: 10px 14px; border-radius: 10px;
+      background: rgba(239,68,68,0.14); border: 1px solid rgba(239,68,68,0.45); color: #fecaca; font-size: 0.86rem;
+    }
+    .toast {
+      position: fixed; bottom: 18px; right: 18px; background: #10b981; color: #052e16;
+      padding: 8px 14px; border-radius: 9px; font-weight: 700; font-size: 0.85rem;
+      opacity: 0; pointer-events: none; transition: opacity 0.2s;
+    }
+    .toast.show { opacity: 1; }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand">
+      <div id="stateDot" class="ring-dot"></div>
+      <div>
+        <h1>晓雅 Mini · Gemini Live AI 音箱</h1>
+        <small id="subInfo">Amlogic A113X · 4麦阵列 + 硬件回采</small>
+      </div>
+    </div>
+    <div style="display:flex;align-items:center;gap:8px;">
+      <span id="stateBadge" class="badge">待机</span>
+      <span id="geminiBadge" class="badge">未连接</span>
+    </div>
+  </header>
+
+  <div id="errBanner" class="err-banner"></div>
+
+  <div class="grid">
+    <!-- Quick Controls -->
+    <div class="card">
+      <h2>快捷控制</h2>
+      <div class="btn-row">
+        <button id="btnStart" class="primary" onclick="postJSON('/api/action/start')">开始对话 / 打断</button>
+        <button onclick="postJSON('/api/action/stop')">结束对话</button>
+        <button id="btnMute" onclick="postJSON('/api/action/mute', {})">静音开关</button>
+        <button id="btnBT" onclick="toggleBT()">蓝牙音箱</button>
+        <button class="sm" onclick="postJSON('/api/led/demo')">灯环演示</button>
+        <button class="sm" onclick="postJSON('/api/audio/chime')">提示音测试</button>
+      </div>
+      <div class="meter-wrap">
+        <div class="kv"><span>麦克风拾音电平</span><span id="micPct">0%</span></div>
+        <div class="meter-bar"><div id="micFill" class="meter-fill"></div></div>
+        <div class="kv" style="margin-top:8px;"><span>扬声器播报电平</span><span id="spkPct">0%</span></div>
+        <div class="meter-bar"><div id="spkFill" class="meter-fill" style="background:linear-gradient(90deg,#10d876,#38bdf8)"></div></div>
+      </div>
+      <label>硬件主音量 (amixer Master: <span id="volVal">160</span> / 255)</label>
+      <input id="volSlider" type="range" min="0" max="255" value="160" oninput="onVolSlide(this.value)" onchange="sendVol(this.value)" style="width:100%" />
+    </div>
+
+    <!-- Live Transcript & Text Speak -->
+    <div class="card">
+      <h2>
+        <span>实时对话转写</span>
+        <button class="sm" onclick="postJSON('/api/action/clear')">清空记录</button>
+      </h2>
+      <div id="chatBox" class="chat-box"></div>
+      <form class="speak-row" onsubmit="sendSpeak(event)">
+        <input id="speakInput" type="text" placeholder="输入文字让 Gemini 语音播报或问答..." />
+        <button type="submit" class="primary">发送播报</button>
+      </form>
+    </div>
+
+    <!-- Gemini Configuration -->
+    <div class="card">
+      <h2>Gemini Live 配置</h2>
+      <label>人设预设</label>
+      <div id="presetList" class="presets"></div>
+
+      <label>Gemini API Key <small id="keyHint" style="color:#7ce8ff"></small></label>
+      <input id="apiKey" type="password" placeholder="AIza... (留空或保持掩码则不修改)" />
+
+      <div class="row2">
+        <div>
+          <label>模型 (Model)</label>
+          <select id="model">
+            <option value="gemini-3.8-live">gemini-3.8-live (推荐低延迟)</option>
+            <option value="gemini-3.8-live-extended-thinking">gemini-3.8-live-extended-thinking (深度思考)</option>
+            <option value="gemini-2.5-flash-native-audio-latest">gemini-2.5-flash-native-audio-latest (免费层支持联网搜索)</option>
+            <option value="gemini-4-live">gemini-4-live (预览版)</option>
+          </select>
+        </div>
+        <div>
+          <label>音色 (Voice)</label>
+          <select id="voice"></select>
+        </div>
+      </div>
+
+      <div class="row2">
+        <div>
+          <label>API Base URL (可反代)</label>
+          <input id="apiBaseUrl" type="text" placeholder="wss://generativelanguage.googleapis.com" />
+        </div>
+        <div>
+          <label>代理 Proxy (可选 http/socks5)</label>
+          <input id="proxyUrl" type="text" placeholder="如 socks5://10.0.0.2:1080" />
+        </div>
+      </div>
+
+      <label>系统提示词 (人设)</label>
+      <textarea id="systemPrompt"></textarea>
+
+      <div class="row2">
+        <div>
+          <label>会话空闲超时 (秒)</label>
+          <input id="idleTimeout" type="number" min="15" max="3600" />
+        </div>
+        <div>
+          <label>思考深度 (Extended Thinking)</label>
+          <select id="thinkingLevel">
+            <option value="minimal">minimal</option>
+            <option value="low">low</option>
+            <option value="medium">medium</option>
+            <option value="high">high</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="switch-row">
+        <span>启用 Google Search 实时联网搜索 <small style="color:var(--muted)">(注: 3.8-live 免费层不含搜索配额，2.5-native-audio 支持)</small></span>
+        <input id="googleSearch" type="checkbox" />
+      </div>
+    </div>
+
+    <!-- Audio & LED Config -->
+    <div class="card">
+      <h2>音频阵列 & RGB 灯环</h2>
+      <div class="row3">
+        <div>
+          <label>麦克风通道</label>
+          <select id="micChannel">
+            <option value="avg4">4麦均值 (CH0..3)</option>
+            <option value="ch0">仅 CH0</option>
+            <option value="ch1">仅 CH1</option>
+            <option value="ch2">仅 CH2</option>
+            <option value="ch3">仅 CH3</option>
+          </select>
+        </div>
+        <div>
+          <label>麦增益 (1~16x)</label>
+          <input id="micGain" type="number" step="0.5" min="1" max="16" />
+        </div>
+        <div>
+          <label>回声处理模式</label>
+          <select id="echoMode">
+            <option value="guard">硬件回采防啸叫 (推荐)</option>
+            <option value="aec">NLMS 自适应消回声</option>
+            <option value="none">关闭 (调试用)</option>
+          </select>
+        </div>
+      </div>
+
+      <label>8 通道实时电平 (hw:0,3: CH0-3 硅麦 · CH4-5 悬空 · CH6-7 回采)</label>
+      <div id="chGrid" class="ch-grid"></div>
+
+      <div class="row2" style="margin-top:8px;">
+        <div>
+          <label>灯环亮度 (0~255)</label>
+          <input id="ledBrightness" type="number" min="0" max="255" />
+        </div>
+        <div>
+          <label>夜间亮度 (0=关灯)</label>
+          <input id="nightBrightness" type="number" min="0" max="255" />
+        </div>
+      </div>
+
+      <div class="row3">
+        <div><label>聆听灯色</label><input id="listeningColor" type="text" /></div>
+        <div><label>思考灯色</label><input id="thinkingColor" type="text" /></div>
+        <div><label>说话灯色</label><input id="speakingColor" type="text" /></div>
+      </div>
+
+      <div class="row2">
+        <div><label>夜间开始</label><input id="nightStart" type="time" /></div>
+        <div><label>夜间结束</label><input id="nightEnd" type="time" /></div>
+      </div>
+
+      <div class="switch-row">
+        <span>待机微光 (Idle Glow)</span>
+        <input id="idleGlow" type="checkbox" />
+      </div>
+      <div class="switch-row">
+        <span>夜间自动降亮/关灯</span>
+        <input id="nightModeEnabled" type="checkbox" />
+      </div>
+      <div class="switch-row">
+        <span>按键 / 对话提示音</span>
+        <input id="chimeEnabled" type="checkbox" />
+      </div>
+    </div>
+
+    <!-- Offline Wake Word -->
+    <div class="card">
+      <h2>
+        <span>离线语音唤醒 (小雅小雅)</span>
+        <span id="kwsBadge" class="badge" style="font-size:0.75rem;padding:3px 9px;">检测中</span>
+      </h2>
+      <div class="switch-row">
+        <span>启用本地离线唤醒 (待机时监听)</span>
+        <input id="kwsEnabled" type="checkbox" />
+      </div>
+      <label>唤醒词拼音配置 (每行一条: 声母 韵母 @显示名)</label>
+      <div class="presets" style="margin-top:4px;">
+        <span class="preset-pill" onclick="setKwsPreset('x iǎo y ǎ x iǎo y ǎ @小雅小雅\nx iáo y ǎ x iáo y ǎ @小雅小雅')">小雅小雅</span>
+        <span class="preset-pill" onclick="setKwsPreset('x iǎo y ǎ x iǎo y ǎ @小雅小雅\nx iáo y ǎ x iáo y ǎ @小雅小雅\nn ǐ h ǎo x iǎo y ǎ @你好小雅')">小雅小雅 + 你好小雅</span>
+      </div>
+      <textarea id="kwsKeywords" style="min-height:62px;font-family:monospace;font-size:0.82rem;"></textarea>
+      <div class="row3">
+        <div>
+          <label>触发阈值 (0.05~0.95)</label>
+          <input id="kwsThreshold" type="number" step="0.05" min="0.05" max="0.95" />
+        </div>
+        <div>
+          <label>奖励分 (Score)</label>
+          <input id="kwsScore" type="number" step="0.1" min="0.1" max="5.0" />
+        </div>
+        <div>
+          <label>CPU 线程 (1~4)</label>
+          <input id="kwsThreads" type="number" min="1" max="4" />
+        </div>
+      </div>
+      <div class="kv" style="margin-top:8px;"><span>最近唤醒</span><span id="kwsLastWake">暂无</span></div>
+    </div>
+
+    <!-- Save & System Telemetry -->
+    <div class="card full" style="display:flex;flex-wrap:wrap;gap:16px;align-items:center;justify-content:space-between;">
+      <div style="flex:1;min-width:260px;">
+        <div class="kv"><span>内存 (DDR3 224MB)</span><span id="sysMem">--</span></div>
+        <div class="kv"><span>/data 闪存可用</span><span id="sysDisk">--</span></div>
+        <div class="kv"><span>Wi-Fi 状态</span><span id="sysWifi">--</span></div>
+        <div class="kv"><span>运行时间 / 负载 / 蓝牙</span><span id="sysMisc">--</span></div>
+      </div>
+      <div style="display:flex;gap:10px;align-items:center;">
+        <button class="primary" style="padding:12px 24px;font-size:0.95rem;" onclick="saveConfig()">保存全部配置</button>
+      </div>
+    </div>
+  </div>
+</div>
+<div id="toast" class="toast">已保存</div>
+
+<script>
+const STATE_MAP = {
+  idle: ['待机', '#64748b'],
+  connecting: ['连接中...', '#00d2ff'],
+  listening: ['聆听中', '#00dcff'],
+  thinking: ['思考中', '#3b82f6'],
+  speaking: ['播报中', '#10d876'],
+  muted: ['已禁麦', '#ef4444'],
+  bluetooth: ['蓝牙音箱模式', '#8b5cf6']
+};
+
+let currentSnap = null;
+let formLoaded = false;
+
+function initChannels() {
+  const g = document.getElementById('chGrid');
+  g.innerHTML = '';
+  for (let i = 0; i < 8; i++) {
+    const cls = (i === 4 || i === 5) ? 'ch-bar dead' : (i >= 6 ? 'ch-bar loop' : 'ch-bar');
+    g.innerHTML += `<div class="ch-col"><div class="ch-bar-bg"><div id="chBar${i}" class="${cls}"></div></div><div class="ch-lbl">CH${i}</div></div>`;
+  }
+}
+
+function toast(msg, isErr = false) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.style.background = isErr ? '#ef4444' : '#10b981';
+  el.style.color = isErr ? '#fff' : '#052e16';
+  el.classList.add('show');
+  setTimeout(() => el.classList.remove('show'), 2200);
+}
+
+async function postJSON(url, body) {
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: body !== undefined ? JSON.stringify(body) : '{}'
+    });
+    const data = await res.json();
+    if (!res.ok || data.ok === false) {
+      toast(data.error || '请求失败', true);
+    } else {
+      toast('操作成功');
+    }
+  } catch (e) {
+    toast('网络错误: ' + e.message, true);
+  }
+}
+
+function onVolSlide(v) {
+  document.getElementById('volVal').textContent = v;
+}
+function sendVol(v) {
+  postJSON('/api/volume', {volume: parseInt(v, 10)});
+}
+function toggleBT() {
+  const next = !(currentSnap && currentSnap.bluetooth_active);
+  postJSON('/api/bluetooth', {enabled: next});
+}
+function sendSpeak(e) {
+  e.preventDefault();
+  const inp = document.getElementById('speakInput');
+  const text = inp.value.trim();
+  if (!text) return;
+  inp.value = '';
+  postJSON('/api/action/speak', {text});
+}
+
+function applySnapshot(s) {
+  currentSnap = s;
+  updateStateUI(s.state, s.gemini_connected, s.muted, s.bluetooth_active, s.last_error);
+  if (document.activeElement !== document.getElementById('volSlider')) {
+    document.getElementById('volSlider').value = s.volume;
+    document.getElementById('volVal').textContent = s.volume;
+  }
+  updateMeters(s.mic_level, s.speaker_level, s.channel_rms);
+  updateSystem(s.system, s.bluetooth, s.wake_word);
+  renderTranscripts(s.transcripts || []);
+
+  if (!formLoaded && s.config) {
+    formLoaded = true;
+    populateForm(s);
+  }
+}
+
+function updateStateUI(st, connected, muted, bt, lastErr) {
+  const [label, color] = STATE_MAP[st] || [st, '#64748b'];
+  document.getElementById('stateBadge').textContent = label;
+  const dot = document.getElementById('stateDot');
+  dot.style.background = color;
+  dot.style.boxShadow = '0 0 12px ' + color;
+
+  const gb = document.getElementById('geminiBadge');
+  gb.textContent = connected ? 'Gemini 已连接' : 'Gemini 待机';
+  gb.style.borderColor = connected ? '#10d876' : '#253451';
+
+  document.getElementById('btnMute').classList.toggle('danger', !!muted);
+  document.getElementById('btnBT').classList.toggle('active', !!bt);
+
+  const errEl = document.getElementById('errBanner');
+  if (lastErr) {
+    errEl.style.display = 'block';
+    errEl.textContent = '提示: ' + lastErr;
+  } else {
+    errEl.style.display = 'none';
+  }
+}
+
+function updateMeters(mic, spk, ch) {
+  const mp = Math.round((mic || 0) * 100);
+  const sp = Math.round((spk || 0) * 100);
+  document.getElementById('micPct').textContent = mp + '%';
+  document.getElementById('micFill').style.width = mp + '%';
+  document.getElementById('spkPct').textContent = sp + '%';
+  document.getElementById('spkFill').style.width = sp + '%';
+  if (ch && ch.length === 8) {
+    for (let i = 0; i < 8; i++) {
+      const h = Math.min(100, Math.round(Math.log10(Math.max(1, ch[i])) / 4.2 * 100));
+      const bar = document.getElementById('chBar' + i);
+      if (bar) bar.style.height = h + '%';
+    }
+  }
+}
+
+function updateSystem(sys, bt, kws) {
+  if (sys) {
+    document.getElementById('sysMem').textContent = `${sys.mem_used_mb} / ${sys.mem_total_mb} MB (可用 ${sys.mem_avail_mb} MB)`;
+    document.getElementById('sysDisk').textContent = `剩余 ${sys.disk_free_mb} / ${sys.disk_total_mb} MB`;
+    document.getElementById('sysWifi').textContent = `${sys.wifi_ssid || '-'} (${sys.wifi_ip || '-'}, ${sys.wifi_signal_dbm || 0} dBm)`;
+    const btTxt = bt && bt.a2dp_active ? 'A2DP 开启' : (bt && bt.server_running ? '待机' : '关闭');
+    document.getElementById('sysMisc').textContent = `${Math.floor((sys.uptime_sec||0)/60)} 分钟 · 负载 ${sys.load_avg || '-'} · 蓝牙 ${btTxt}`;
+  }
+  if (kws) {
+    const kb = document.getElementById('kwsBadge');
+    if (!kws.available) {
+      kb.textContent = '未安装模型';
+      kb.style.borderColor = '#f59e0b';
+    } else if (!kws.enabled) {
+      kb.textContent = '已关闭';
+      kb.style.borderColor = '#64748b';
+    } else if (kws.ready) {
+      kb.textContent = '监听中';
+      kb.style.borderColor = '#10d876';
+    } else {
+      kb.textContent = kws.running ? '加载中...' : '异常';
+      kb.style.borderColor = '#ef4444';
+    }
+    document.getElementById('kwsLastWake').textContent = kws.last_keyword
+      ? `${kws.last_keyword} (${kws.last_triggered_at || ''})`
+      : (kws.last_error ? kws.last_error : '暂无');
+  }
+}
+
+function setKwsPreset(val) {
+  document.getElementById('kwsKeywords').value = val;
+}
+
+function renderTranscripts(list) {
+  const box = document.getElementById('chatBox');
+  if (!list || list.length === 0) {
+    box.innerHTML = '<div style="color:#64748b;text-align:center;margin-top:80px;font-size:0.85rem;">按音箱电源键或点击「开始对话」，即可开始实时语音交流</div>';
+    return;
+  }
+  box.innerHTML = list.map(item => `
+    <div class="msg ${item.role === 'user' ? 'user' : 'model'}">
+      <div class="meta">${item.role === 'user' ? '你' : '小雅'} · ${item.timestamp || ''}${item.interim ? ' (识别中)' : ''}</div>
+      <div>${escapeHtml(item.text)}</div>
+    </div>
+  `).join('');
+  box.scrollTop = box.scrollHeight;
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function populateForm(s) {
+  const voiceSel = document.getElementById('voice');
+  voiceSel.innerHTML = (s.voices || []).map(v => `<option value="${v}">${v}</option>`).join('');
+
+  const pList = document.getElementById('presetList');
+  pList.innerHTML = '';
+  (s.presets || []).forEach(p => {
+    const pill = document.createElement('span');
+    pill.className = 'preset-pill' + (s.config.gemini.preset_id === p.id ? ' selected' : '');
+    pill.textContent = p.name;
+    pill.title = p.description;
+    pill.onclick = () => {
+      document.querySelectorAll('.preset-pill').forEach(el => el.classList.remove('selected'));
+      pill.classList.add('selected');
+      document.getElementById('systemPrompt').value = p.system_prompt;
+      document.getElementById('voice').value = p.voice;
+      currentSnap.config.gemini.preset_id = p.id;
+    };
+    pList.appendChild(pill);
+  });
+
+  const g = s.config.gemini;
+  document.getElementById('keyHint').textContent = g.api_key ? `(已配置: ${g.api_key})` : '(未配置)';
+  document.getElementById('apiKey').value = '';
+  document.getElementById('model').value = g.model;
+  document.getElementById('voice').value = g.voice;
+  document.getElementById('apiBaseUrl').value = g.api_base_url;
+  document.getElementById('proxyUrl').value = g.proxy_url || '';
+  document.getElementById('systemPrompt').value = g.system_prompt;
+  document.getElementById('idleTimeout').value = g.session_idle_timeout_sec;
+  document.getElementById('thinkingLevel').value = g.thinking_level || 'low';
+  document.getElementById('googleSearch').checked = !!g.google_search;
+
+  const a = s.config.audio;
+  document.getElementById('micChannel').value = a.mic_channel;
+  document.getElementById('micGain').value = a.mic_gain;
+  document.getElementById('echoMode').value = a.echo_mode;
+  document.getElementById('chimeEnabled').checked = !!a.chime_enabled;
+
+  const l = s.config.led;
+  document.getElementById('ledBrightness').value = l.brightness;
+  document.getElementById('nightBrightness').value = l.night_brightness;
+  document.getElementById('listeningColor').value = l.listening_color;
+  document.getElementById('thinkingColor').value = l.thinking_color;
+  document.getElementById('speakingColor').value = l.speaking_color;
+  document.getElementById('nightStart').value = l.night_start;
+  document.getElementById('nightEnd').value = l.night_end;
+  document.getElementById('idleGlow').checked = !!l.idle_glow;
+  document.getElementById('nightModeEnabled').checked = !!l.night_mode_enabled;
+
+  const k = s.config.wake_word || {};
+  document.getElementById('kwsEnabled').checked = k.enabled !== false;
+  document.getElementById('kwsKeywords').value = k.keywords || 'x iǎo y ǎ x iǎo y ǎ @小雅小雅\nx iáo y ǎ x iáo y ǎ @小雅小雅';
+  document.getElementById('kwsThreshold').value = k.threshold || 0.25;
+  document.getElementById('kwsScore').value = k.score || 1.5;
+  document.getElementById('kwsThreads').value = k.threads || 2;
+}
+
+async function saveConfig() {
+  const payload = {
+    gemini: {
+      api_key: document.getElementById('apiKey').value.trim(),
+      api_base_url: document.getElementById('apiBaseUrl').value.trim(),
+      proxy_url: document.getElementById('proxyUrl').value.trim(),
+      model: document.getElementById('model').value,
+      voice: document.getElementById('voice').value,
+      system_prompt: document.getElementById('systemPrompt').value,
+      preset_id: currentSnap ? currentSnap.config.gemini.preset_id : 'xiaoya',
+      google_search: document.getElementById('googleSearch').checked,
+      thinking_level: document.getElementById('thinkingLevel').value,
+      session_idle_timeout_sec: parseInt(document.getElementById('idleTimeout').value, 10) || 120
+    },
+    audio: {
+      volume: parseInt(document.getElementById('volSlider').value, 10),
+      mic_channel: document.getElementById('micChannel').value,
+      mic_gain: parseFloat(document.getElementById('micGain').value) || 4.0,
+      echo_mode: document.getElementById('echoMode').value,
+      chime_enabled: document.getElementById('chimeEnabled').checked
+    },
+    led: {
+      brightness: parseInt(document.getElementById('ledBrightness').value, 10) || 180,
+      idle_glow: document.getElementById('idleGlow').checked,
+      idle_color: currentSnap ? currentSnap.config.led.idle_color : '#102838',
+      listening_color: document.getElementById('listeningColor').value.trim(),
+      thinking_color: document.getElementById('thinkingColor').value.trim(),
+      speaking_color: document.getElementById('speakingColor').value.trim(),
+      night_mode_enabled: document.getElementById('nightModeEnabled').checked,
+      night_start: document.getElementById('nightStart').value,
+      night_end: document.getElementById('nightEnd').value,
+      night_brightness: parseInt(document.getElementById('nightBrightness').value, 10) || 0
+    },
+    wake_word: {
+      enabled: document.getElementById('kwsEnabled').checked,
+      keywords: document.getElementById('kwsKeywords').value.trim(),
+      threshold: parseFloat(document.getElementById('kwsThreshold').value) || 0.25,
+      score: parseFloat(document.getElementById('kwsScore').value) || 1.5,
+      threads: parseInt(document.getElementById('kwsThreads').value, 10) || 2
+    }
+  };
+  const res = await fetch('/api/config', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(payload)
+  });
+  const data = await res.json();
+  if (!res.ok || !data.ok) {
+    toast(data.error || '保存失败', true);
+    return;
+  }
+  document.getElementById('keyHint').textContent = data.config.gemini.api_key ? `(已配置: ${data.config.gemini.api_key})` : '(未配置)';
+  document.getElementById('apiKey').value = '';
+  toast('配置已保存并生效');
+}
+
+function startSSE() {
+  const es = new EventSource('/api/events');
+  es.addEventListener('status', e => applySnapshot(JSON.parse(e.data)));
+  es.addEventListener('transcripts', e => renderTranscripts(JSON.parse(e.data)));
+  es.addEventListener('meters', e => {
+    const m = JSON.parse(e.data);
+    updateMeters(m.mic_level, m.speaker_level, m.channel_rms);
+    if (currentSnap) {
+      updateStateUI(m.state, currentSnap.gemini_connected, currentSnap.muted, currentSnap.bluetooth_active, currentSnap.last_error);
+    }
+  });
+  es.addEventListener('system', e => {
+    const d = JSON.parse(e.data);
+    updateSystem(d.system, d.bluetooth, d.wake_word);
+  });
+  es.addEventListener('wake', e => {
+    const d = JSON.parse(e.data);
+    toast('语音唤醒: ' + (d.keyword || '小雅小雅'));
+  });
+}
+
+initChannels();
+fetch('/api/status').then(r => r.json()).then(applySnapshot).finally(startSSE);
+</script>
+</body>
+</html>

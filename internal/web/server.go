@@ -1,0 +1,282 @@
+// Package web serves the embedded management UI and REST/SSE APIs.
+package web
+
+import (
+	"embed"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"net/http"
+	"strings"
+
+	"xiaoya-ai/internal/app"
+	"xiaoya-ai/internal/config"
+)
+
+//go:embed static/*
+var staticFiles embed.FS
+
+type Server struct {
+	ctrl   *app.Controller
+	cfgMgr *config.Manager
+	mux    *http.ServeMux
+}
+
+func NewServer(ctrl *app.Controller, cfgMgr *config.Manager) *Server {
+	s := &Server{
+		ctrl:   ctrl,
+		cfgMgr: cfgMgr,
+		mux:    http.NewServeMux(),
+	}
+	s.routes()
+	return s
+}
+
+func (s *Server) Handler() http.Handler {
+	return s.mux
+}
+
+func (s *Server) routes() {
+	sub, _ := fs.Sub(staticFiles, "static")
+	fileServer := http.FileServer(http.FS(sub))
+	s.mux.Handle("/", fileServer)
+
+	s.mux.HandleFunc("/api/status", s.handleStatus)
+	s.mux.HandleFunc("/api/events", s.handleEvents)
+	s.mux.HandleFunc("/api/config", s.handleConfig)
+	s.mux.HandleFunc("/api/action/start", s.handleStart)
+	s.mux.HandleFunc("/api/action/stop", s.handleStop)
+	s.mux.HandleFunc("/api/action/mute", s.handleMute)
+	s.mux.HandleFunc("/api/action/speak", s.handleSpeak)
+	s.mux.HandleFunc("/api/action/clear", s.handleClear)
+	s.mux.HandleFunc("/api/volume", s.handleVolume)
+	s.mux.HandleFunc("/api/bluetooth", s.handleBluetooth)
+	s.mux.HandleFunc("/api/led/demo", s.handleLEDDemo)
+	s.mux.HandleFunc("/api/audio/chime", s.handleChime)
+}
+
+func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	writeJSON(w, http.StatusOK, s.ctrl.Snapshot())
+}
+
+func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeError(w, http.StatusInternalServerError, "streaming unsupported")
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+
+	ch := s.ctrl.Subscribe()
+	defer s.ctrl.Unsubscribe(ch)
+
+	// Send initial full snapshot.
+	if b, err := json.Marshal(s.ctrl.Snapshot()); err == nil {
+		_, _ = fmt.Fprintf(w, "event: status\ndata: %s\n\n", b)
+		flusher.Flush()
+	}
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case ev := <-ch:
+			b, err := json.Marshal(ev.Data)
+			if err != nil {
+				continue
+			}
+			_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.Type, b)
+			flusher.Flush()
+		}
+	}
+}
+
+func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var incoming config.Config
+	if err := json.NewDecoder(r.Body).Decode(&incoming); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+		return
+	}
+
+	oldCfg := s.cfgMgr.Get()
+	newCfg, err := s.cfgMgr.Update(func(c *config.Config) {
+		key := strings.TrimSpace(incoming.Gemini.APIKey)
+		// Preserve existing API key when the UI sends back the masked sentinel or empty placeholder.
+		if key != "" && key != "***" && !strings.Contains(key, "...") {
+			c.Gemini.APIKey = key
+		} else if incoming.Gemini.APIKey == "__CLEAR__" {
+			c.Gemini.APIKey = ""
+		}
+		c.Gemini.APIBaseURL = incoming.Gemini.APIBaseURL
+		c.Gemini.ProxyURL = incoming.Gemini.ProxyURL
+		c.Gemini.Model = incoming.Gemini.Model
+		c.Gemini.Voice = incoming.Gemini.Voice
+		c.Gemini.SystemPrompt = incoming.Gemini.SystemPrompt
+		c.Gemini.PresetID = incoming.Gemini.PresetID
+		c.Gemini.GoogleSearch = incoming.Gemini.GoogleSearch
+		c.Gemini.ThinkingLevel = incoming.Gemini.ThinkingLevel
+		c.Gemini.SessionIdleTimeoutSec = incoming.Gemini.SessionIdleTimeoutSec
+
+		c.Audio = incoming.Audio
+		c.LED = incoming.LED
+		c.WakeWord = incoming.WakeWord
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	s.ctrl.ApplyConfig(oldCfg, newCfg)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":     true,
+		"config": newCfg.Masked(),
+	})
+}
+
+func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if err := s.ctrl.StartConversation(); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleStop(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	s.ctrl.StopConversation()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleMute(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req struct {
+		Muted *bool `json:"muted"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	if req.Muted != nil {
+		s.ctrl.SetMute(*req.Muted)
+	} else {
+		s.ctrl.ToggleMute()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleSpeak(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req struct {
+		Text string `json:"text"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	if err := s.ctrl.SpeakText(req.Text); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleClear(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	s.ctrl.ClearHistory()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleVolume(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req struct {
+		Volume int `json:"volume"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	vol, err := s.ctrl.SetVolume(req.Volume, true)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "volume": vol})
+}
+
+func (s *Server) handleBluetooth(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	if err := s.ctrl.SetBluetooth(req.Enabled); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "enabled": req.Enabled})
+}
+
+func (s *Server) handleLEDDemo(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	s.ctrl.TriggerLEDDemo()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleChime(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	s.ctrl.PlayTestChime()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, code int, msg string) {
+	writeJSON(w, code, map[string]any{"ok": false, "error": msg})
+}

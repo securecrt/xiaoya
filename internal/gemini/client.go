@@ -1,0 +1,364 @@
+package gemini
+
+import (
+	"context"
+	"crypto/tls"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"golang.org/x/net/proxy"
+
+	"xiaoya-ai/internal/certs"
+)
+
+const defaultWSBase = "wss://generativelanguage.googleapis.com"
+const liveWSPath = "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+
+type ClientConfig struct {
+	APIKey        string
+	BaseURL       string
+	ProxyURL      string
+	Model         string
+	Voice         string
+	SystemPrompt  string
+	GoogleSearch  bool
+	ThinkingLevel string
+	ResumeHandle  string
+}
+
+type Callbacks struct {
+	OnAudio           func(pcm24k []byte)
+	OnInputTranscript func(text string, interim bool)
+	OnOutputTranscript func(text string)
+	OnInterrupted     func()
+	OnTurnComplete    func(interactionStatus string)
+	OnSessionHandle   func(handle string)
+	OnGoAway          func(timeLeft string)
+	OnDisconnect      func(err error)
+}
+
+type Session struct {
+	conn      *websocket.Conn
+	writeMu   sync.Mutex
+	audioCh   chan []byte
+	closeOnce sync.Once
+	closedCh  chan struct{}
+	cb        Callbacks
+}
+
+// Connect dials the Gemini Live WebSocket endpoint, performs the Setup handshake,
+// and starts the background message receive loop.
+func Connect(ctx context.Context, cfg ClientConfig, cb Callbacks) (*Session, error) {
+	if strings.TrimSpace(cfg.APIKey) == "" {
+		return nil, errors.New("gemini api_key is not configured")
+	}
+	wsURL, err := buildWSURL(cfg.BaseURL, cfg.APIKey)
+	if err != nil {
+		return nil, err
+	}
+
+	dialer, err := buildDialer(cfg.ProxyURL)
+	if err != nil {
+		return nil, err
+	}
+
+	conn, resp, err := dialer.DialContext(ctx, wsURL, nil)
+	if err != nil {
+		if resp != nil {
+			return nil, fmt.Errorf("websocket dial failed (HTTP %d): %w", resp.StatusCode, err)
+		}
+		return nil, fmt.Errorf("websocket dial failed: %w", err)
+	}
+
+	s := &Session{
+		conn:     conn,
+		audioCh:  make(chan []byte, 32),
+		closedCh: make(chan struct{}),
+		cb:       cb,
+	}
+
+	setupMsg := BuildSetupMessage(SetupOptions{
+		Model:         cfg.Model,
+		Voice:         cfg.Voice,
+		SystemPrompt:  cfg.SystemPrompt,
+		GoogleSearch:  cfg.GoogleSearch,
+		ThinkingLevel: cfg.ThinkingLevel,
+		ResumeHandle:  cfg.ResumeHandle,
+	})
+	if err := s.writeJSON(setupMsg); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("send setup: %w", err)
+	}
+
+	// Wait for setupComplete before returning the active session.
+	_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
+	for {
+		_, data, err := conn.ReadMessage()
+		if err != nil {
+			_ = conn.Close()
+			return nil, fmt.Errorf("wait setupComplete: %w", err)
+		}
+		var msg ServerMessage
+		if err := json.Unmarshal(data, &msg); err != nil {
+			continue
+		}
+		if msg.SetupComplete != nil {
+			break
+		}
+	}
+	_ = conn.SetReadDeadline(time.Time{})
+
+	go s.writeLoop()
+	go s.readLoop()
+	return s, nil
+}
+
+func (s *Session) SendAudio(pcm16k []byte) error {
+	if len(pcm16k) == 0 {
+		return nil
+	}
+	select {
+	case <-s.closedCh:
+		return errors.New("session closed")
+	default:
+	}
+	cp := make([]byte, len(pcm16k))
+	copy(cp, pcm16k)
+	select {
+	case s.audioCh <- cp:
+	default:
+		// Drop oldest queued frame so audio capture never blocks on slow sockets.
+		select {
+		case <-s.audioCh:
+		default:
+		}
+		select {
+		case s.audioCh <- cp:
+		default:
+		}
+	}
+	return nil
+}
+
+func (s *Session) SendText(text string) error {
+	if strings.TrimSpace(text) == "" {
+		return nil
+	}
+	return s.writeJSON(BuildTextMessage(text))
+}
+
+func (s *Session) SendAudioStreamEnd() error {
+	return s.writeJSON(BuildAudioEndMessage())
+}
+
+func (s *Session) Close() {
+	s.closeOnce.Do(func() {
+		close(s.closedCh)
+		s.writeMu.Lock()
+		_ = s.conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(500*time.Millisecond))
+		s.writeMu.Unlock()
+		_ = s.conn.Close()
+	})
+}
+
+func (s *Session) writeJSON(v any) error {
+	select {
+	case <-s.closedCh:
+		return errors.New("session closed")
+	default:
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	_ = s.conn.SetWriteDeadline(time.Now().Add(8 * time.Second))
+	return s.conn.WriteJSON(v)
+}
+
+func (s *Session) writeLoop() {
+	pingTicker := time.NewTicker(20 * time.Second)
+	defer pingTicker.Stop()
+
+	for {
+		select {
+		case <-s.closedCh:
+			return
+		case pcm := <-s.audioCh:
+			if err := s.writeJSON(BuildAudioMessage(pcm)); err != nil {
+				return
+			}
+		case <-pingTicker.C:
+			s.writeMu.Lock()
+			err := s.conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(5*time.Second))
+			s.writeMu.Unlock()
+			if err != nil {
+				return
+			}
+		}
+	}
+}
+
+func (s *Session) readLoop() {
+	var disconnectErr error
+	defer func() {
+		s.closeOnce.Do(func() {
+			close(s.closedCh)
+			_ = s.conn.Close()
+		})
+		if s.cb.OnDisconnect != nil {
+			s.cb.OnDisconnect(disconnectErr)
+		}
+	}()
+
+	for {
+		_, data, err := s.conn.ReadMessage()
+		if err != nil {
+			select {
+			case <-s.closedCh:
+				return
+			default:
+				disconnectErr = err
+				return
+			}
+		}
+
+		var msg ServerMessage
+		if err := json.Unmarshal(data, &msg); err != nil {
+			continue
+		}
+
+		if msg.SessionResumptionUpdate != nil && msg.SessionResumptionUpdate.NewHandle != "" {
+			if s.cb.OnSessionHandle != nil {
+				s.cb.OnSessionHandle(msg.SessionResumptionUpdate.NewHandle)
+			}
+		}
+		if msg.GoAway != nil {
+			if s.cb.OnGoAway != nil {
+				s.cb.OnGoAway(msg.GoAway.TimeLeft)
+			}
+		}
+		if msg.ServerContent != nil {
+			s.handleServerContent(msg.ServerContent)
+		}
+	}
+}
+
+func (s *Session) handleServerContent(sc *ServerContent) {
+	if sc.Interrupted && s.cb.OnInterrupted != nil {
+		s.cb.OnInterrupted()
+	}
+
+	if sc.InterimInputTranscription != nil && sc.InterimInputTranscription.Text != "" {
+		if s.cb.OnInputTranscript != nil {
+			s.cb.OnInputTranscript(sc.InterimInputTranscription.Text, true)
+		}
+	}
+	if sc.InputTranscription != nil && sc.InputTranscription.Text != "" {
+		if s.cb.OnInputTranscript != nil {
+			s.cb.OnInputTranscript(sc.InputTranscription.Text, false)
+		}
+	}
+
+	if sc.ModelTurn != nil {
+		for _, part := range sc.ModelTurn.Parts {
+			if part.InlineData != nil && part.InlineData.Data != "" && strings.HasPrefix(part.InlineData.MIMEType, "audio/") {
+				raw, err := base64.StdEncoding.DecodeString(part.InlineData.Data)
+				if err == nil && len(raw) > 0 && s.cb.OnAudio != nil {
+					s.cb.OnAudio(raw)
+				}
+			}
+		}
+	}
+
+	if sc.OutputTranscription != nil && sc.OutputTranscription.Text != "" {
+		if s.cb.OnOutputTranscript != nil {
+			s.cb.OnOutputTranscript(sc.OutputTranscription.Text)
+		}
+	}
+
+	if sc.TurnComplete && s.cb.OnTurnComplete != nil {
+		s.cb.OnTurnComplete(sc.InteractionStatus)
+	}
+}
+
+func buildWSURL(base, apiKey string) (string, error) {
+	base = strings.TrimSpace(base)
+	if base == "" {
+		base = defaultWSBase
+	}
+	base = strings.TrimRight(base, "/")
+	if strings.HasPrefix(base, "https://") {
+		base = "wss://" + strings.TrimPrefix(base, "https://")
+	} else if strings.HasPrefix(base, "http://") {
+		base = "ws://" + strings.TrimPrefix(base, "http://")
+	}
+
+	u, err := url.Parse(base)
+	if err != nil {
+		return "", fmt.Errorf("invalid api_base_url: %w", err)
+	}
+	if u.Path == "" || u.Path == "/" {
+		u.Path = liveWSPath
+	}
+	q := u.Query()
+	q.Set("key", strings.TrimSpace(apiKey))
+	u.RawQuery = q.Encode()
+	return u.String(), nil
+}
+
+func buildDialer(proxyURL string) (*websocket.Dialer, error) {
+	netDialer := &net.Dialer{
+		Timeout:   15 * time.Second,
+		KeepAlive: 15 * time.Second,
+	}
+	dialer := &websocket.Dialer{
+		HandshakeTimeout: 15 * time.Second,
+		NetDialContext:   netDialer.DialContext,
+		TLSClientConfig: &tls.Config{
+			RootCAs:    certs.RootCAs(),
+			MinVersion: tls.VersionTLS12,
+		},
+	}
+
+	proxyURL = strings.TrimSpace(proxyURL)
+	if proxyURL == "" {
+		return dialer, nil
+	}
+	u, err := url.Parse(proxyURL)
+	if err != nil {
+		return nil, fmt.Errorf("invalid proxy_url: %w", err)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https":
+		dialer.Proxy = http.ProxyURL(u)
+	case "socks5", "socks5h":
+		var auth *proxy.Auth
+		if u.User != nil {
+			pw, _ := u.User.Password()
+			auth = &proxy.Auth{
+				User:     u.User.Username(),
+				Password: pw,
+			}
+		}
+		sd, err := proxy.SOCKS5("tcp", u.Host, auth, proxy.Direct)
+		if err != nil {
+			return nil, fmt.Errorf("invalid socks5 proxy: %w", err)
+		}
+		dialer.NetDialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if cd, ok := sd.(proxy.ContextDialer); ok {
+				return cd.DialContext(ctx, network, addr)
+			}
+			return sd.Dial(network, addr)
+		}
+	default:
+		return nil, fmt.Errorf("unsupported proxy scheme %q (use http://, https://, or socks5://)", u.Scheme)
+	}
+	return dialer, nil
+}

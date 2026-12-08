@@ -1,0 +1,285 @@
+package audio
+
+import (
+	"encoding/binary"
+	"io"
+	"math"
+	"os/exec"
+	"sync"
+	"time"
+)
+
+const PlaybackSampleRate = 24000
+
+type ChimeKind string
+
+const (
+	ChimeStart ChimeKind = "start"
+	ChimeStop  ChimeKind = "stop"
+	ChimeMute  ChimeKind = "mute"
+	ChimeBTOn  ChimeKind = "bt_on"
+	ChimeBTOff ChimeKind = "bt_off"
+)
+
+// Playback streams 24kHz S16_LE mono PCM to PulseAudio via pacat,
+// keeping it idle-suspended when not speaking and killing immediately on Flush().
+type Playback struct {
+	mu          sync.Mutex
+	cmd         *exec.Cmd
+	stdin       io.WriteCloser
+	queue       chan []byte
+	lastWriteAt time.Time
+	playing     bool
+	outputLevel float64
+	stopCh      chan struct{}
+	doneCh      chan struct{}
+	once        sync.Once
+}
+
+func NewPlayback() *Playback {
+	p := &Playback{
+		queue:  make(chan []byte, 256),
+		stopCh: make(chan struct{}),
+		doneCh: make(chan struct{}),
+	}
+	return p
+}
+
+func (p *Playback) Start() {
+	go p.loop()
+}
+
+func (p *Playback) Stop() {
+	p.once.Do(func() {
+		close(p.stopCh)
+	})
+	p.Flush()
+	<-p.doneCh
+}
+
+// WritePCM queues 24kHz S16_LE mono PCM audio for playback.
+func (p *Playback) WritePCM(pcm []byte) {
+	if len(pcm) == 0 {
+		return
+	}
+	cp := make([]byte, len(pcm))
+	copy(cp, pcm)
+
+	p.mu.Lock()
+	p.lastWriteAt = time.Now()
+	p.playing = true
+	p.outputLevel = computePCMLevel(cp)
+	p.mu.Unlock()
+
+	select {
+	case p.queue <- cp:
+	case <-p.stopCh:
+	default:
+		// Drop oldest packet if severely backlogged to preserve realtime feel.
+		select {
+		case <-p.queue:
+		default:
+		}
+		select {
+		case p.queue <- cp:
+		default:
+		}
+	}
+}
+
+// Flush immediately stops active audio output and empties the queue (for barge-in).
+func (p *Playback) Flush() {
+	for {
+		select {
+		case <-p.queue:
+		default:
+			goto drained
+		}
+	}
+drained:
+	p.mu.Lock()
+	cmd := p.cmd
+	stdin := p.stdin
+	p.cmd = nil
+	p.stdin = nil
+	p.playing = false
+	p.outputLevel = 0
+	p.mu.Unlock()
+
+	if stdin != nil {
+		_ = stdin.Close()
+	}
+	if cmd != nil && cmd.Process != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	}
+}
+
+// IsPlaying reports whether audio playback is currently active (with a short tail).
+func (p *Playback) IsPlaying() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.playing {
+		return false
+	}
+	if time.Since(p.lastWriteAt) > 650*time.Millisecond && len(p.queue) == 0 {
+		p.playing = false
+		p.outputLevel = 0
+		return false
+	}
+	return true
+}
+
+// OutputLevel returns the normalized RMS level (0..1) of the latest playback chunk.
+func (p *Playback) OutputLevel() float64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.playing || time.Since(p.lastWriteAt) > 350*time.Millisecond {
+		return 0
+	}
+	return p.outputLevel
+}
+
+// PlayChime synthesizes and plays a brief, soft status chime.
+func (p *Playback) PlayChime(kind ChimeKind) {
+	var pcm []byte
+	switch kind {
+	case ChimeStart:
+		pcm = append(synthTone(587.33, 90, 0.12), synthTone(880.00, 120, 0.14)...)
+	case ChimeStop:
+		pcm = append(synthTone(659.25, 80, 0.10), synthTone(440.00, 110, 0.10)...)
+	case ChimeMute:
+		pcm = synthTone(330.00, 130, 0.12)
+	case ChimeBTOn:
+		pcm = append(synthTone(523.25, 80, 0.12), synthTone(659.25, 80, 0.12)...)
+		pcm = append(pcm, synthTone(783.99, 130, 0.14)...)
+	case ChimeBTOff:
+		pcm = append(synthTone(783.99, 80, 0.10), synthTone(523.25, 130, 0.10)...)
+	default:
+		return
+	}
+	p.WritePCM(pcm)
+}
+
+func (p *Playback) loop() {
+	defer close(p.doneCh)
+	idleTicker := time.NewTicker(500 * time.Millisecond)
+	defer idleTicker.Stop()
+
+	for {
+		select {
+		case <-p.stopCh:
+			p.closeProcess()
+			return
+		case chunk := <-p.queue:
+			if err := p.writeToPacat(chunk); err != nil {
+				p.closeProcess()
+			}
+		case <-idleTicker.C:
+			p.mu.Lock()
+			idle := p.cmd != nil && time.Since(p.lastWriteAt) > 2500*time.Millisecond && len(p.queue) == 0
+			if idle {
+				p.playing = false
+				p.outputLevel = 0
+			}
+			p.mu.Unlock()
+			if idle {
+				p.closeProcess()
+			}
+		}
+	}
+}
+
+func (p *Playback) ensureProcess() (io.WriteCloser, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.stdin != nil && p.cmd != nil {
+		return p.stdin, nil
+	}
+	cmd := exec.Command(
+		"pacat",
+		"--playback",
+		"--rate=24000",
+		"--format=s16le",
+		"--channels=1",
+		"--latency-msec=40",
+		"--process-time-msec=20",
+	)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		return nil, err
+	}
+	p.cmd = cmd
+	p.stdin = stdin
+	return stdin, nil
+}
+
+func (p *Playback) writeToPacat(chunk []byte) error {
+	stdin, err := p.ensureProcess()
+	if err != nil {
+		return err
+	}
+	_, err = stdin.Write(chunk)
+	return err
+}
+
+func (p *Playback) closeProcess() {
+	p.mu.Lock()
+	cmd := p.cmd
+	stdin := p.stdin
+	p.cmd = nil
+	p.stdin = nil
+	p.playing = false
+	p.outputLevel = 0
+	p.mu.Unlock()
+
+	if stdin != nil {
+		_ = stdin.Close()
+	}
+	if cmd != nil {
+		_ = cmd.Wait()
+	}
+}
+
+func computePCMLevel(pcm []byte) float64 {
+	n := len(pcm) / 2
+	if n == 0 {
+		return 0
+	}
+	var sumSq float64
+	for i := 0; i < n; i++ {
+		s := float64(int16(binary.LittleEndian.Uint16(pcm[i*2:]))) / 32768.0
+		sumSq += s * s
+	}
+	rms := math.Sqrt(sumSq / float64(n))
+	level := rms * 3.5
+	if level > 1 {
+		level = 1
+	}
+	return level
+}
+
+func synthTone(freqHz float64, durationMs int, amp float64) []byte {
+	n := PlaybackSampleRate * durationMs / 1000
+	if n <= 0 {
+		return nil
+	}
+	fadeSamples := PlaybackSampleRate * 12 / 1000
+	out := make([]byte, n*2)
+	for i := 0; i < n; i++ {
+		env := 1.0
+		if i < fadeSamples {
+			env = float64(i) / float64(fadeSamples)
+		} else if i > n-fadeSamples {
+			env = float64(n-i) / float64(fadeSamples)
+		}
+		v := math.Sin(2*math.Pi*freqHz*float64(i)/PlaybackSampleRate) * amp * env
+		s := clampInt16(v * 32767.0)
+		binary.LittleEndian.PutUint16(out[i*2:], uint16(s))
+	}
+	return out
+}

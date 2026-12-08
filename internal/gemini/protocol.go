@@ -1,0 +1,211 @@
+// Package gemini implements the Gemini Live API (BidiGenerateContent) WebSocket protocol.
+package gemini
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"strings"
+)
+
+// Client messages
+
+type SetupMessage struct {
+	Setup BidiSetup `json:"setup"`
+}
+
+type BidiSetup struct {
+	Model                    string                    `json:"model"`
+	GenerationConfig         *GenerationConfig         `json:"generationConfig,omitempty"`
+	SystemInstruction        *Content                  `json:"systemInstruction,omitempty"`
+	Tools                    []Tool                    `json:"tools,omitempty"`
+	SessionResumption        *SessionResumptionConfig  `json:"sessionResumption,omitempty"`
+	ContextWindowCompression *ContextWindowCompression `json:"contextWindowCompression,omitempty"`
+	InputAudioTranscription  *AudioTranscriptionConfig `json:"inputAudioTranscription,omitempty"`
+	OutputAudioTranscription *AudioTranscriptionConfig `json:"outputAudioTranscription,omitempty"`
+}
+
+type GenerationConfig struct {
+	ResponseModalities []string        `json:"responseModalities,omitempty"`
+	SpeechConfig       *SpeechConfig   `json:"speechConfig,omitempty"`
+	ThinkingConfig     *ThinkingConfig `json:"thinkingConfig,omitempty"`
+}
+
+type ThinkingConfig struct {
+	ThinkingLevel string `json:"thinkingLevel,omitempty"`
+}
+
+type SpeechConfig struct {
+	VoiceConfig *VoiceConfig `json:"voiceConfig,omitempty"`
+}
+
+type VoiceConfig struct {
+	PrebuiltVoiceConfig *PrebuiltVoiceConfig `json:"prebuiltVoiceConfig,omitempty"`
+}
+
+type PrebuiltVoiceConfig struct {
+	VoiceName string `json:"voiceName"`
+}
+
+type Content struct {
+	Role  string `json:"role,omitempty"`
+	Parts []Part `json:"parts"`
+}
+
+type Part struct {
+	Text       string      `json:"text,omitempty"`
+	InlineData *InlineBlob `json:"inlineData,omitempty"`
+}
+
+type InlineBlob struct {
+	MIMEType string `json:"mimeType"`
+	Data     string `json:"data"`
+}
+
+type Tool struct {
+	GoogleSearch *GoogleSearch `json:"googleSearch,omitempty"`
+}
+
+type GoogleSearch struct{}
+
+type SessionResumptionConfig struct {
+	Handle string `json:"handle,omitempty"`
+}
+
+type ContextWindowCompression struct {
+	SlidingWindow *SlidingWindow `json:"slidingWindow,omitempty"`
+}
+
+type SlidingWindow struct{}
+
+type AudioTranscriptionConfig struct{}
+
+type RealtimeInputMessage struct {
+	RealtimeInput RealtimeInput `json:"realtimeInput"`
+}
+
+type RealtimeInput struct {
+	Audio          *InlineBlob `json:"audio,omitempty"`
+	Text           string      `json:"text,omitempty"`
+	AudioStreamEnd bool        `json:"audioStreamEnd,omitempty"`
+}
+
+// Server messages
+
+type ServerMessage struct {
+	SetupComplete           *json.RawMessage         `json:"setupComplete,omitempty"`
+	ServerContent           *ServerContent           `json:"serverContent,omitempty"`
+	SessionResumptionUpdate *SessionResumptionUpdate `json:"sessionResumptionUpdate,omitempty"`
+	GoAway                  *GoAway                  `json:"goAway,omitempty"`
+}
+
+type ServerContent struct {
+	ModelTurn                 *Content       `json:"modelTurn,omitempty"`
+	InputTranscription        *Transcription `json:"inputTranscription,omitempty"`
+	InterimInputTranscription *Transcription `json:"interimInputTranscription,omitempty"`
+	OutputTranscription       *Transcription `json:"outputTranscription,omitempty"`
+	Interrupted               bool           `json:"interrupted,omitempty"`
+	GenerationComplete        bool           `json:"generationComplete,omitempty"`
+	TurnComplete              bool           `json:"turnComplete,omitempty"`
+	WaitingForInput           bool           `json:"waitingForInput,omitempty"`
+	InteractionStatus         string         `json:"interactionStatus,omitempty"`
+}
+
+type Transcription struct {
+	Text string `json:"text,omitempty"`
+}
+
+type SessionResumptionUpdate struct {
+	NewHandle string `json:"newHandle,omitempty"`
+	Resumable bool   `json:"resumable,omitempty"`
+}
+
+type GoAway struct {
+	TimeLeft string `json:"timeLeft,omitempty"`
+}
+
+// SetupOptions defines parameters for constructing a BidiGenerateContentSetup payload.
+type SetupOptions struct {
+	Model         string
+	Voice         string
+	SystemPrompt  string
+	GoogleSearch  bool
+	ThinkingLevel string
+	ResumeHandle  string
+}
+
+// BuildSetupMessage creates the initial WebSocket setup message.
+func BuildSetupMessage(opts SetupOptions) SetupMessage {
+	model := strings.TrimSpace(opts.Model)
+	if model == "" {
+		model = "gemini-3.8-live"
+	}
+	if !strings.HasPrefix(model, "models/") {
+		model = "models/" + model
+	}
+
+	genCfg := &GenerationConfig{
+		ResponseModalities: []string{"AUDIO"},
+	}
+	if strings.TrimSpace(opts.Voice) != "" {
+		genCfg.SpeechConfig = &SpeechConfig{
+			VoiceConfig: &VoiceConfig{
+				PrebuiltVoiceConfig: &PrebuiltVoiceConfig{
+					VoiceName: strings.TrimSpace(opts.Voice),
+				},
+			},
+		}
+	}
+	if strings.Contains(model, "extended-thinking") && opts.ThinkingLevel != "" {
+		genCfg.ThinkingConfig = &ThinkingConfig{ThinkingLevel: opts.ThinkingLevel}
+	}
+
+	setup := BidiSetup{
+		Model:                    model,
+		GenerationConfig:         genCfg,
+		InputAudioTranscription:  &AudioTranscriptionConfig{},
+		OutputAudioTranscription: &AudioTranscriptionConfig{},
+		ContextWindowCompression: &ContextWindowCompression{SlidingWindow: &SlidingWindow{}},
+		SessionResumption:        &SessionResumptionConfig{Handle: opts.ResumeHandle},
+	}
+
+	if strings.TrimSpace(opts.SystemPrompt) != "" {
+		setup.SystemInstruction = &Content{
+			Parts: []Part{{Text: opts.SystemPrompt}},
+		}
+	}
+	if opts.GoogleSearch {
+		setup.Tools = []Tool{{GoogleSearch: &GoogleSearch{}}}
+	}
+
+	return SetupMessage{Setup: setup}
+}
+
+// BuildAudioMessage encodes raw 16kHz S16_LE mono PCM into a realtimeInput audio message.
+func BuildAudioMessage(pcm16k []byte) RealtimeInputMessage {
+	return RealtimeInputMessage{
+		RealtimeInput: RealtimeInput{
+			Audio: &InlineBlob{
+				MIMEType: "audio/pcm;rate=16000",
+				Data:     base64.StdEncoding.EncodeToString(pcm16k),
+			},
+		},
+	}
+}
+
+// BuildTextMessage creates a realtimeInput text message.
+func BuildTextMessage(text string) RealtimeInputMessage {
+	return RealtimeInputMessage{
+		RealtimeInput: RealtimeInput{
+			Text: text,
+		},
+	}
+}
+
+// BuildAudioEndMessage creates a realtimeInput audioStreamEnd signal.
+func BuildAudioEndMessage() RealtimeInputMessage {
+	return RealtimeInputMessage{
+		RealtimeInput: RealtimeInput{
+			AudioStreamEnd: true,
+		},
+	}
+}
