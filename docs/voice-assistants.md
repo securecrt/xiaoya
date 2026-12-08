@@ -98,12 +98,30 @@ xiaoya-ai 按**触发的唤醒词**分流到三个去向，互不干扰：
 - Muse → 音箱方向：gadget 向 Muse 广告命令（如 `speaker_say`
   朗读、音乐控制、状态查询），支撑 Muse 主动播报
   （例：晨间日程播报、要事提醒出声）。
-- **实施前必须先扒 SDK 定版的问题**：
-  1. Linux gadget 能否由设备侧发起会话（ESP32 版有 push-to-talk
-     先例，Linux 版待证）；
-  2. Muse 的回复以什么形态回到 gadget（文字/语音），能否经
-     音箱出声，还是只落 Muse app；
-  3. 配对与 token 的具体流程、会话保活方式。
+- **SDK 已扒（2026-12-08，结论推翻先前保守判断）**：Linux 版
+  原生支持设备侧发起的实时语音通话，回复音频直接回到设备：
+  - `VoiceCall`：gadget 主动发起，PCM16LE 24kHz 单声道
+    40ms 帧上行，服务端做断句与转写；回复以音频增量
+    （PCM）+ 转写事件回到 gadget 本地播放。默认半双工，
+    有 `barge_in()`。另有 `send_voice`（WAV 语音条进聊天）
+    与文本轮次 + `stream_tts`（回复 MP3 流）两种轻量形态。
+  - 命令广告：`/etc/musegadget/commands.d/` 放 JSON 即可
+    （description + exec + 参数 schema），或编程注册
+    commands_v2；语音通话中的工具调用走常驻控制连接，
+    故 NUC 上服务须常驻、按需发起通话。
+  - 配对：BLE 流程（app Settings > Devices 开发者模式，
+    10 分钟窗口）+ `mgst_` SDK token，换得轮换的设备 token；
+    传输为 wss + Noise XX。官方 AGENTS.md 明确支持
+    "用 musegadget 在自有硬件（如机器人、音箱）上构建
+    gadget"；自研协议客户端不划算，在其 Python 服务上构建。
+  - **推论：全 Muse 大脑（不要 Gemini）在技术上成立**——
+    唤醒→NUC 发起 VoiceCall→回复 PCM 回音箱播放。
+    是否采用待用户拍板；Gemini 路径保留为可切换的备胎。
+  - 风险清单：同一 VM 同时只允许一个语音通话（会与手机端
+    语音会话互抢）；通话是有限时长的一次性会话（客户端
+    默认 45s 空闲 / 300s 总上限，无重连）；`/voice/realtime`
+    须服务端准入、不可绕过；控制连接带 `system.run`
+    权限，NUC 上须用无 sudo 的专用账户安装。
 - 定位须知：SDK 条款自述为爱好者项目、非正式支持产品，
   个人使用没问题，不按生产级 SLA 预期它。
 - 降级备选：异步投递桥——请求转成消息发到 Muse 的邮箱通道，
@@ -167,7 +185,7 @@ Chrome kiosk，给孩子练琴放谱用，大部分功能已正常），
 
 - [ ] 召唤词最终定名（魔镜魔镜 / 贾维斯为暂定搭配）
 - [ ] LocalASR 命令事件在独立模式下是否推送（§3 前置实测）
-- [ ] Linux Gadget SDK 的发起方向与回复形态（§6 三问）
+- [x] Linux Gadget SDK 的发起方向与回复形态（§6 三问）——已扒实：设备侧可发起实时语音通话、回复音频回设备，全 Muse 大脑技术上成立；是否采用待拍板
 - [ ] turenproc 换 workdir 后的托管方式（直拉 vs 盖 unit）
 - [ ] 贾维斯通话的结束方式（说完自动断 / 超时断 / 结束词）
 - [ ] 电视联动细节：ECP 控制范围实测（开机/输入切换的可靠性）、助手显示页与 Tvstand 共屏分时的具体切换方式
