@@ -11,6 +11,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"xiaoya-ai/internal/executil"
 )
 
 const btWorkDir = "/data/bluetooth"
@@ -45,15 +47,15 @@ func (m *Manager) Enable() error {
 
 	if !isProcessRunning("bsa_server") {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = exec.CommandContext(ctx, "systemctl", "start", "bsa_server.service").Run()
+		_ = executil.CommandContext(ctx, "systemctl", "start", "bsa_server.service").Run()
 		cancel()
 		time.Sleep(800 * time.Millisecond)
 	}
 
 	// Ensure any leftover bt_demo instance is cleaned up before starting ours.
-	_ = exec.Command("killall", "bt_demo").Run()
+	_ = executil.Command("killall", "bt_demo").Run()
 
-	cmd := exec.Command("/usr/bin/bt_demo", "a2dpsink", "on")
+	cmd := executil.Command("/usr/bin/bt_demo", "a2dpsink", "on")
 	cmd.Dir = btWorkDir
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("start bt_demo a2dpsink: %w", err)
@@ -86,11 +88,11 @@ func (m *Manager) Disable() error {
 	if cmd != nil && cmd.Process != nil {
 		_ = cmd.Process.Kill()
 	}
-	_ = exec.Command("killall", "bt_demo").Run()
+	_ = executil.Command("killall", "bt_demo").Run()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	offCmd := exec.CommandContext(ctx, "/usr/bin/bt_demo", "a2dpsink", "off")
+	offCmd := executil.CommandContext(ctx, "/usr/bin/bt_demo", "a2dpsink", "off")
 	offCmd.Dir = btWorkDir
 	_ = offCmd.Run()
 
@@ -158,7 +160,7 @@ func isProcessRunning(name string) bool {
 func queryBTAddr() (name, addr string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "/usr/bin/bt_demo", "addr")
+	cmd := executil.CommandContext(ctx, "/usr/bin/bt_demo", "addr")
 	cmd.Dir = btWorkDir
 	out, _ := cmd.CombinedOutput()
 	for _, line := range strings.Split(string(out), "\n") {

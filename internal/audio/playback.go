@@ -7,6 +7,8 @@ import (
 	"os/exec"
 	"sync"
 	"time"
+
+	"xiaoya-ai/internal/executil"
 )
 
 const PlaybackSampleRate = 24000
@@ -196,7 +198,7 @@ func (p *Playback) ensureProcess() (io.WriteCloser, error) {
 	if p.stdin != nil && p.cmd != nil {
 		return p.stdin, nil
 	}
-	cmd := exec.Command(
+	cmd := executil.Command(
 		"pacat",
 		"--playback",
 		"--rate=24000",

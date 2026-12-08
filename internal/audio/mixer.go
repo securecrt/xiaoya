@@ -3,16 +3,17 @@ package audio
 
 import (
 	"fmt"
-	"os/exec"
 	"regexp"
 	"strconv"
+
+	"xiaoya-ai/internal/executil"
 )
 
 var monoVolRe = regexp.MustCompile(`Mono:\s*(\d+)`)
 
 // GetMasterVolume reads the current hardware Master mixer volume (0..255).
 func GetMasterVolume() (int, error) {
-	out, err := exec.Command("amixer", "get", "Master").Output()
+	out, err := executil.Command("amixer", "get", "Master").Output()
 	if err != nil {
 		return 0, err
 	}
@@ -30,7 +31,7 @@ func GetMasterVolume() (int, error) {
 // SetMasterVolume sets the hardware Master mixer volume clamped to 0..255.
 func SetMasterVolume(vol int) (int, error) {
 	vol = clampInt(vol, 0, 255)
-	if err := exec.Command("amixer", "set", "Master", strconv.Itoa(vol)).Run(); err != nil {
+	if err := executil.Command("amixer", "set", "Master", strconv.Itoa(vol)).Run(); err != nil {
 		return vol, err
 	}
 	return vol, nil

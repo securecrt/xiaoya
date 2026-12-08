@@ -4,11 +4,12 @@ package system
 import (
 	"context"
 	"os"
-	"os/exec"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
+
+	"xiaoya-ai/internal/executil"
 )
 
 type Status struct {
@@ -111,7 +112,7 @@ func parseLoadAvg(st *Status) {
 func parseWifi(st *Status) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "wpa_cli", "status").Output()
+	out, err := executil.CommandContext(ctx, "wpa_cli", "status").Output()
 	if err == nil {
 		for _, line := range strings.Split(string(out), "\n") {
 			parts := strings.SplitN(strings.TrimSpace(line), "=", 2)

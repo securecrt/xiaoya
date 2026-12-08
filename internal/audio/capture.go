@@ -4,9 +4,10 @@ import (
 	"encoding/binary"
 	"io"
 	"math"
-	"os/exec"
 	"sync"
 	"time"
+
+	"xiaoya-ai/internal/executil"
 )
 
 const (
@@ -104,7 +105,7 @@ func (c *Capture) loop() {
 }
 
 func (c *Capture) runOnce() error {
-	cmd := exec.Command("arecord", "-D", "hw:0,3", "-f", "S32_LE", "-r", "48000", "-c", "8", "-t", "raw")
+	cmd := executil.Command("arecord", "-D", "hw:0,3", "-f", "S32_LE", "-r", "48000", "-c", "8", "-t", "raw")
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return err
