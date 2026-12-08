@@ -553,8 +553,12 @@ func (c *Controller) PlayTestChime() {
 // after boot, in a throwaway Gemini session that is closed as soon as
 // the line has been spoken (see onGeminiTurnComplete). It is skipped
 // when the speaker is muted, in Bluetooth mode, or already in a
-// conversation, and it gives up quietly if the session cannot connect
-// (e.g. no API key or no network yet).
+// conversation, and it gives up quietly if the session cannot connect.
+//
+// The speaker has no RTC battery: until NTP syncs, the clock sits in
+// 2019 and every TLS handshake fails ("certificate has expired or is
+// not yet valid"). The greeting therefore waits for a sane clock
+// before connecting, and retries the connect once after a short delay.
 func (c *Controller) playStartupGreeting() {
 	cfg := c.cfgMgr.Get()
 	if !cfg.Audio.GreetingEnabled {
@@ -572,16 +576,45 @@ func (c *Controller) playStartupGreeting() {
 	case <-time.After(1200 * time.Millisecond):
 	}
 
+	// Wait for NTP to pull the clock out of its 2019 factory default.
+	// Durations use the monotonic clock, so the wrong wall clock does
+	// not break the timeout; only the year check reads wall time.
+	for i := 0; i < 18 && time.Now().Year() < 2025; i++ {
+		select {
+		case <-c.stopCh:
+			return
+		case <-time.After(5 * time.Second):
+		}
+	}
+
+	for attempt := 0; attempt < 2; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-c.stopCh:
+				return
+			case <-time.After(5 * time.Second):
+			}
+		}
+		if c.tryGreeting(text) {
+			return
+		}
+	}
+}
+
+// tryGreeting makes one greeting attempt and reports whether the
+// greeting was handed to a live session (or legitimately skipped
+// because the speaker got busy in the meantime).
+func (c *Controller) tryGreeting(text string) bool {
 	c.mu.Lock()
 	busy := c.muted || c.session != nil
 	c.mu.Unlock()
 	if busy || c.btMgr.IsActive() {
-		return
+		return true
 	}
 
 	if err := c.StartConversation(); err != nil {
-		log.Printf("startup greeting skipped: %v", err)
-		return
+		log.Printf("startup greeting attempt failed: %v", err)
+		return false
 	}
 
 	c.mu.Lock()
@@ -593,7 +626,7 @@ func (c *Controller) playStartupGreeting() {
 	}
 	c.mu.Unlock()
 	if sess == nil {
-		return
+		return false
 	}
 	c.syncLEDState()
 	c.broadcastStatus()
@@ -605,7 +638,9 @@ func (c *Controller) playStartupGreeting() {
 		c.greetingActive = false
 		c.mu.Unlock()
 		c.StopConversation()
+		return false
 	}
+	return true
 }
 
 func (c *Controller) connectSession() error {
