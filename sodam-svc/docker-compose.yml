@@ -1,0 +1,19 @@
+services:
+  sodam-svc:
+    build: .
+    image: sodam-svc:latest
+    container_name: sodam-svc
+    restart: unless-stopped
+    ports:
+      - "8377:8377"
+    volumes:
+      # config.json (login cookie, device identity, settings) and
+      # the audio cache live here; back this directory up if you
+      # care about not re-scanning the QR code after a rebuild.
+      - ./data:/data
+    environment:
+      # Playback quality intent: auto / best / hires / lossless /
+      # dolby / highest / medium / low (see README).
+      SODAM_QUALITY: auto
+      # Audio cache cap: upstream default is 10 GiB, set
+      # "audio_cache_limit_mb" in data/config.json to change it.
