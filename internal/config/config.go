@@ -58,7 +58,17 @@ type LEDConfig struct {
 	NightBrightness  int    `json:"night_brightness"`
 }
 
+// Wake engines for WakeWordConfig.Source.
+const (
+	// WakeSourceTuren uses the stock Rokid turen engine (turenproc)
+	// for wake-word detection; it owns the mic while idle.
+	WakeSourceTuren = "turen"
+	// WakeSourceKWS uses the built-in sherpa-onnx spotter (xiaoya-kws).
+	WakeSourceKWS = "kws"
+)
+
 type WakeWordConfig struct {
+	Source    string  `json:"source"`
 	Enabled   bool    `json:"enabled"`
 	Keywords  string  `json:"keywords"`
 	Score     float64 `json:"score"`
@@ -163,6 +173,7 @@ func DefaultConfig() Config {
 			NightBrightness:  0,
 		},
 		WakeWord: WakeWordConfig{
+			Source:    WakeSourceTuren,
 			Enabled:   true,
 			Keywords:  "x iǎo y ǎ x iǎo y ǎ @小雅小雅\nx iáo y ǎ x iáo y ǎ @小雅小雅",
 			Score:     1.5,
@@ -254,6 +265,9 @@ func (c *Config) normalize() {
 		c.LED.NightEnd = def.LED.NightEnd
 	}
 
+	if c.WakeWord.Source != WakeSourceKWS {
+		c.WakeWord.Source = WakeSourceTuren
+	}
 	if strings.TrimSpace(c.WakeWord.Keywords) == "" {
 		c.WakeWord.Keywords = def.WakeWord.Keywords
 	}
