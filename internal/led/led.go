@@ -1,4 +1,6 @@
-// Package led controls the 12-LED SN3236 RGB ring and 4 monochrome status LEDs via sysfs.
+// Package led controls the 12-LED SN3236 RGB ring via sysfs, and keeps
+// the four button-backlight LEDs (volume +, volume -, mic, play/pause)
+// switched off.
 //
 // The ring is driven through the driver's frame interface,
 // /sys/class/leds/rgb_global/pixel: one write of 36 raw bytes
@@ -241,6 +243,13 @@ func (c *Controller) renderFrame(now time.Time, elapsed float64) {
 		global = uint8(clampInt(cfg.NightBrightness, 0, 255))
 	}
 
+	// The four monochrome sysfs LEDs are the physical button backlights
+	// (verified on hardware): sys-led = volume +, net-led = volume -,
+	// xmla-led = mic, remote-led = play/pause. They are intentionally
+	// never lit by the state machine — a button that glows on its own
+	// looks like a button being pressed. All state signalling happens
+	// on the ring. The all-zero map is still passed through so any
+	// backlight left on by an older build is switched off once.
 	status := map[string]uint8{
 		"net-led":    0,
 		"remote-led": 0,
@@ -258,7 +267,6 @@ func (c *Controller) renderFrame(now time.Time, elapsed float64) {
 			r, g, b := hsvToRGB(hue, 1.0, 1.0)
 			ring[i] = [3]uint8{r, g, b}
 		}
-		status["sys-led"] = 255
 	case showVol:
 		if global < 40 {
 			global = 120
@@ -282,17 +290,14 @@ func (c *Controller) renderFrame(now time.Time, elapsed float64) {
 		for i := 0; i < numRingLEDs; i++ {
 			ring[i] = [3]uint8{val, uint8(float64(val) * 0.2), 0}
 		}
-		status["remote-led"] = 255
 	case st == StateMuted:
 		for i := 0; i < numRingLEDs; i++ {
 			ring[i] = [3]uint8{220, 15, 15}
 		}
-		status["remote-led"] = 255
 	case st == StateBluetooth:
 		for i := 0; i < numRingLEDs; i++ {
 			ring[i] = [3]uint8{90, 60, 255}
 		}
-		status["net-led"] = 255
 	case st == StateConnecting:
 		// Connecting is waiting on the AI, so it shares the thinking
 		// signal: flashing blue.
@@ -302,7 +307,6 @@ func (c *Controller) renderFrame(now time.Time, elapsed float64) {
 				ring[i] = [3]uint8{baseR, baseG, baseB}
 			}
 		}
-		status["net-led"] = 180
 	case st == StateListening:
 		// Green, steady: the user's turn to talk. Fixed green (not the
 		// configurable ListeningColor) so the signal stays unambiguous —
@@ -310,7 +314,6 @@ func (c *Controller) renderFrame(now time.Time, elapsed float64) {
 		for i := 0; i < numRingLEDs; i++ {
 			ring[i] = [3]uint8{0, 255, 0}
 		}
-		status["sys-led"] = 180
 	case st == StateThinking:
 		// The only flashing state: whole ring blinking in the thinking
 		// colour while the AI is working on a reply.
@@ -320,7 +323,6 @@ func (c *Controller) renderFrame(now time.Time, elapsed float64) {
 				ring[i] = [3]uint8{baseR, baseG, baseB}
 			}
 		}
-		status["xmla-led"] = 180
 	case st == StateSpeaking:
 		// Steady blue (the thinking colour, not flashing): the AI is
 		// talking. Green is reserved for "user's turn", so speaking must
@@ -329,7 +331,6 @@ func (c *Controller) renderFrame(now time.Time, elapsed float64) {
 		for i := 0; i < numRingLEDs; i++ {
 			ring[i] = [3]uint8{baseR, baseG, baseB}
 		}
-		status["sys-led"] = 255
 	default: // StateIdle
 		// White, steady: powered on and ready. Fixed white (not the
 		// configurable IdleColor / IdleGlow) per the fixed signal scheme —
