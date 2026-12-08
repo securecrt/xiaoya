@@ -145,10 +145,10 @@ func DefaultConfig() Config {
 		LED: LEDConfig{
 			Brightness:       180,
 			IdleGlow:         true,
-			IdleColor:        "#102838",
-			ListeningColor:   "#00dcff",
+			IdleColor:        "#ffffff",
+			ListeningColor:   "#00ff00",
 			ThinkingColor:    "#2078ff",
-			SpeakingColor:    "#00eb6e",
+			SpeakingColor:    "#2078ff",
 			NightModeEnabled: false,
 			NightStart:       "23:00",
 			NightEnd:         "07:00",

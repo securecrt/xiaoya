@@ -90,6 +90,14 @@ func suppressLEDKernelSpam() {
 	_ = os.WriteFile("/proc/sys/kernel/printk", []byte("1 4 1 7\n"), 0o644)
 }
 
+// blinkOn is the blink phase for the thinking/connecting states:
+// 2.5 Hz square wave, 50% duty cycle (200ms on, 200ms off). It is the
+// only animation left in the fixed signal scheme; every other state is
+// rendered as a steady frame, which the write cache then sends once.
+func blinkOn(elapsed float64) bool {
+	return math.Mod(elapsed*2.5, 1.0) < 0.5
+}
+
 // quantizeLED rounds a channel value to the nearest multiple of 8. During
 // animations (breathing / rotating states) raw values drift by a few units
 // every 50ms frame, which would defeat the write cache in applyFrameLocked
@@ -201,7 +209,6 @@ func (c *Controller) renderFrame(now time.Time, elapsed float64) {
 	c.mu.Lock()
 	cfg := c.cfg
 	st := c.state
-	audioLvl := c.audioLevel
 	volLvl := c.volLevel
 	showVol := now.Before(c.volUntil)
 	showDemo := now.Before(c.demoUntil)
@@ -272,57 +279,48 @@ func (c *Controller) renderFrame(now time.Time, elapsed float64) {
 		}
 		status["net-led"] = 255
 	case st == StateConnecting:
-		head := int(elapsed*16) % numRingLEDs
-		for i := 0; i < numRingLEDs; i++ {
-			d := (head - i + numRingLEDs) % numRingLEDs
-			if d == 0 {
-				ring[i] = [3]uint8{0, 220, 255}
-			} else if d == 1 {
-				ring[i] = [3]uint8{0, 110, 140}
-			} else if d == 2 {
-				ring[i] = [3]uint8{0, 40, 60}
+		// Connecting is waiting on the AI, so it shares the thinking
+		// signal: flashing blue.
+		if blinkOn(elapsed) {
+			baseR, baseG, baseB := parseHexColor(cfg.ThinkingColor, 32, 120, 255)
+			for i := 0; i < numRingLEDs; i++ {
+				ring[i] = [3]uint8{baseR, baseG, baseB}
 			}
 		}
 		status["net-led"] = 180
 	case st == StateListening:
-		baseR, baseG, baseB := parseHexColor(cfg.ListeningColor, 0, 220, 255)
-		breath := 0.35 + 0.65*(0.5+0.5*math.Sin(elapsed*3.2))
-		boost := math.Min(1.0, breath+audioLvl*0.4)
+		// Green, steady: the user's turn to talk. Fixed green (not the
+		// configurable ListeningColor) so the signal stays unambiguous —
+		// a saved config may still carry the old cyan default.
 		for i := 0; i < numRingLEDs; i++ {
-			ring[i] = scaleRGB(baseR, baseG, baseB, boost)
+			ring[i] = [3]uint8{0, 255, 0}
 		}
 		status["sys-led"] = 180
 	case st == StateThinking:
-		baseR, baseG, baseB := parseHexColor(cfg.ThinkingColor, 32, 120, 255)
-		head := math.Mod(elapsed*14, numRingLEDs)
-		for i := 0; i < numRingLEDs; i++ {
-			dist := math.Mod(head-float64(i)+numRingLEDs, numRingLEDs)
-			fade := math.Max(0.06, 1.0-dist/5.0)
-			if dist > 5.0 {
-				fade = 0.06
-			}
-			ring[i] = scaleRGB(baseR, baseG, baseB, fade)
-		}
-		status["xmla-led"] = 180
-	case st == StateSpeaking:
-		baseR, baseG, baseB := parseHexColor(cfg.SpeakingColor, 0, 235, 110)
-		wave := 0.35 + 0.20*math.Sin(elapsed*5.0) + 0.45*audioLvl
-		if wave > 1.0 {
-			wave = 1.0
-		}
-		for i := 0; i < numRingLEDs; i++ {
-			ripple := 0.85 + 0.15*math.Sin(elapsed*6.0+float64(i)*0.52)
-			ring[i] = scaleRGB(baseR, baseG, baseB, wave*ripple)
-		}
-		status["sys-led"] = 255
-	default: // StateIdle
-		if cfg.IdleGlow && global > 0 {
-			baseR, baseG, baseB := parseHexColor(cfg.IdleColor, 16, 40, 56)
+		// The only flashing state: whole ring blinking in the thinking
+		// colour while the AI is working on a reply.
+		if blinkOn(elapsed) {
+			baseR, baseG, baseB := parseHexColor(cfg.ThinkingColor, 32, 120, 255)
 			for i := 0; i < numRingLEDs; i++ {
 				ring[i] = [3]uint8{baseR, baseG, baseB}
 			}
-		} else {
-			global = 0
+		}
+		status["xmla-led"] = 180
+	case st == StateSpeaking:
+		// Steady blue (the thinking colour, not flashing): the AI is
+		// talking. Green is reserved for "user's turn", so speaking must
+		// not use it.
+		baseR, baseG, baseB := parseHexColor(cfg.ThinkingColor, 32, 120, 255)
+		for i := 0; i < numRingLEDs; i++ {
+			ring[i] = [3]uint8{baseR, baseG, baseB}
+		}
+		status["sys-led"] = 255
+	default: // StateIdle
+		// White, steady: powered on and ready. Fixed white (not the
+		// configurable IdleColor / IdleGlow) per the fixed signal scheme —
+		// a saved config may still carry the old dark-blue default.
+		for i := 0; i < numRingLEDs; i++ {
+			ring[i] = [3]uint8{255, 255, 255}
 		}
 	}
 
