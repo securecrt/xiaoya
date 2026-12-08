@@ -10,6 +10,14 @@ export PATH=/data/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/b
 # Messages still go to the ring buffer, so `dmesg` keeps working.
 dmesg -n 1 2>/dev/null || echo "1 4 1 7" > /proc/sys/kernel/printk 2>/dev/null || true
 
+# Silence stock Rokid audio during the takeover window: the Rokid
+# services are only stopped after Wi-Fi is up (see the boot helper
+# below), and the stock voice assistant plays its boot greeting during
+# that window, only to be cut off mid-sentence. Mute the hardware
+# master volume now; xiaoya-ai restores the configured volume via
+# amixer the moment it starts, then speaks its own greeting.
+amixer set Master 0 >/dev/null 2>&1 || true
+
 mkdir -p /data/root/.ssh /data/xiaoya /data/etc
 if [ ! -L /root ] && ! grep -q ' /root ' /proc/mounts; then
     mount --bind /data/root /root 2>/dev/null || true
