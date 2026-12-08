@@ -660,6 +660,7 @@ func (c *Controller) onButtonEvent(ev input.EventType) {
 	log.Printf("button event: %s", ev)
 	switch ev {
 	case input.EventPowerShort:
+		c.ledCtrl.FlashButton(led.ButtonPlayPause)
 		c.mu.Lock()
 		st := c.state
 		c.mu.Unlock()
@@ -681,15 +682,19 @@ func (c *Controller) onButtonEvent(ev input.EventType) {
 			c.StopConversation()
 		}
 	case input.EventPowerLong:
+		c.ledCtrl.FlashButton(led.ButtonPlayPause)
 		_ = c.SetBluetooth(!c.btMgr.IsActive())
 	case input.EventMute:
+		c.ledCtrl.FlashButton(led.ButtonMic)
 		c.ToggleMute()
 	case input.EventVolUp:
+		c.ledCtrl.FlashButton(led.ButtonVolUp)
 		c.mu.Lock()
 		v := c.volume + 12
 		c.mu.Unlock()
 		_, _ = c.SetVolume(v, true)
 	case input.EventVolDown:
+		c.ledCtrl.FlashButton(led.ButtonVolDown)
 		c.mu.Lock()
 		v := c.volume - 12
 		c.mu.Unlock()

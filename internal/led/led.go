@@ -1,6 +1,7 @@
-// Package led controls the 12-LED SN3236 RGB ring via sysfs, and keeps
-// the four button-backlight LEDs (volume +, volume -, mic, play/pause)
-// switched off.
+// Package led controls the 12-LED SN3236 RGB ring via sysfs. The four
+// button-backlight LEDs (volume +, volume -, mic, play/pause) are only
+// used as tactile feedback: a press flashes the button's own LED once,
+// and the mic LED stays on while the microphone is muted.
 //
 // The ring is driven through the driver's frame interface,
 // /sys/class/leds/rgb_global/pixel: one write of 36 raw bytes
@@ -32,6 +33,19 @@ const (
 
 type State string
 
+// Button backlight LED names (sysfs), mapped to the physical buttons on
+// the top of the speaker (verified on hardware).
+const (
+	ButtonVolUp     = "sys-led"    // volume +
+	ButtonVolDown   = "net-led"    // volume -
+	ButtonMic       = "xmla-led"   // mic / mute
+	ButtonPlayPause = "remote-led" // play-pause
+)
+
+// buttonFlashDuration is how long a button's backlight stays on after a
+// press, as "you pressed me" feedback.
+const buttonFlashDuration = 300 * time.Millisecond
+
 const (
 	StateIdle       State = "idle"
 	StateConnecting State = "connecting"
@@ -57,6 +71,7 @@ type Controller struct {
 	lastFrame   [numRingLEDs * 3]byte
 	frameInit   bool
 	globalInit  bool
+	flashUntil  map[string]time.Time
 	lastStatus  map[string]uint8
 	cacheInit   bool
 	stopCh      chan struct{}
@@ -78,6 +93,7 @@ func New(sysfsPath string, cfg config.LEDConfig) *Controller {
 		available:  err == nil,
 		cfg:        cfg,
 		state:      StateIdle,
+		flashUntil: make(map[string]time.Time),
 		lastStatus: make(map[string]uint8),
 		stopCh:     make(chan struct{}),
 		doneCh:     make(chan struct{}),
@@ -176,6 +192,38 @@ func (c *Controller) ShowVolumeOverlay(vol int) {
 	c.mu.Unlock()
 }
 
+// FlashButton lights a button's backlight LED briefly as press feedback.
+// Repeated calls (e.g. volume autorepeat) extend the flash, so the LED
+// stays on while the button is held and goes out shortly after release.
+func (c *Controller) FlashButton(ledName string) {
+	c.mu.Lock()
+	c.flashUntil[ledName] = c.nowFunc().Add(buttonFlashDuration)
+	c.mu.Unlock()
+}
+
+// buttonLEDState computes the four button-backlight values for one
+// frame: all off, except buttons inside their press-flash window, and
+// the mic LED held on for as long as the microphone is muted.
+func buttonLEDState(muted bool, flashes map[string]time.Time, now time.Time) map[string]uint8 {
+	status := map[string]uint8{
+		ButtonVolUp:     0,
+		ButtonVolDown:   0,
+		ButtonMic:       0,
+		ButtonPlayPause: 0,
+	}
+	if muted {
+		status[ButtonMic] = 255
+	}
+	for name, until := range flashes {
+		if now.Before(until) {
+			if _, ok := status[name]; ok {
+				status[name] = 255
+			}
+		}
+	}
+	return status
+}
+
 // TriggerError flashes an error ring pattern for 2 seconds.
 func (c *Controller) TriggerError() {
 	c.mu.Lock()
@@ -199,10 +247,10 @@ func (c *Controller) TurnOff() {
 	}
 	var zeros [numRingLEDs][3]uint8
 	c.applyFrameLocked(zeros, 0, map[string]uint8{
-		"net-led":    0,
-		"remote-led": 0,
-		"sys-led":    0,
-		"xmla-led":   0,
+		ButtonVolUp:     0,
+		ButtonVolDown:   0,
+		ButtonMic:       0,
+		ButtonPlayPause: 0,
 	})
 }
 
@@ -230,6 +278,10 @@ func (c *Controller) renderFrame(now time.Time, elapsed float64) {
 	showVol := now.Before(c.volUntil)
 	showDemo := now.Before(c.demoUntil)
 	showErr := now.Before(c.errorUntil)
+	flashes := make(map[string]time.Time, len(c.flashUntil))
+	for name, until := range c.flashUntil {
+		flashes[name] = until
+	}
 	c.mu.Unlock()
 
 	if !c.available {
@@ -243,19 +295,10 @@ func (c *Controller) renderFrame(now time.Time, elapsed float64) {
 		global = uint8(clampInt(cfg.NightBrightness, 0, 255))
 	}
 
-	// The four monochrome sysfs LEDs are the physical button backlights
-	// (verified on hardware): sys-led = volume +, net-led = volume -,
-	// xmla-led = mic, remote-led = play/pause. They are intentionally
-	// never lit by the state machine — a button that glows on its own
-	// looks like a button being pressed. All state signalling happens
-	// on the ring. The all-zero map is still passed through so any
-	// backlight left on by an older build is switched off once.
-	status := map[string]uint8{
-		"net-led":    0,
-		"remote-led": 0,
-		"sys-led":    0,
-		"xmla-led":   0,
-	}
+	// Button backlights: press-flash feedback, plus the mic LED held on
+	// while muted. They are never used as general state indicators —
+	// all state signalling happens on the ring.
+	status := buttonLEDState(st == StateMuted, flashes, now)
 
 	switch {
 	case showDemo:

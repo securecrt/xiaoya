@@ -1,6 +1,9 @@
 package led
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestBlinkOn(t *testing.T) {
 	// 2.5 Hz, 50% duty: on for [0, 0.2s), off for [0.2s, 0.4s), repeat.
@@ -51,5 +54,39 @@ func TestBuildPixelFrame(t *testing.T) {
 		if v != 0 {
 			t.Fatalf("brightness 0: frame[%d] = %d, want 0", i, v)
 		}
+	}
+}
+
+func TestButtonLEDState(t *testing.T) {
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+
+	// Nothing pressed, not muted: all backlights off.
+	st := buttonLEDState(false, nil, now)
+	for name, v := range st {
+		if v != 0 {
+			t.Fatalf("idle: %s = %d, want 0", name, v)
+		}
+	}
+
+	// Muted: mic LED held on, others off.
+	st = buttonLEDState(true, nil, now)
+	if st[ButtonMic] != 255 {
+		t.Fatalf("muted: mic LED = %d, want 255", st[ButtonMic])
+	}
+	if st[ButtonVolUp] != 0 || st[ButtonVolDown] != 0 || st[ButtonPlayPause] != 0 {
+		t.Fatalf("muted: other backlights should stay off, got %v", st)
+	}
+
+	// Active flash lights only that button; expired flash lights none.
+	flashes := map[string]time.Time{
+		ButtonVolUp: now.Add(200 * time.Millisecond),
+		ButtonMic:   now.Add(-time.Second),
+	}
+	st = buttonLEDState(false, flashes, now)
+	if st[ButtonVolUp] != 255 {
+		t.Fatalf("flash: vol+ LED = %d, want 255", st[ButtonVolUp])
+	}
+	if st[ButtonMic] != 0 {
+		t.Fatalf("expired flash: mic LED = %d, want 0", st[ButtonMic])
 	}
 }
