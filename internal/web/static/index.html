@@ -317,6 +317,11 @@
         <span>启用本地离线唤醒 (待机时监听)</span>
         <input id="kwsEnabled" type="checkbox" />
       </div>
+      <label>唤醒引擎</label>
+      <select id="kwsSource">
+        <option value="turen">原厂 turen (推荐, 低占用)</option>
+        <option value="kws">内置 KWS (sherpa-onnx, 以下参数仅此模式生效)</option>
+      </select>
       <label>唤醒词拼音配置 (每行一条: 声母 韵母 @显示名)</label>
       <div class="presets" style="margin-top:4px;">
         <span class="preset-pill" onclick="setKwsPreset('x iǎo y ǎ x iǎo y ǎ @小雅小雅\nx iáo y ǎ x iáo y ǎ @小雅小雅')">小雅小雅</span>
@@ -589,6 +594,7 @@ function populateForm(s) {
 
   const k = s.config.wake_word || {};
   document.getElementById('kwsEnabled').checked = k.enabled !== false;
+  document.getElementById('kwsSource').value = k.source || 'turen';
   document.getElementById('kwsKeywords').value = k.keywords || 'x iǎo y ǎ x iǎo y ǎ @小雅小雅\nx iáo y ǎ x iáo y ǎ @小雅小雅';
   document.getElementById('kwsThreshold').value = k.threshold || 0.25;
   document.getElementById('kwsScore').value = k.score || 1.5;
@@ -633,6 +639,7 @@ async function saveConfig() {
       night_brightness: parseInt(document.getElementById('nightBrightness').value, 10) || 0
     },
     wake_word: {
+      source: document.getElementById('kwsSource').value,
       enabled: document.getElementById('kwsEnabled').checked,
       keywords: document.getElementById('kwsKeywords').value.trim(),
       threshold: parseFloat(document.getElementById('kwsThreshold').value) || 0.25,
