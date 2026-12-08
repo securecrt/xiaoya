@@ -108,8 +108,10 @@ if [ -x /data/bin/xiaoya-ai ]; then
             echo "[burn] warn: Wi-Fi did not connect within timeout"
         fi
 
-        # Stop closed Rokid services (preserve net_manager, supplicant, wifimonitor, dhcpcd, pulseaudio, bsa_server)
-        for svc in light.service lumenflinger.service turenproc.service activation.service zygote.service \
+        # Stop closed Rokid services (preserve net_manager, supplicant, wifimonitor, dhcpcd, pulseaudio, bsa_server).
+        # turenproc.service is NOT stopped: it owns the mic for stock wake-word
+        # detection; xiaoya-ai stops/starts it to hand the mic over per session.
+        for svc in light.service lumenflinger.service activation.service zygote.service \
                    cmccmqtt.service mqtt.service homebase.service voiceip.service track.service \
                    pivotdb.service servicemanager.service ota.timer; do
             systemctl stop "$svc" 2>/dev/null || true
