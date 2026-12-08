@@ -78,6 +78,8 @@ type Controller struct {
 	state             State
 	muted             bool
 	greetingActive    bool
+	wakeAckActive     bool
+	micHoldUntil      time.Time
 	volume            int
 	session           *gemini.Session
 	resumeHandle      string
@@ -623,6 +625,7 @@ func (c *Controller) tryGreeting(text string) bool {
 		c.greetingActive = true
 		c.state = StateThinking
 		c.lastActivityAt = time.Now()
+		c.micHoldUntil = time.Now().Add(10 * time.Second)
 	}
 	c.mu.Unlock()
 	if sess == nil {
@@ -720,6 +723,8 @@ func (c *Controller) closeSession() {
 	sess := c.session
 	c.session = nil
 	c.greetingActive = false
+	c.wakeAckActive = false
+	c.micHoldUntil = time.Time{}
 	c.mu.Unlock()
 	if sess != nil {
 		sess.Close()
@@ -738,6 +743,19 @@ func (c *Controller) onAudioFrame(f audio.Frame) {
 	}
 
 	if muted || sess == nil || st == StateBluetooth || st == StateIdle || st == StateConnecting {
+		return
+	}
+
+	// While a one-shot spoken line (wake ack / startup greeting) is
+	// being delivered, hold the mic: audio streamed into the session
+	// during the model's turn competes with it, and the server may
+	// preempt the turn before any audio comes back — the line then
+	// shows up as a transcript but is never heard. The hold is
+	// released on turn complete, with micHoldUntil as a failsafe.
+	c.mu.Lock()
+	holdMic := time.Now().Before(c.micHoldUntil)
+	c.mu.Unlock()
+	if holdMic {
 		return
 	}
 
@@ -857,6 +875,11 @@ func (c *Controller) onGeminiTurnComplete(interactionStatus string) {
 	greetingDone := c.greetingActive && (c.state == StateSpeaking || c.state == StateThinking)
 	if greetingDone {
 		c.greetingActive = false
+		c.micHoldUntil = time.Time{}
+	}
+	if c.wakeAckActive {
+		c.wakeAckActive = false
+		c.micHoldUntil = time.Time{}
 	}
 	c.mu.Unlock()
 	c.broadcastStatus()
@@ -1087,6 +1110,8 @@ func (c *Controller) playWakeAck() {
 	if sess != nil {
 		c.state = StateThinking
 		c.lastActivityAt = time.Now()
+		c.wakeAckActive = true
+		c.micHoldUntil = time.Now().Add(6 * time.Second)
 	}
 	c.mu.Unlock()
 	if sess == nil {
