@@ -747,15 +747,23 @@ func (c *Controller) onAudioFrame(f audio.Frame) {
 	}
 
 	// While a one-shot spoken line (wake ack / startup greeting) is
-	// being delivered, hold the mic: audio streamed into the session
-	// during the model's turn competes with it, and the server may
-	// preempt the turn before any audio comes back — the line then
-	// shows up as a transcript but is never heard. The hold is
-	// released on turn complete, with micHoldUntil as a failsafe.
+	// being delivered, the mic must not compete with it: live audio
+	// streamed into the session during the model's turn gets the turn
+	// preempted server-side before any audio comes back. But dropping
+	// frames entirely is just as bad — the server's VAD needs trailing
+	// audio to close the user's (already open) turn, and the pending
+	// text turn queues behind it forever. So stream silence instead:
+	// the VAD sees a clean pause, closes the user turn, and the line
+	// is spoken. The hold is released on turn complete, cleared on
+	// session close, and bounded by a failsafe deadline (micHoldUntil)
+	// so the mic can never stay replaced for long.
 	c.mu.Lock()
 	holdMic := time.Now().Before(c.micHoldUntil)
 	c.mu.Unlock()
 	if holdMic {
+		if err := sess.SendAudio(make([]byte, len(f.PCM16k))); err != nil {
+			log.Printf("warn: send audio to gemini: %v", err)
+		}
 		return
 	}
 
