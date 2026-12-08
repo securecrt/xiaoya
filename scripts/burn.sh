@@ -4,8 +4,11 @@
 export HOME=/root
 export PATH=/data/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
-# Suppress kernel KERN_INFO console spam (e.g. [LED]sn3xxx_led_set) on UART.
-dmesg -n 3 2>/dev/null || echo "3 4 1 3" > /proc/sys/kernel/printk 2>/dev/null || true
+# Suppress kernel console spam (e.g. [LED]sn3xxx_led_set, one line per LED
+# sysfs write) on UART. Level 3 did not stop these on the Rokid 4.9 kernel,
+# so use the minimum console level, 1 (only KERN_EMERG reaches the console).
+# Messages still go to the ring buffer, so `dmesg` keeps working.
+dmesg -n 1 2>/dev/null || echo "1 4 1 7" > /proc/sys/kernel/printk 2>/dev/null || true
 
 mkdir -p /data/root/.ssh /data/xiaoya /data/etc
 if [ ! -L /root ] && ! grep -q ' /root ' /proc/mounts; then

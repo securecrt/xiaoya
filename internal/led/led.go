@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"xiaoya-ai/internal/config"
@@ -59,8 +60,7 @@ func New(sysfsPath string, cfg config.LEDConfig) *Controller {
 	}
 	_, err := os.Stat(filepath.Join(sysfsPath, "rgb_global", "brightness"))
 	if err == nil {
-		// Suppress kernel KERN_INFO printk spam ([LED]sn3xxx_led_set) on serial console.
-		_ = os.WriteFile("/proc/sys/kernel/printk", []byte("3 4 1 3\n"), 0o644)
+		suppressLEDKernelSpam()
 	}
 	c := &Controller{
 		sysfsDir:   sysfsPath,
@@ -73,6 +73,34 @@ func New(sysfsPath string, cfg config.LEDConfig) *Controller {
 		nowFunc:    time.Now,
 	}
 	return c
+}
+
+// suppressLEDKernelSpam silences the SN3236 kernel driver, which printks
+// one "[LED]sn3xxx_led_set ..." line to the serial console for every single
+// sysfs brightness write. The previous attempt set console_loglevel to 3
+// (via burn.sh and /proc/sys/kernel/printk), which evidently does not stop
+// these messages on the Rokid 4.9 kernel, so go straight to the minimum
+// console level (1: only KERN_EMERG reaches the console) through the
+// klogctl syscall — the same route `dmesg -n 1` uses — and keep the /proc
+// write as a belt-and-braces fallback. Messages still land in the kernel
+// ring buffer, so `dmesg` remains available for debugging.
+func suppressLEDKernelSpam() {
+	const syslogActionConsoleLevel = 8
+	_, _, _ = syscall.Syscall(syscall.SYS_SYSLOG, syslogActionConsoleLevel, 0, 1)
+	_ = os.WriteFile("/proc/sys/kernel/printk", []byte("1 4 1 7\n"), 0o644)
+}
+
+// quantizeLED rounds a channel value to the nearest multiple of 8. During
+// animations (breathing / rotating states) raw values drift by a few units
+// every 50ms frame, which would defeat the write cache in applyFrameLocked
+// and produce a sysfs write — and a kernel printk — per channel per frame.
+// Quantized values repeat across frames, so unchanged channels are skipped.
+func quantizeLED(v uint8) uint8 {
+	q := (int(v) + 4) &^ 7
+	if q > 255 {
+		q = 255
+	}
+	return uint8(q)
 }
 
 // Start begins the 20 FPS LED animation loop.
@@ -304,6 +332,11 @@ func (c *Controller) renderFrame(now time.Time, elapsed float64) {
 }
 
 func (c *Controller) applyFrameLocked(ring [numRingLEDs][3]uint8, global uint8, status map[string]uint8) {
+	for i := range ring {
+		for ch := range ring[i] {
+			ring[i][ch] = quantizeLED(ring[i][ch])
+		}
+	}
 	if !c.cacheInit || c.lastGlobal != global {
 		c.writeValue("rgb_global", global)
 		c.lastGlobal = global
