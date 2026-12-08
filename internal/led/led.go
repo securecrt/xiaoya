@@ -1,8 +1,16 @@
 // Package led controls the 12-LED SN3236 RGB ring and 4 monochrome status LEDs via sysfs.
+//
+// The ring is driven through the driver's frame interface,
+// /sys/class/leds/rgb_global/pixel: one write of 36 raw bytes
+// (12 LEDs x 3 bytes, in B,G,R order per LED) replaces the whole frame.
+// This is the same interface the stock Rokid light stack uses (Lua app ->
+// rokidlight -> lumenflinger -> libled_array HAL -> pixel). Writing the
+// per-channel brightness nodes instead does NOT take over the ring: the
+// driver's led_task keeps looping the last frame it was given (at boot,
+// the stock stack's rotating boot animation) and ignores channel writes.
 package led
 
 import (
-	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -44,8 +52,9 @@ type Controller struct {
 	volUntil    time.Time
 	demoUntil   time.Time
 	errorUntil  time.Time
-	lastRing    [numRingLEDs][3]uint8
-	lastGlobal  uint8
+	lastFrame   [numRingLEDs * 3]byte
+	frameInit   bool
+	globalInit  bool
 	lastStatus  map[string]uint8
 	cacheInit   bool
 	stopCh      chan struct{}
@@ -58,7 +67,7 @@ func New(sysfsPath string, cfg config.LEDConfig) *Controller {
 	if sysfsPath == "" {
 		sysfsPath = defaultSysfsDir
 	}
-	_, err := os.Stat(filepath.Join(sysfsPath, "rgb_global", "brightness"))
+	_, err := os.Stat(filepath.Join(sysfsPath, "rgb_global", "pixel"))
 	if err == nil {
 		suppressLEDKernelSpam()
 	}
@@ -76,14 +85,14 @@ func New(sysfsPath string, cfg config.LEDConfig) *Controller {
 }
 
 // suppressLEDKernelSpam silences the SN3236 kernel driver, which printks
-// one "[LED]sn3xxx_led_set ..." line to the serial console for every single
-// sysfs brightness write. The previous attempt set console_loglevel to 3
-// (via burn.sh and /proc/sys/kernel/printk), which evidently does not stop
-// these messages on the Rokid 4.9 kernel, so go straight to the minimum
-// console level (1: only KERN_EMERG reaches the console) through the
-// klogctl syscall — the same route `dmesg -n 1` uses — and keep the /proc
-// write as a belt-and-braces fallback. Messages still land in the kernel
-// ring buffer, so `dmesg` remains available for debugging.
+// one "[LED]sn3xxx_led_set ..." line to the serial console for every
+// per-channel sysfs brightness write. The ring itself no longer uses
+// those nodes (it is driven through the pixel frame interface), but the
+// status LEDs and the one-time global brightness write still do, so keep
+// the console at minimum level (1: only KERN_EMERG reaches the console)
+// through the klogctl syscall — the same route `dmesg -n 1` uses — with
+// the /proc write as a belt-and-braces fallback. Messages still land in
+// the kernel ring buffer, so `dmesg` remains available for debugging.
 func suppressLEDKernelSpam() {
 	const syslogActionConsoleLevel = 8
 	_, _, _ = syscall.Syscall(syscall.SYS_SYSLOG, syslogActionConsoleLevel, 0, 1)
@@ -93,22 +102,28 @@ func suppressLEDKernelSpam() {
 // blinkOn is the blink phase for the thinking/connecting states:
 // 2.5 Hz square wave, 50% duty cycle (200ms on, 200ms off). It is the
 // only animation left in the fixed signal scheme; every other state is
-// rendered as a steady frame, which the write cache then sends once.
+// rendered as a steady frame, which the frame cache then sends once.
 func blinkOn(elapsed float64) bool {
 	return math.Mod(elapsed*2.5, 1.0) < 0.5
 }
 
-// quantizeLED rounds a channel value to the nearest multiple of 8. During
-// animations (breathing / rotating states) raw values drift by a few units
-// every 50ms frame, which would defeat the write cache in applyFrameLocked
-// and produce a sysfs write — and a kernel printk — per channel per frame.
-// Quantized values repeat across frames, so unchanged channels are skipped.
-func quantizeLED(v uint8) uint8 {
-	q := (int(v) + 4) &^ 7
-	if q > 255 {
-		q = 255
+// buildPixelFrame renders the ring into the 36-byte wire format of the
+// rgb_global/pixel node: 12 LEDs x 3 bytes in B,G,R order (verified on
+// hardware: the first byte of a triplet lights the blue channel), with
+// the global brightness scaled in software — the pixel path has no
+// separate hardware brightness scaling.
+func buildPixelFrame(ring [numRingLEDs][3]uint8, global uint8) [numRingLEDs * 3]byte {
+	var frame [numRingLEDs * 3]byte
+	for i, px := range ring {
+		frame[i*3+0] = scaleChannel(px[2], global) // blue
+		frame[i*3+1] = scaleChannel(px[1], global) // green
+		frame[i*3+2] = scaleChannel(px[0], global) // red
 	}
-	return uint8(q)
+	return frame
+}
+
+func scaleChannel(v, global uint8) uint8 {
+	return uint8((int(v)*int(global) + 127) / 255)
 }
 
 // Start begins the 20 FPS LED animation loop.
@@ -330,29 +345,18 @@ func (c *Controller) renderFrame(now time.Time, elapsed float64) {
 }
 
 func (c *Controller) applyFrameLocked(ring [numRingLEDs][3]uint8, global uint8, status map[string]uint8) {
-	for i := range ring {
-		for ch := range ring[i] {
-			ring[i][ch] = quantizeLED(ring[i][ch])
-		}
+	// The pixel frame path is authoritative for the ring. Pin the legacy
+	// global brightness node at 255 once, so nothing downstream scales
+	// the frame a second time; all dimming happens in buildPixelFrame.
+	if !c.globalInit {
+		c.writeValue("rgb_global", 255)
+		c.globalInit = true
 	}
-	if !c.cacheInit || c.lastGlobal != global {
-		c.writeValue("rgb_global", global)
-		c.lastGlobal = global
-	}
-	for i := 0; i < numRingLEDs; i++ {
-		if !c.cacheInit || c.lastRing[i] != ring[i] {
-			prefix := fmt.Sprintf("rgb%02d", i)
-			if !c.cacheInit || c.lastRing[i][0] != ring[i][0] {
-				c.writeValue(prefix+"_red", ring[i][0])
-			}
-			if !c.cacheInit || c.lastRing[i][1] != ring[i][1] {
-				c.writeValue(prefix+"_green", ring[i][1])
-			}
-			if !c.cacheInit || c.lastRing[i][2] != ring[i][2] {
-				c.writeValue(prefix+"_blue", ring[i][2])
-			}
-			c.lastRing[i] = ring[i]
-		}
+	frame := buildPixelFrame(ring, global)
+	if !c.frameInit || c.lastFrame != frame {
+		c.writePixelFrame(frame)
+		c.lastFrame = frame
+		c.frameInit = true
 	}
 	for name, val := range status {
 		if prev, ok := c.lastStatus[name]; !c.cacheInit || !ok || prev != val {
@@ -361,6 +365,14 @@ func (c *Controller) applyFrameLocked(ring [numRingLEDs][3]uint8, global uint8, 
 		}
 	}
 	c.cacheInit = true
+}
+
+// writePixelFrame sends one whole frame to the ring in a single write.
+// The frame is what the driver's led_task then displays (and holds)
+// until the next frame arrives.
+func (c *Controller) writePixelFrame(frame [numRingLEDs * 3]byte) {
+	p := filepath.Join(c.sysfsDir, "rgb_global", "pixel")
+	_ = os.WriteFile(p, frame[:], 0o644)
 }
 
 func (c *Controller) writeValue(ledName string, val uint8) {
