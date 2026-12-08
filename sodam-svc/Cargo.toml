@@ -1,0 +1,18 @@
+[package]
+name = "sodam-svc"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+description = "Headless Soda Music (汽水音乐) service built on sodam-core: QR login, search, queue playback, and a PCM tap stream for the xiaoya speaker."
+
+[dependencies]
+sodam-core = { path = "vendor/sodam-core" }
+# Same rodio build as sodam-core's: the service creates the mixer
+# and drains its source; the engine consumes the same mixer.
+rodio = { version = "0.22", default-features = false, features = ["playback", "flac", "mp3", "mp4"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tiny_http = "0.12"
+
+[profile.release]
+opt-level = 2
