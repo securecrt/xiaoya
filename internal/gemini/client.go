@@ -63,6 +63,11 @@ type Session struct {
 	closeOnce sync.Once
 	closedCh  chan struct{}
 	cb        Callbacks
+	// answeredCalls deduplicates function calls by id across the
+	// two delivery paths (toolCall message and functionCall parts
+	// in serverContent); only touched on the read loop. Sessions
+	// are short-lived, so the map is never pruned.
+	answeredCalls map[string]bool
 }
 
 // Connect dials the Gemini Live WebSocket endpoint, performs the Setup handshake,
@@ -90,10 +95,11 @@ func Connect(ctx context.Context, cfg ClientConfig, cb Callbacks) (*Session, err
 	}
 
 	s := &Session{
-		conn:     conn,
-		audioCh:  make(chan []byte, 32),
-		closedCh: make(chan struct{}),
-		cb:       cb,
+		conn:          conn,
+		audioCh:       make(chan []byte, 32),
+		closedCh:      make(chan struct{}),
+		cb:            cb,
+		answeredCalls: make(map[string]bool),
 	}
 
 	setupMsg := BuildSetupMessage(SetupOptions{
@@ -182,6 +188,9 @@ func (s *Session) Close() {
 }
 
 func (s *Session) writeJSON(v any) error {
+	if s.conn == nil {
+		return errors.New("session not connected")
+	}
 	select {
 	case <-s.closedCh:
 		return errors.New("session closed")
@@ -272,8 +281,24 @@ func (s *Session) readLoop() {
 // Calls without a handler get an error payload — leaving a call
 // unanswered would stall the model's turn indefinitely.
 func (s *Session) handleToolCall(tc *ToolCall) {
-	responses := make([]FunctionResponse, 0, len(tc.FunctionCalls))
-	for _, fc := range tc.FunctionCalls {
+	s.answerFunctionCalls(tc.FunctionCalls)
+}
+
+// answerFunctionCalls is the shared dispatch for both function-call
+// delivery paths: the top-level toolCall message and functionCall
+// parts inside serverContent model turns (some models use the
+// latter). Calls are deduplicated by id across both paths —
+// executing a tool twice (e.g. "next track") would be a bug.
+func (s *Session) answerFunctionCalls(calls []FunctionCall) {
+	responses := make([]FunctionResponse, 0, len(calls))
+	for _, fc := range calls {
+		if fc.ID != "" {
+			if s.answeredCalls[fc.ID] {
+				log.Printf("gemini: duplicate function call %s (%s) ignored", fc.ID, fc.Name)
+				continue
+			}
+			s.answeredCalls[fc.ID] = true
+		}
 		var resp map[string]any
 		if s.cb.OnToolCall != nil {
 			resp = s.cb.OnToolCall(fc.ID, fc.Name, fc.Args)
@@ -308,6 +333,7 @@ func (s *Session) handleServerContent(sc *ServerContent) {
 	}
 
 	if sc.ModelTurn != nil {
+		var fnCalls []FunctionCall
 		for _, part := range sc.ModelTurn.Parts {
 			if part.InlineData != nil && part.InlineData.Data != "" && strings.HasPrefix(part.InlineData.MIMEType, "audio/") {
 				raw, err := base64.StdEncoding.DecodeString(part.InlineData.Data)
@@ -315,6 +341,12 @@ func (s *Session) handleServerContent(sc *ServerContent) {
 					s.cb.OnAudio(raw)
 				}
 			}
+			if part.FunctionCall != nil {
+				fnCalls = append(fnCalls, *part.FunctionCall)
+			}
+		}
+		if len(fnCalls) > 0 {
+			s.answerFunctionCalls(fnCalls)
 		}
 	}
 
