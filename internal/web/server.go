@@ -63,6 +63,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/tasks/toggle", s.handleTaskToggle)
 	s.mux.HandleFunc("/api/tasks/run", s.handleTaskRun)
 	s.mux.HandleFunc("/api/tasks/dismiss", s.handleTaskDismiss)
+	s.mux.HandleFunc("/api/alarm/sounds", s.handleAlarmSounds)
+	s.mux.HandleFunc("/api/alarm/preview", s.handleAlarmPreview)
+	s.mux.HandleFunc("/api/alarm/upload", s.handleAlarmUpload)
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {

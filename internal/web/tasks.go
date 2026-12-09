@@ -2,9 +2,13 @@ package web
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 
+	"xiaoya-ai/internal/config"
 	"xiaoya-ai/internal/tasks"
 )
 
@@ -112,4 +116,127 @@ func (s *Server) handleTaskDismiss(w http.ResponseWriter, r *http.Request) {
 	}
 	stopped := s.ctrl.StopAlarm()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "stopped": stopped})
+}
+
+type alarmSoundOption struct {
+	Name   string `json:"name"`
+	Path   string `json:"path"`
+	Custom bool   `json:"custom,omitempty"`
+}
+
+var builtInAlarmSounds = []alarmSoundOption{
+	{Name: "原厂默认闹钟", Path: "/usr/lua/applications/activation/res/alarm_default_ringtone.mp3"},
+	{Name: "原厂铃声 · Altair", Path: "/etc/activation/custom/res/Altair.ogg"},
+	{Name: "原厂铃声 · Canopus", Path: "/etc/activation/custom/res/Canopus.ogg"},
+	{Name: "原厂来电铃声", Path: "/etc/activation/custom/res/ring_incomming.ogg"},
+	{Name: "原厂提示音 · boot", Path: "/etc/activation/custom/res/boot.ogg"},
+	{Name: "原厂开机音 · startup0", Path: "/etc/activation/custom/res/startup0.ogg"},
+}
+
+func (s *Server) ringtonesDir() string {
+	base := s.cfgMgr.Path()
+	if base == "" {
+		return "/data/xiaoya/ringtones"
+	}
+	return filepath.Join(filepath.Dir(base), "ringtones")
+}
+
+func (s *Server) handleAlarmSounds(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	out := make([]alarmSoundOption, 0, len(builtInAlarmSounds)+4)
+	for _, opt := range builtInAlarmSounds {
+		if _, err := os.Stat(opt.Path); err == nil {
+			out = append(out, opt)
+		}
+	}
+	if len(out) == 0 {
+		out = append(out, builtInAlarmSounds[0])
+	}
+	if entries, err := os.ReadDir(s.ringtonesDir()); err == nil {
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			ext := strings.ToLower(filepath.Ext(e.Name()))
+			if ext != ".mp3" && ext != ".wav" && ext != ".ogg" {
+				continue
+			}
+			out = append(out, alarmSoundOption{
+				Name:   "自定义 · " + e.Name(),
+				Path:   filepath.Join(s.ringtonesDir(), e.Name()),
+				Custom: true,
+			})
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"sounds":  out,
+		"current": s.cfgMgr.Get().Audio.AlarmSound,
+	})
+}
+
+func (s *Server) handleAlarmPreview(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req struct {
+		Path string `json:"path"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	s.ctrl.PreviewAlarmSound(req.Path)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleAlarmUpload(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 5<<20) // 5 MiB limit
+	if err := r.ParseMultipartForm(5 << 20); err != nil {
+		writeError(w, http.StatusBadRequest, "文件过大或格式错误（最大 5MB）")
+		return
+	}
+	file, hdr, err := r.FormFile("file")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "未选择音频文件")
+		return
+	}
+	defer file.Close()
+
+	baseName := filepath.Base(strings.TrimSpace(hdr.Filename))
+	ext := strings.ToLower(filepath.Ext(baseName))
+	if ext != ".mp3" && ext != ".wav" && ext != ".ogg" {
+		writeError(w, http.StatusBadRequest, "仅支持 .mp3 / .wav / .ogg 音频文件")
+		return
+	}
+	dir := s.ringtonesDir()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	dstPath := filepath.Join(dir, baseName)
+	dst, err := os.Create(dstPath)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if _, err := io.Copy(dst, file); err != nil {
+		_ = dst.Close()
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	_ = dst.Close()
+
+	_, _ = s.cfgMgr.Update(func(c *config.Config) {
+		c.Audio.AlarmSound = dstPath
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":   true,
+		"path": dstPath,
+		"name": baseName,
+	})
 }

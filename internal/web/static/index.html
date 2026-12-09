@@ -312,6 +312,17 @@
         <input id="wakeAckEnabled" type="checkbox" />
       </div>
       <div><label>唤醒应答内容</label><input id="wakeAckText" type="text" /></div>
+      <div style="margin-top:10px;">
+        <label>闹钟铃声</label>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <select id="alarmSound" style="flex:1;"></select>
+          <button type="button" class="sm" onclick="previewAlarmSound()">试听</button>
+          <label class="sm" style="margin:0;cursor:pointer;padding:6px 10px;border:1px solid var(--border);border-radius:8px;background:rgba(255,255,255,0.04);color:var(--text);">
+            上传铃声
+            <input id="alarmUploadInput" type="file" accept=".mp3,.wav,.ogg" style="display:none;" onchange="uploadAlarmSound(this)" />
+          </label>
+        </div>
+      </div>
     </div>
 
     <!-- Stock Wake Word -->
@@ -648,6 +659,7 @@ function populateForm(s) {
   document.getElementById('greetingEnabled').checked = !!a.greeting_enabled;
   document.getElementById('wakeAckEnabled').checked = !!a.wake_ack_enabled;
   document.getElementById('wakeAckText').value = a.wake_ack_text || '';
+  refreshAlarmSounds(a.alarm_sound || '');
 
   const l = s.config.led;
   document.getElementById('ledBrightness').value = l.brightness;
@@ -690,7 +702,8 @@ async function saveConfig() {
       greeting_enabled: document.getElementById('greetingEnabled').checked,
       greeting_text: currentSnap ? (currentSnap.config.audio.greeting_text || '') : '',
       wake_ack_enabled: document.getElementById('wakeAckEnabled').checked,
-      wake_ack_text: document.getElementById('wakeAckText').value.trim()
+      wake_ack_text: document.getElementById('wakeAckText').value.trim(),
+      alarm_sound: document.getElementById('alarmSound').value
     },
     led: {
       brightness: parseInt(document.getElementById('ledBrightness').value, 10) || 180,
@@ -818,6 +831,43 @@ async function deleteTask(id) {
 
 async function dismissAlarm() {
   await postJSON('/api/tasks/dismiss', {});
+}
+
+async function refreshAlarmSounds(selected) {
+  const sel = document.getElementById('alarmSound');
+  if (!sel) return;
+  try {
+    const res = await fetch('/api/alarm/sounds');
+    const d = await res.json();
+    const list = d.sounds || [];
+    const cur = selected || d.current || (list[0] ? list[0].path : '');
+    sel.innerHTML = list.map(s => `<option value="${s.path}">${s.name}</option>`).join('');
+    if (cur) sel.value = cur;
+  } catch (_) {}
+}
+
+async function previewAlarmSound() {
+  const sel = document.getElementById('alarmSound');
+  await postJSON('/api/alarm/preview', {path: sel ? sel.value : ''});
+}
+
+async function uploadAlarmSound(inp) {
+  if (!inp.files || !inp.files.length) return;
+  const fd = new FormData();
+  fd.append('file', inp.files[0]);
+  try {
+    const res = await fetch('/api/alarm/upload', {method: 'POST', body: fd});
+    const d = await res.json();
+    if (!res.ok || !d.ok) {
+      toast(d.error || '上传失败', true);
+    } else {
+      toast('铃声已上传并设为默认: ' + d.name);
+      refreshAlarmSounds(d.path);
+    }
+  } catch (e) {
+    toast('上传失败: ' + e.message, true);
+  }
+  inp.value = '';
 }
 
 let musicQrTimer = null;

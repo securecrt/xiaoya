@@ -49,6 +49,7 @@ type AudioConfig struct {
 	GreetingText    string `json:"greeting_text"`
 	WakeAckEnabled  bool   `json:"wake_ack_enabled"`
 	WakeAckText     string `json:"wake_ack_text"`
+	AlarmSound      string `json:"alarm_sound"`
 }
 
 type LEDConfig struct {
@@ -161,6 +162,7 @@ func DefaultConfig() Config {
 			GreetingText:    "Hi，我是小雅",
 			WakeAckEnabled:  true,
 			WakeAckText:     "我在",
+			AlarmSound:      "/usr/lua/applications/activation/res/alarm_default_ringtone.mp3",
 		},
 		LED: LEDConfig{
 			Brightness:       180,

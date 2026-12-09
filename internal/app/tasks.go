@@ -131,8 +131,12 @@ func (c *Controller) runAlarmRing(title string, maxDur time.Duration) error {
 		c.broadcastStatus()
 	}()
 
+	soundPath := strings.TrimSpace(c.cfgMgr.Get().Audio.AlarmSound)
+	if soundPath == "" {
+		soundPath = stockAlarmRingtone
+	}
 	for ctx.Err() == nil {
-		if err := audio.PlayFileContext(ctx, stockAlarmRingtone); err != nil {
+		if err := audio.PlayFileContext(ctx, soundPath); err != nil {
 			if ctx.Err() != nil {
 				return nil
 			}
@@ -152,6 +156,25 @@ func (c *Controller) runAlarmRing(title string, maxDur time.Duration) error {
 		}
 	}
 	return nil
+}
+
+// PreviewAlarmSound plays a single short preview (up to 6s) of the chosen
+// ringtone file without entering full alarm loop state.
+func (c *Controller) PreviewAlarmSound(path string) {
+	p := strings.TrimSpace(path)
+	if p == "" {
+		p = strings.TrimSpace(c.cfgMgr.Get().Audio.AlarmSound)
+	}
+	if p == "" {
+		p = stockAlarmRingtone
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		defer cancel()
+		if err := audio.PlayFileContext(ctx, p); err != nil && ctx.Err() == nil {
+			log.Printf("warn: preview alarm sound %s: %v", p, err)
+		}
+	}()
 }
 
 func (c *Controller) toolManageTask(args map[string]any) (string, gemini.ToolResult) {
