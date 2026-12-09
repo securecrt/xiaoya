@@ -4,12 +4,14 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"math"
 	"strings"
 	"time"
 
 	"xiaoya-ai/internal/config"
 	"xiaoya-ai/internal/gemini"
 	"xiaoya-ai/internal/search"
+	"xiaoya-ai/internal/stockquote"
 	"xiaoya-ai/internal/weather"
 )
 
@@ -138,6 +140,23 @@ func (c *Controller) actionTools() []toolDef {
 				},
 			},
 			run: c.toolGetWeather,
+		},
+		{
+			decl: gemini.FunctionDeclaration{
+				Name: "get_stock_quote",
+				Description: "查询美股实时股价：现价、今日涨跌、今日最高/最低。数据来自专业行情源（Yahoo Finance / Nasdaq 双源），是精确数字。\n" +
+					"【何时必须调用】当用户询问某只股票现在多少钱、涨了还是跌了、行情如何时必须调用。股价是实时数据，禁止凭记忆回答，也禁止用 web_search 的搜索摘要凑数。\n" +
+					"【何时不要调用】用户只是闲聊中提到股票或公司、讨论投资观点或历史走势时不要调用；询问大盘指数、基金净值或非美股时改用 web_search。\n" +
+					"【调用方式】symbol 只填美股代码（大写字母），把公司名换成代码：英特尔 INTC、英伟达 NVDA、苹果 AAPL、微软 MSFT、特斯拉 TSLA、谷歌 GOOGL、亚马逊 AMZN、Meta META、AMD 就填 AMD。不确定代码的冷门公司先用 web_search 确认代码，不要乱猜。",
+				Parameters: &gemini.Schema{
+					Type: "OBJECT",
+					Properties: map[string]*gemini.Schema{
+						"symbol": {Type: "STRING", Description: "美股代码，如 INTC、NVDA、AAPL"},
+					},
+					Required: []string{"symbol"},
+				},
+			},
+			run: c.toolGetStockQuote,
 		},
 		{
 			decl: gemini.FunctionDeclaration{
@@ -506,7 +525,76 @@ func (c *Controller) resetOutboundClients() {
 	c.weatherClient = nil
 	c.searchClient = nil
 	c.deciderClient = nil
+	c.stockClient = nil
 	c.clientsMu.Unlock()
+}
+
+func (c *Controller) getStockClient() (*stockquote.Client, error) {
+	c.clientsMu.Lock()
+	defer c.clientsMu.Unlock()
+	if c.stockClient != nil {
+		return c.stockClient, nil
+	}
+	cl, err := stockquote.NewClient(c.cfgMgr.Get().Gemini.ProxyURL)
+	if err != nil {
+		return nil, err
+	}
+	c.stockClient = cl
+	return cl, nil
+}
+
+func (c *Controller) toolGetStockQuote(args map[string]any) (string, gemini.ToolResult) {
+	sym, _ := args["symbol"].(string)
+	sym = strings.TrimSpace(sym)
+	if sym == "" {
+		return "get_stock_quote · 代码为空", gemini.ToolResult{Response: map[string]any{
+			"error": "股票代码不能为空。",
+		}}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	client, err := c.getStockClient()
+	if err != nil {
+		log.Printf("tool get_stock_quote client init failed: %v", err)
+		return "get_stock_quote · 配置错误", gemini.ToolResult{Response: map[string]any{
+			"error": "网络代理配置无效，请检查后台设置。",
+		}}
+	}
+	q, err := client.Fetch(ctx, sym)
+	if err != nil {
+		log.Printf("tool get_stock_quote(%q) failed: %v", sym, err)
+		return "get_stock_quote · 查询失败", gemini.ToolResult{Response: map[string]any{
+			"error": "暂时查不到这只股票的行情，请向用户致歉。",
+		}}
+	}
+	name := q.Name
+	if name == "" {
+		name = q.Symbol
+	}
+	summary := fmt.Sprintf("%s（%s）现价 %.2f 美元", name, q.Symbol, q.Price)
+	if q.HasChange {
+		dir := "涨"
+		if q.Change < 0 {
+			dir = "跌"
+		}
+		summary += fmt.Sprintf("，今%s %.2f（%+.2f%%）", dir, math.Abs(q.Change), q.ChangePct)
+	}
+	if q.DayHigh > 0 && q.DayLow > 0 {
+		summary += fmt.Sprintf("，今日高 %.2f、低 %.2f", q.DayHigh, q.DayLow)
+	}
+	if q.AsOf != "" {
+		summary += fmt.Sprintf("。数据时间 %s（来源 %s）", q.AsOf, q.Source)
+	} else {
+		summary += fmt.Sprintf("。（来源 %s）", q.Source)
+	}
+	label := fmt.Sprintf("get_stock_quote · %s %.2f", q.Symbol, q.Price)
+	if q.HasChange {
+		label += fmt.Sprintf(" (%+.2f%%)", q.ChangePct)
+	}
+	return label, gemini.ToolResult{Response: map[string]any{
+		"quote":   q,
+		"summary": summary,
+	}}
 }
 
 func (c *Controller) getWeatherClient() (*weather.Client, error) {

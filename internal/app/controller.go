@@ -20,6 +20,7 @@ import (
 	"xiaoya-ai/internal/led"
 	"xiaoya-ai/internal/music"
 	"xiaoya-ai/internal/search"
+	"xiaoya-ai/internal/stockquote"
 	"xiaoya-ai/internal/system"
 	"xiaoya-ai/internal/tasks"
 	"xiaoya-ai/internal/turen"
@@ -150,6 +151,7 @@ type Controller struct {
 	weatherClient *weather.Client
 	searchClient  *search.Client
 	deciderClient *decider.Client
+	stockClient   *stockquote.Client
 
 	subMu       sync.Mutex
 	subscribers map[chan SSEEvent]struct{}
