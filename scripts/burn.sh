@@ -108,9 +108,31 @@ if [ -x /data/bin/xiaoya-ai ]; then
             echo "[burn] warn: Wi-Fi did not connect within timeout"
         fi
 
+        # Relocate the stock wake engine's config directory to writable
+        # /data and enable its processed-audio tap (port 30003): seed the
+        # copy once from the stock directory, patch start.server, then
+        # bind-mount the copy over the stock path and restart turenproc
+        # once so it picks the copy up. After that turenproc is never
+        # stopped again — it owns the mic permanently (wake detection +
+        # beamforming/AEC/noise suppression), and xiaoya-ai only
+        # subscribes to its event channel (30200) and the tap (30003).
+        WD=/data/workdir_asr_cn
+        if [ ! -f "$WD/ctc.xyxy.cfg" ]; then
+            cp -r /system/workdir_asr_cn "$WD" 2>/dev/null || true
+        fi
+        if [ -f "$WD/ctc.xyxy.cfg" ] && ! grep -q 'start.server=30003' "$WD/ctc.xyxy.cfg"; then
+            sed -i 's/^start.server=30017/start.server=30003,30017/' "$WD/ctc.xyxy.cfg" 2>/dev/null || true
+        fi
+        if [ -f "$WD/ctc.xyxy.cfg" ] && ! grep -q ' /system/workdir_asr_cn ' /proc/mounts; then
+            echo "[burn] relocating turenproc config to $WD (tap 30003 on)"
+            systemctl stop turenproc.service 2>/dev/null || true
+            mount --bind "$WD" /system/workdir_asr_cn 2>/dev/null || true
+            systemctl start turenproc.service 2>/dev/null || true
+        fi
+
         # Stop closed Rokid services (preserve net_manager, supplicant, wifimonitor, dhcpcd, pulseaudio, bsa_server).
-        # turenproc.service is NOT stopped: it owns the mic for stock wake-word
-        # detection; xiaoya-ai stops/starts it to hand the mic over per session.
+        # turenproc.service is NOT in this list: it owns the mic permanently
+        # for stock wake-word detection and the processed-audio tap.
         for svc in light.service lumenflinger.service activation.service zygote.service \
                    cmccmqtt.service mqtt.service homebase.service voiceip.service track.service \
                    pivotdb.service servicemanager.service ota.timer; do
