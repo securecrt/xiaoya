@@ -97,7 +97,7 @@ SODAM_CONFIG_PATH=./data/config.json SODAM_CACHE_DIR=./data/cache ./target/relea
 | `POST /pause` `/resume` `/toggle` `/stop` `/next` `/prev` | 播放控制（stop 清当前曲目、保留队列） |
 | `POST /seek` | `{position_seconds: n}` 跳转到当前曲目内的指定位置 |
 | `POST /volume` | `{value: 0.0~1.0}` 服务端音量（音箱端另有总音量） |
-| `GET /status` | `{state, track, position_seconds, duration_seconds, volume, quality, preview, queue_index, queue_len, queue, mode_name, error}`（`queue` 为完整队列，`mode_name` 为当前电台模式名、非模式播放时为空） |
+| `GET /status` | `{state, track, position_seconds, duration_seconds, volume, quality, preview, queue_index, queue_len, queue, mode_name, queue_gen, error}`（`queue` 为完整队列，`mode_name` 为当前电台模式名、非模式播放时为空；`queue_gen` 为当前队列的代号——每次新队列由 `/play`、`/play_mode` 响应发放并递增，音箱凭它确认"结束的是我这一队"，跨服务重启单调不回退） |
 | `GET /stream.pcm` | 实时 PCM 流：48 kHz、立体声、L16 小端，HTTP chunked；暂停/空闲时为静音 |
 
 服务无鉴权，**只应部署在可信局域网内**，不要把端口暴露到公网。

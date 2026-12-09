@@ -187,6 +187,7 @@ struct ServiceStatus {
     queue_len: usize,
     queue: Vec<TrackItem>,
     mode_name: String,
+    queue_gen: u64,
     error: String,
 }
 
@@ -196,9 +197,19 @@ struct Shared {
     status: Mutex<ServiceStatus>,
     cmd_tx: std::sync::mpsc::Sender<PlayerCmd>,
     tap: Arc<Tap>,
+    next_queue_gen: AtomicU64,
 }
 
 impl Shared {
+    /// Every new queue (play / play_mode request) claims the next
+    /// generation number. The player adopts it, /status reports it,
+    /// and the speaker releases its stream player only for the
+    /// generation it belongs to — queue identity is a handshake,
+    /// never something inferred from timing.
+    fn claim_queue_gen(&self) -> u64 {
+        self.next_queue_gen.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
     fn logged_in(&self) -> bool {
         !self.settings.lock().unwrap().cookie.trim().is_empty()
     }
@@ -214,12 +225,12 @@ impl Shared {
 // ---------------------------------------------------------------------------
 
 enum PlayerCmd {
-    PlayTracks(Vec<TrackItem>, usize),
+    PlayTracks(Vec<TrackItem>, usize, u64),
     PlayIndex(usize),
-    PlayModeTracks(Vec<TrackItem>, String, RecommendationSource),
+    PlayModeTracks(Vec<TrackItem>, String, RecommendationSource, u64),
     AppendModeTracks(RecommendedBatch, u64),
     ModeRefillFailed(u64),
-    PlayQuery(String),
+    PlayQuery(String, u64),
     Next,
     Prev,
     Pause,
@@ -236,6 +247,7 @@ struct Player {
     engine: Arc<PlaybackEngine>,
     queue: Queue,
     queue_tracks: Vec<TrackItem>,
+    queue_gen: u64,
     mode_name: String,
     mode_source: Option<RecommendationSource>,
     mode_gen: u64,
@@ -262,7 +274,11 @@ impl Player {
 
     fn handle(&mut self, cmd: PlayerCmd) {
         match cmd {
-            PlayerCmd::PlayTracks(tracks, index) => {
+            PlayerCmd::PlayTracks(tracks, index, gen) => {
+                if gen < self.queue_gen {
+                    return; // superseded by a newer queue before it landed
+                }
+                self.queue_gen = gen;
                 self.failed.clear();
                 self.clear_mode();
                 self.queue_tracks = tracks.clone();
@@ -289,7 +305,11 @@ impl Player {
                     self.heartbeat();
                 }
             }
-            PlayerCmd::PlayModeTracks(tracks, mode_name, source) => {
+            PlayerCmd::PlayModeTracks(tracks, mode_name, source, gen) => {
+                if gen < self.queue_gen {
+                    return; // superseded by a newer queue before it landed
+                }
+                self.queue_gen = gen;
                 self.failed.clear();
                 self.clear_mode();
                 self.mode_name = mode_name;
@@ -300,7 +320,7 @@ impl Player {
                 self.maybe_refill();
                 self.heartbeat();
             }
-            PlayerCmd::PlayQuery(query) => {
+            PlayerCmd::PlayQuery(query, gen) => {
                 self.clear_mode();
                 let settings = self.shared.settings_snapshot();
                 let tx = self.shared.cmd_tx.clone();
@@ -308,7 +328,7 @@ impl Player {
                     let session = Session::new(settings);
                     match search_tracks(&session, &query) {
                         Ok(tracks) if !tracks.is_empty() => {
-                            let _ = tx.send(PlayerCmd::PlayTracks(tracks, 0));
+                            let _ = tx.send(PlayerCmd::PlayTracks(tracks, 0, gen));
                         }
                         Ok(_) => eprintln!("[svc] search {query:?}: no results"),
                         Err(err) => eprintln!("[svc] search {query:?} failed: {err}"),
@@ -639,6 +659,7 @@ impl Player {
         status.queue_len = self.queue.len();
         status.queue = self.queue_tracks.clone();
         status.mode_name = self.mode_name.clone();
+        status.queue_gen = self.queue_gen;
         status.error = snap.error.clone();
     }
 }
@@ -896,8 +917,9 @@ fn handle_request(shared: &Arc<Shared>, mut req: tiny_http::Request) {
                 match library::recommended_start(&session, &[]) {
                     Ok(rec) => {
                         let count = rec.tracks.len();
-                        let _ = shared.cmd_tx.send(PlayerCmd::PlayModeTracks(rec.tracks, "个性推荐".to_string(), rec.source));
-                        json_response(200, serde_json::json!({"ok": true, "mode": "个性推荐", "count": count}))
+                        let gen = shared.claim_queue_gen();
+                        let _ = shared.cmd_tx.send(PlayerCmd::PlayModeTracks(rec.tracks, "个性推荐".to_string(), rec.source, gen));
+                        json_response(200, serde_json::json!({"ok": true, "mode": "个性推荐", "count": count, "queue_gen": gen}))
                     }
                     Err(err) => json_response(502, serde_json::json!({"error": format!("加载推荐失败: {err}")})),
                 }
@@ -921,8 +943,9 @@ fn handle_request(shared: &Arc<Shared>, mut req: tiny_http::Request) {
                                 match library::recommended_scene_start(&session, scene, &[]) {
                                     Ok(rec) => {
                                         let count = rec.tracks.len();
-                                        let _ = shared.cmd_tx.send(PlayerCmd::PlayModeTracks(rec.tracks, name.clone(), rec.source));
-                                        json_response(200, serde_json::json!({"ok": true, "mode": name, "count": count}))
+                                        let gen = shared.claim_queue_gen();
+                                        let _ = shared.cmd_tx.send(PlayerCmd::PlayModeTracks(rec.tracks, name.clone(), rec.source, gen));
+                                        json_response(200, serde_json::json!({"ok": true, "mode": name, "count": count, "queue_gen": gen}))
                                     }
                                     Err(err) => json_response(502, serde_json::json!({"error": format!("启动模式失败: {err}")})),
                                 }
@@ -942,14 +965,16 @@ fn handle_request(shared: &Arc<Shared>, mut req: tiny_http::Request) {
                         if tracks.is_empty() {
                             json_response(400, serde_json::json!({"error": "empty tracks"}))
                         } else {
+                            let gen = shared.claim_queue_gen();
                             let _ = shared
                                 .cmd_tx
-                                .send(PlayerCmd::PlayTracks(tracks, play.index.unwrap_or(0)));
-                            json_response(200, serde_json::json!({"ok": true}))
+                                .send(PlayerCmd::PlayTracks(tracks, play.index.unwrap_or(0), gen));
+                            json_response(200, serde_json::json!({"ok": true, "queue_gen": gen}))
                         }
                     } else if let Some(query) = play.query {
-                        let _ = shared.cmd_tx.send(PlayerCmd::PlayQuery(query));
-                        json_response(200, serde_json::json!({"ok": true}))
+                        let gen = shared.claim_queue_gen();
+                        let _ = shared.cmd_tx.send(PlayerCmd::PlayQuery(query, gen));
+                        json_response(200, serde_json::json!({"ok": true, "queue_gen": gen}))
                     } else {
                         json_response(400, serde_json::json!({"error": "need tracks or query"}))
                     }
@@ -1104,6 +1129,15 @@ fn main() {
         status: Mutex::new(ServiceStatus::default()),
         cmd_tx,
         tap,
+        // Seeded from the clock so generations stay monotonic across
+        // service restarts: a restarted service must never reissue a
+        // generation the speaker already saw end.
+        next_queue_gen: AtomicU64::new(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        ),
     });
 
     {
@@ -1112,6 +1146,7 @@ fn main() {
             engine: engine.clone(),
             queue: Queue::new(vec![]),
             queue_tracks: Vec::new(),
+            queue_gen: 0,
             mode_name: String::new(),
             mode_source: None,
             mode_gen: 0,
