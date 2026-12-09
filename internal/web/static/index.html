@@ -248,7 +248,7 @@
       </div>
       <div style="margin-top:8px;">
         <label>后台决策模型 (标准 API)</label>
-        <input id="agentModel" type="text" placeholder="gemini-3.8-flash" />
+        <input id="agentModel" type="text" placeholder="gemini-latest-flash" />
       </div>
     </div>
 
@@ -546,7 +546,7 @@ function populateForm(s) {
   document.getElementById('thinkingLevel').value = g.thinking_level || 'low';
   document.getElementById('googleSearch').checked = !!g.google_search;
   document.getElementById('agentDelegate').checked = g.agent_mode !== 'direct';
-  document.getElementById('agentModel').value = g.agent_model || 'gemini-3.8-flash';
+  document.getElementById('agentModel').value = g.agent_model || 'gemini-latest-flash';
 
   const a = s.config.audio;
   document.getElementById('chimeEnabled').checked = !!a.chime_enabled;

@@ -143,7 +143,7 @@ func DefaultConfig() Config {
 			ThinkingLevel:         "low",
 			SessionIdleTimeoutSec: 120,
 			AgentMode:             "delegate",
-			AgentModel:            "gemini-3.8-flash",
+			AgentModel:            "gemini-latest-flash",
 		},
 		Audio: AudioConfig{
 			Volume:          160,
