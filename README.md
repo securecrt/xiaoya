@@ -89,6 +89,7 @@
 | 状态 | 灯效 |
 | :--- | :--- |
 | 待机 | 白色常亮 |
+| 退出收尾（告别后断连前） | 暗白色常亮 |
 | 连接中 / 思考中 | 蓝色闪烁（2.5Hz） |
 | 聆听（用户说话） | 绿色常亮 |
 | AI 说话 | 蓝色常亮 |
@@ -132,11 +133,18 @@
 ```
 
 ### Web 管理后台 (`http://10.0.0.110:8080`)
-* **快捷控制**：开始对话/打断、结束对话、禁麦开关、蓝牙 A2DP 音箱切换、硬件主音量滑块、提示音与灯环演示；
-* **Gemini Live 配置**：API Key（脱敏存储）、自定义 Base URL / HTTP/SOCKS5 代理、模型选择（`gemini-3.8-live` / `extended-thinking` / `gemini-2.5-flash-native-audio-latest`）、30 种官方音色、5 套内置人设预设、Google Search 联网开关；
+* **快捷控制**：开始对话/打断、结束对话、禁麦开关、蓝牙 A2DP 音箱切换、硬件主音量滑块（有效线性区间 `120~220`，避开静音死区与功放削波失真区）、提示音与灯环演示；
+* **Gemini Live 配置**：API Key（脱敏存储）、自定义 Base URL / HTTP/SOCKS5 代理、模型选择（`gemini-3.8-live` / `extended-thinking` / `gemini-2.5-flash-native-audio-latest`）、官方音色选择（含 `zh-CN` 扩展音色与 30 种标准音色）、默认小雅管家系统提示词、Google Search 开关、后台委托决策模型（默认 `gemini-3-flash-preview`）与 **SearXNG 局域网搜索服务地址**；
 * **离线语音唤醒**：待机时原厂 turen 本地监听「晓雅晓雅」（后台仅一个启用开关）；唤醒后播唤醒应答、亮绿灯并建立 Gemini Live 对话；
 * **灯效与调试**：灯环亮度/配色/夜间关灯时段、按键与对话提示音开关；「系统」页带收音管线调试面板（30003 截获连接状态、块速率、当前电平 RMS/峰值、30200 事件通道、音频路由）；
 * **实时转写与文字播报**：通过 SSE 实时展示语音识别与 AI 回复文字，并支持网页直接输入文字触发语音播报。
+
+### 局域网 SearXNG 搜索服务（可选，零费用、无限次）
+在局域网主机或 NUC 上通过 Docker 启动 [`searxng/`](searxng/docker-compose.yml)（已开启 JSON 输出并关闭限流），再在音箱 Web 后台填写 `http://<主机IP>:8080` 即可供 `web_search` 工具调用（留空则自动退回内置 Bing RSS 兜底）：
+
+```sh
+cd searxng && docker compose up -d
+```
 
 ---
 
@@ -155,8 +163,8 @@
   - [x] 逆向原厂前端调试截获口（30003 BF.out）：配置搬迁 `/data` + bind mount 开启，会话收音改吃原厂处理后的流（波束 + AEC + 降噪），AEC 实测过关（大声放音残音不高于房间底噪）
   - [x] 删除自研 `sherpa-onnx` KWS、`arecord` 裸采集与麦克风分时交接：turenproc 常驻唯一收音路径，「单刀双掷」落为路由策略
 - [ ] **Phase 4 — 工具调用与智能家居联动**
-  - [x] 工具路由框架落地（`internal/app/tools.go` 注册表 + 分发），第一个工具 `end_conversation`：「退下」即主动结束会话
-  - [x] 混合决策架构：Live 只对话 + 一个 `delegate_to_agent` 转交工具，后台 3.8 Flash（`internal/decider`，标准 API、强制结构化决策）做全部工具决策并执行，搜索问答也走后台 grounding——Live 模型选择与搜索、工具可靠性脱钩（后台设置在 Gemini 配置页，可切回 direct 模式）
+  - [x] 工具路由框架落地（`internal/app/tools.go` 注册表 + 异步分发），已内置 `end_conversation`（结束对话）、`set_volume`（`120~220` 线性音量调节）、`switch_persona`（对话内临时人设切换，唤醒/重启自动恢复默认小雅管家）、`get_weather`（Open-Meteo 实时与 3 日预报）、`web_search`（可配置局域网 SearXNG `general`/`news` 频道 + 网页正文摘录）
+  - [x] 混合决策架构：Live 只负责对话 + 一个 `delegate_to_agent` 转交工具，后台默认 `gemini-3-flash-preview`（`internal/decider`，支持候选模型自动降级、`google_search` 关闭时单次直答），Live VAD 调优（`END_SENSITIVITY_LOW` + `1200ms` 静音判定）与播报排空收尾
   - 通过 Gemini Function Calling / MCP 接入 Home Assistant、闹钟提醒与局域网设备控制
 - [ ] **Phase 5 — 多助手分流（小雅小雅 / 魔镜魔镜 / 贾维斯）**
   - 三唤醒词分流：本地命令层、Gemini 对话与数字管家、Muse 代理（Gadget SDK），设计见 [`docs/voice-assistants.md`](docs/voice-assistants.md)
