@@ -43,13 +43,10 @@ type Callbacks struct {
 	OnSessionHandle   func(handle string)
 	OnGoAway          func(timeLeft string)
 	OnDisconnect      func(err error)
-	// OnToolCall executes one model function invocation and returns
-	// the result sent back to the model. It runs on the read loop,
-	// so it must return quickly; long work belongs in a goroutine
-	// started by the handler, with the response reporting that the
-	// work has begun. A nil callback (or a nil Response) answers
-	// the call with an error payload so the model's turn never
-	// stalls waiting for a response.
+	// OnToolCall executes one model function invocation asynchronously
+	// in its own goroutine and returns the result sent back to the
+	// model. A nil callback (or a nil Response) answers the call with
+	// an error payload so the model's turn never stalls.
 	OnToolCall func(id, name string, args map[string]any) ToolResult
 }
 

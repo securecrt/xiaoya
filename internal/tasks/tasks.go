@@ -301,11 +301,7 @@ func (m *Manager) tick() {
 				continue
 			}
 			if t.Repeat != "" {
-				tod := t.TimeOfDay
-				if tod == "" {
-					tod = t.FireAt.In(now.Location()).Format("15:04")
-					t.TimeOfDay = tod
-				}
+				tod := ensureTimeOfDay(t, now.Location())
 				if next, err := nextOccurrence(now, tod, t.Repeat); err == nil {
 					t.FireAt = next
 					changed = true
@@ -328,11 +324,7 @@ func (m *Manager) tick() {
 		t.LastRunAt = now
 		t.RunCount++
 		if t.Repeat != "" {
-			tod := t.TimeOfDay
-			if tod == "" {
-				tod = t.FireAt.In(now.Location()).Format("15:04")
-				t.TimeOfDay = tod
-			}
+			tod := ensureTimeOfDay(t, now.Location())
 			if next, err := nextOccurrence(now.Add(1*time.Second), tod, t.Repeat); err == nil {
 				t.FireAt = next
 			} else {
@@ -541,8 +533,15 @@ func matchesRepeat(wd time.Weekday, repeat string) bool {
 	}
 }
 
+func ensureTimeOfDay(t *Task, loc *time.Location) string {
+	if t.TimeOfDay == "" {
+		t.TimeOfDay = t.FireAt.In(loc).Format("15:04")
+	}
+	return t.TimeOfDay
+}
+
 func newID() string {
-	var b [4]byte
+	var b [8]byte
 	_, _ = rand.Read(b[:])
 	return hex.EncodeToString(b[:])
 }

@@ -33,10 +33,10 @@ import (
 //     so the model can recover verbally instead of stalling.
 //
 // Handler contract:
-//   - Handlers run on the gemini read loop. They should return
-//     quickly; the one sanctioned exception is the delegate
-//     handler, whose backend round trip is the product's core
-//     path and is hard-capped by a context timeout.
+//   - Handlers run asynchronously in their own goroutine spawned by
+//     the gemini client (see answerFunctionCalls), so they do not
+//     block incoming audio or turnComplete events, but must still
+//     bound external I/O with a context timeout.
 //   - Side effects that must wait for the model to finish speaking
 //     (like closing the session) follow the pending-flag pattern:
 //     set state now, let onGeminiTurnComplete act on it, and arm a

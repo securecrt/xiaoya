@@ -157,14 +157,7 @@ func (c *Controller) runAlarmRing(title string, maxDur time.Duration) error {
 	c.boostTaskVolume()
 	defer c.restoreTaskVolume()
 	// Pause any playing music so the alarm is heard clearly.
-	if c.musicPlayer != nil && c.musicPlayer.IsActive() {
-		c.musicPlayer.Stop()
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer cancel()
-			_ = c.musicClient.Pause(ctx)
-		}()
-	}
+	c.pauseMusicLocal(false)
 
 	ctx, cancel := context.WithTimeout(context.Background(), maxDur)
 	c.mu.Lock()

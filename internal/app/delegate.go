@@ -206,7 +206,7 @@ func (c *Controller) toolDelegate(args map[string]any) (string, gemini.ToolResul
 	case "answer":
 		answer := dec.Answer
 		via := "后台回答"
-		if dec.NeedsSearch && (googleSearch || strings.TrimSpace(answer) == "") {
+		if shouldRunGoogleSearch(dec, googleSearch) {
 			q := dec.SearchQuery
 			if q == "" {
 				q = request
@@ -236,4 +236,14 @@ func (c *Controller) toolDelegate(args map[string]any) (string, gemini.ToolResul
 			"result": "这是闲聊，不需要后台执行任何动作，请直接自然地回应用户刚才的话。",
 		}}
 	}
+}
+
+// shouldRunGoogleSearch centralizes the rule for invoking the backend's
+// Google Search grounding pass: only when the decider requested search AND
+// either Google Search is enabled or the decider left answer empty.
+func shouldRunGoogleSearch(dec decider.Decision, googleSearchEnabled bool) bool {
+	if !dec.NeedsSearch {
+		return false
+	}
+	return googleSearchEnabled || strings.TrimSpace(dec.Answer) == ""
 }

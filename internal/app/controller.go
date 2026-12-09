@@ -390,20 +390,9 @@ func (c *Controller) StartConversation() error {
 	c.state = StateConnecting
 	c.reconnectAttempts = 0
 	c.lastError = ""
-	pauseMusic := c.musicPlayer.IsActive()
-	if pauseMusic {
-		c.musicPausedByConv = true
-	}
 	c.mu.Unlock()
 
-	if pauseMusic {
-		c.musicPlayer.Stop()
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer cancel()
-			_ = c.musicClient.Pause(ctx)
-		}()
-	}
+	c.pauseMusicLocal(true)
 
 	c.syncLEDState()
 	c.broadcastStatus()
@@ -943,16 +932,7 @@ func (c *Controller) onButtonEvent(ev input.EventType) {
 		if c.StopAlarm() {
 			return
 		}
-		if c.musicPlayer != nil && c.musicPlayer.IsActive() {
-			c.musicPlayer.Stop()
-			go func() {
-				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-				defer cancel()
-				_ = c.musicClient.Pause(ctx)
-			}()
-			c.mu.Lock()
-			c.musicPausedByConv = false
-			c.mu.Unlock()
+		if c.pauseMusicLocal(false) {
 			c.syncLEDState()
 			c.broadcastStatus()
 			return
@@ -1220,6 +1200,47 @@ func (c *Controller) autoReconnect(attempt int) {
 	c.broadcastStatus()
 }
 
+// pauseMusicLocal stops the local PCM music stream and asynchronously notifies
+// sodam-svc to pause. Returns true if music was actively playing.
+func (c *Controller) pauseMusicLocal(markPausedByConv bool) bool {
+	if c.musicPlayer == nil || !c.musicPlayer.IsActive() {
+		return false
+	}
+	c.mu.Lock()
+	c.musicPausedByConv = markPausedByConv
+	c.mu.Unlock()
+	c.musicPlayer.Stop()
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = c.musicClient.Pause(ctx)
+	}()
+	return true
+}
+
+// trimTranscriptsLocked caps the transcript ring buffer at 100 entries and
+// keeps activeUserIdx/activeModelIdx consistent. Caller must hold c.mu.
+func (c *Controller) trimTranscriptsLocked() {
+	const maxTranscripts = 100
+	if len(c.transcripts) <= maxTranscripts {
+		return
+	}
+	drop := len(c.transcripts) - maxTranscripts
+	c.transcripts = c.transcripts[drop:]
+	if c.activeUserIdx >= 0 {
+		c.activeUserIdx -= drop
+		if c.activeUserIdx < 0 {
+			c.activeUserIdx = -1
+		}
+	}
+	if c.activeModelIdx >= 0 {
+		c.activeModelIdx -= drop
+		if c.activeModelIdx < 0 {
+			c.activeModelIdx = -1
+		}
+	}
+}
+
 // appendToolTranscript records a tool invocation in the transcript
 // (role "tool") so the admin UI shows the agent controlling the
 // program, and the call history survives for debugging.
@@ -1232,22 +1253,7 @@ func (c *Controller) appendToolTranscript(text string) {
 		Text:      text,
 		Timestamp: time.Now().Format("15:04:05"),
 	})
-	if len(c.transcripts) > 100 {
-		removed := len(c.transcripts) - 100
-		c.transcripts = c.transcripts[removed:]
-		if c.activeUserIdx >= 0 {
-			c.activeUserIdx -= removed
-			if c.activeUserIdx < 0 {
-				c.activeUserIdx = -1
-			}
-		}
-		if c.activeModelIdx >= 0 {
-			c.activeModelIdx -= removed
-			if c.activeModelIdx < 0 {
-				c.activeModelIdx = -1
-			}
-		}
-	}
+	c.trimTranscriptsLocked()
 	tx := make([]TranscriptEntry, len(c.transcripts))
 	copy(tx, c.transcripts)
 	c.mu.Unlock()
@@ -1304,16 +1310,7 @@ func (c *Controller) appendTranscript(role, text string, interim bool) {
 		}
 	}
 
-	if len(c.transcripts) > 100 {
-		drop := len(c.transcripts) - 100
-		c.transcripts = c.transcripts[drop:]
-		if c.activeUserIdx >= 0 {
-			c.activeUserIdx -= drop
-		}
-		if c.activeModelIdx >= 0 {
-			c.activeModelIdx -= drop
-		}
-	}
+	c.trimTranscriptsLocked()
 	tx := make([]TranscriptEntry, len(c.transcripts))
 	copy(tx, c.transcripts)
 	c.mu.Unlock()
