@@ -353,11 +353,9 @@ func (c *Controller) renderFrame(now time.Time, elapsed float64) {
 			}
 		}
 	case st == StateListening:
-		// Green, steady: the user's turn to talk. Fixed green (not the
-		// configurable ListeningColor) so the signal stays unambiguous —
-		// a saved config may still carry the old cyan default.
+		baseR, baseG, baseB := parseHexColor(cfg.ListeningColor, 0, 255, 0)
 		for i := 0; i < numRingLEDs; i++ {
-			ring[i] = [3]uint8{0, 255, 0}
+			ring[i] = [3]uint8{baseR, baseG, baseB}
 		}
 	case st == StateThinking:
 		// The only flashing state: whole ring blinking in the thinking
@@ -369,10 +367,7 @@ func (c *Controller) renderFrame(now time.Time, elapsed float64) {
 			}
 		}
 	case st == StateSpeaking:
-		// Steady blue (the thinking colour, not flashing): the AI is
-		// talking. Green is reserved for "user's turn", so speaking must
-		// not use it.
-		baseR, baseG, baseB := parseHexColor(cfg.ThinkingColor, 32, 120, 255)
+		baseR, baseG, baseB := parseHexColor(cfg.SpeakingColor, 32, 120, 255)
 		for i := 0; i < numRingLEDs; i++ {
 			ring[i] = [3]uint8{baseR, baseG, baseB}
 		}

@@ -79,6 +79,12 @@
     textarea { min-height: 86px; resize: vertical; font-family: inherit; }
     .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
     .row3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+    .color-field { display: flex; align-items: center; gap: 6px; }
+    .color-field input[type="color"] {
+      width: 38px; height: 34px; padding: 2px; flex-shrink: 0; cursor: pointer;
+      background: #0d1424; border: 1px solid var(--border); border-radius: 8px;
+    }
+    .color-field input[type="text"] { font-family: monospace; }
     .switch-row {
       display: flex; align-items: center; justify-content: space-between;
       padding: 8px 0; border-bottom: 1px dashed rgba(255,255,255,0.06); font-size: 0.86rem;
@@ -281,9 +287,27 @@
       </div>
 
       <div class="row3">
-        <div><label>聆听灯色</label><input id="listeningColor" type="text" /></div>
-        <div><label>思考灯色</label><input id="thinkingColor" type="text" /></div>
-        <div><label>说话灯色</label><input id="speakingColor" type="text" /></div>
+        <div>
+          <label>聆听灯色</label>
+          <div class="color-field">
+            <input id="listeningColorPicker" type="color" oninput="syncColorPicker('listeningColor', this.value)" />
+            <input id="listeningColor" type="text" oninput="syncColorText('listeningColorPicker', this.value)" />
+          </div>
+        </div>
+        <div>
+          <label>思考灯色</label>
+          <div class="color-field">
+            <input id="thinkingColorPicker" type="color" oninput="syncColorPicker('thinkingColor', this.value)" />
+            <input id="thinkingColor" type="text" oninput="syncColorText('thinkingColorPicker', this.value)" />
+          </div>
+        </div>
+        <div>
+          <label>说话灯色</label>
+          <div class="color-field">
+            <input id="speakingColorPicker" type="color" oninput="syncColorPicker('speakingColor', this.value)" />
+            <input id="speakingColor" type="text" oninput="syncColorText('speakingColorPicker', this.value)" />
+          </div>
+        </div>
       </div>
 
       <div class="row2">
@@ -664,9 +688,9 @@ function populateForm(s) {
   const l = s.config.led;
   document.getElementById('ledBrightness').value = l.brightness;
   document.getElementById('nightBrightness').value = l.night_brightness;
-  document.getElementById('listeningColor').value = l.listening_color;
-  document.getElementById('thinkingColor').value = l.thinking_color;
-  document.getElementById('speakingColor').value = l.speaking_color;
+  setColorInput('listeningColor', 'listeningColorPicker', l.listening_color || '#00ff00');
+  setColorInput('thinkingColor', 'thinkingColorPicker', l.thinking_color || '#2078ff');
+  setColorInput('speakingColor', 'speakingColorPicker', l.speaking_color || '#2078ff');
   document.getElementById('nightStart').value = l.night_start;
   document.getElementById('nightEnd').value = l.night_end;
   document.getElementById('idleGlow').checked = !!l.idle_glow;
@@ -796,6 +820,23 @@ function renderTasks(list) {
         </div>
       </div>`;
   }).join('');
+}
+
+function setColorInput(textId, pickerId, val) {
+  const v = (val || '').trim();
+  document.getElementById(textId).value = v;
+  if (/^#[0-9a-fA-F]{6}$/.test(v)) {
+    document.getElementById(pickerId).value = v.toLowerCase();
+  }
+}
+function syncColorPicker(textId, val) {
+  document.getElementById(textId).value = val;
+}
+function syncColorText(pickerId, val) {
+  const v = (val || '').trim();
+  if (/^#[0-9a-fA-F]{6}$/.test(v)) {
+    document.getElementById(pickerId).value = v.toLowerCase();
+  }
 }
 
 async function createTask(e) {
