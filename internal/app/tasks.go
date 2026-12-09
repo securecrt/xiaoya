@@ -125,26 +125,30 @@ func (c *Controller) executeScheduledTask(t tasks.Task) error {
 		if raw == "" {
 			raw = t.Title
 		}
-		prompt := fmt.Sprintf("这是一条已经到点的定时任务，请直接执行并用自然温暖的简短口语向主人播报结果（不要再创建新的定时任务或提醒，不要追问）：%s", raw)
-		return c.runOneShotTaskSpeech(prompt)
+		return c.runAgentTask(raw)
 
 	default:
 		return c.runAlarmRing(t.Title, 30*time.Second)
 	}
 }
 
-func (c *Controller) runOneShotTaskSpeech(prompt string) error {
-	c.StopAlarm()
-	// Wait briefly if a user voice conversation is actively in progress.
+// waitForNoSession waits briefly for an active user conversation
+// to end so a scheduled task does not barge into it.
+func (c *Controller) waitForNoSession() {
 	for i := 0; i < 15; i++ {
 		c.mu.Lock()
 		busy := c.session != nil
 		c.mu.Unlock()
 		if !busy {
-			break
+			return
 		}
 		time.Sleep(2 * time.Second)
 	}
+}
+
+func (c *Controller) runOneShotTaskSpeech(prompt string) error {
+	c.StopAlarm()
+	c.waitForNoSession()
 	c.boostTaskVolume()
 	if err := c.SpeakText(prompt); err != nil {
 		c.restoreTaskVolume()
@@ -152,6 +156,74 @@ func (c *Controller) runOneShotTaskSpeech(prompt string) error {
 	}
 	c.requestTaskSessionEnd()
 	return nil
+}
+
+// runAgentTask executes a scheduled agent instruction through the
+// backend decider directly, then announces the outcome by voice.
+// The instruction is already complete in writing; routing it
+// through the Live voice model and hoping the model relays it
+// proved unreliable — most task sessions sat silent until the
+// failsafe closed them, and the instruction died without a trace.
+// The decider must answer with a tool call, an answer, or an
+// explicit no_action, so the outcome is always known here.
+func (c *Controller) runAgentTask(instruction string) error {
+	c.StopAlarm()
+	c.waitForNoSession()
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	_, res := c.decideAndExecute(ctx, instruction, instruction)
+	cancel()
+	outcome, failed := agentOutcomeText(res)
+	if failed {
+		_ = c.runOneShotTaskSpeech(fmt.Sprintf("定时任务执行失败，请用简短口语向主人致歉并说明这个任务没能完成：%s", instruction))
+		return fmt.Errorf("agent task failed: %s", outcome)
+	}
+	return c.runOneShotTaskSpeech(fmt.Sprintf("定时任务已执行完毕，请用自然温暖的简短口语向主人播报这个结果（不要追问、不要开启新话题）：%s", outcome))
+}
+
+// agentOutcomeText flattens a decision result into one speakable
+// sentence and reports whether the decision ended in failure.
+func agentOutcomeText(res gemini.ToolResult) (string, bool) {
+	resp := res.Response
+	if resp == nil {
+		return "已执行。", false
+	}
+	if msg, _ := resp["error"].(string); msg != "" {
+		return msg, true
+	}
+	if ans, _ := resp["answer"].(string); strings.TrimSpace(ans) != "" {
+		return ans, false
+	}
+	if results, ok := resp["results"].([]map[string]any); ok {
+		parts := make([]string, 0, len(results))
+		failed := false
+		for _, r := range results {
+			if msg, _ := r["error"].(string); msg != "" {
+				failed = true
+				parts = append(parts, msg)
+				continue
+			}
+			if inner, ok := r["result"].(map[string]any); ok {
+				if msg, _ := inner["message"].(string); msg != "" {
+					parts = append(parts, msg)
+					continue
+				}
+				if msg, _ := inner["error"].(string); msg != "" {
+					failed = true
+					parts = append(parts, msg)
+					continue
+				}
+			}
+			parts = append(parts, "已执行一项操作。")
+		}
+		return strings.Join(parts, " "), failed
+	}
+	if msg, _ := resp["message"].(string); msg != "" {
+		return msg, false
+	}
+	if msg, _ := resp["result"].(string); msg != "" {
+		return msg, false
+	}
+	return "已执行。", false
 }
 
 func (c *Controller) runAlarmRing(title string, maxDur time.Duration) error {

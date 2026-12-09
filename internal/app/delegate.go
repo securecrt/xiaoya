@@ -123,14 +123,6 @@ func (c *Controller) toolDelegate(args map[string]any) (string, gemini.ToolResul
 		}}
 	}
 
-	client, err := c.newDecider()
-	if err != nil {
-		log.Printf("delegate: build decider: %v", err)
-		return "delegate_to_agent · 后台不可用", gemini.ToolResult{Response: map[string]any{
-			"error": "后台暂时不可用，请向用户致歉并建议稍后再试。",
-		}}
-	}
-
 	// Ground truth first: the decider judges the user's own
 	// words; the Live model's paraphrase rides along as context.
 	userText := request
@@ -140,6 +132,28 @@ func (c *Controller) toolDelegate(args map[string]any) (string, gemini.ToolResul
 
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
+	return c.decideAndExecute(ctx, userText, request)
+}
+
+// decideAndExecute runs the backend decider on an instruction and
+// executes its decision, returning the display string and tool
+// result the Live relay would receive. Two callers share it: the
+// delegate_to_agent tool (voice path) and scheduled agent tasks.
+// A written task instruction must never depend on the voice model
+// relaying it — in a task session the model often never acts on
+// the injected text at all, and the instruction silently dies.
+// The decider is forced to answer with a tool call, an answer, or
+// an explicit no_action, so execution here is deterministic: the
+// action happens, or the failure is reported — never dropped.
+func (c *Controller) decideAndExecute(ctx context.Context, userText, searchFallback string) (string, gemini.ToolResult) {
+	client, err := c.newDecider()
+	if err != nil {
+		log.Printf("delegate: build decider: %v", err)
+		return "delegate_to_agent · 后台不可用", gemini.ToolResult{Response: map[string]any{
+			"error": "后台暂时不可用，请向用户致歉并建议稍后再试。",
+		}}
+	}
+
 	googleSearch := c.cfgMgr.Get().Gemini.GoogleSearch
 	now := time.Now()
 	_, offsetSec := now.Zone()
@@ -219,7 +233,7 @@ func (c *Controller) toolDelegate(args map[string]any) (string, gemini.ToolResul
 		if shouldRunGoogleSearch(dec, googleSearch) {
 			q := dec.SearchQuery
 			if q == "" {
-				q = request
+				q = searchFallback
 			}
 			res, err := client.AnswerWithSearch(ctx, agentSearchPrompt, q)
 			if err != nil {
