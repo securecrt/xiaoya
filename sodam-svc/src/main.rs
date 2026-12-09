@@ -26,8 +26,20 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use sodam_core::library::SearchScope;
 use sodam_core::login::LoginStatus;
 use sodam_core::{PlaybackEngine, Queue, Session, Settings, TrackItem};
+
+/// Song search used for both /search and PlayQuery. The quick `Session::search`
+/// only returns a handful of hits (often 4), so prefer the official search
+/// page's combined search (up to 30 per page) and fall back to the quick
+/// search when that yields no tracks or fails.
+fn search_tracks(session: &Session, query: &str) -> Result<Vec<TrackItem>, String> {
+    match session.search_scope(query, SearchScope::All) {
+        Ok(results) if !results.tracks.is_empty() => Ok(results.tracks),
+        _ => session.search(query).map_err(|e| e.to_string()),
+    }
+}
 
 // ---------------------------------------------------------------------------
 // PCM tap: the drainer pulls the rodio mixer in real time (the pull
@@ -243,7 +255,7 @@ impl Player {
                 let tx = self.shared.cmd_tx.clone();
                 std::thread::spawn(move || {
                     let session = Session::new(settings);
-                    match session.search(&query) {
+                    match search_tracks(&session, &query) {
                         Ok(tracks) if !tracks.is_empty() => {
                             let _ = tx.send(PlayerCmd::PlayTracks(tracks, 0));
                         }
@@ -555,7 +567,7 @@ fn handle_request(shared: &Arc<Shared>, mut req: tiny_http::Request) {
                 json_response(400, serde_json::json!({"error": "missing q"}))
             } else {
                 let session = Session::new(shared.settings_snapshot());
-                match session.search(&q) {
+                match search_tracks(&session, &q) {
                     Ok(tracks) => json_response(200, serde_json::json!({"tracks": tracks})),
                     Err(err) => {
                         json_response(502, serde_json::json!({"error": format!("搜索失败: {err}")}))
