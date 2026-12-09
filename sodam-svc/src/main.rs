@@ -613,12 +613,16 @@ impl Player {
                 self.on_queue_exhausted();
             }
         }
+        // "loading" must outrank "stopped": while a fresh queue's
+        // first track is still downloading, the engine has no track
+        // yet, and reporting "stopped" here makes the speaker tear
+        // down its stream player before playback even starts.
         let state = if snap.playing {
             "playing"
-        } else if snap.track_id.is_empty() {
-            "stopped"
         } else if self.loading {
             "loading"
+        } else if snap.track_id.is_empty() {
+            "stopped"
         } else {
             "paused"
         };
