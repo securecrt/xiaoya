@@ -13,10 +13,8 @@ import (
 	"xiaoya-ai/internal/audio"
 	"xiaoya-ai/internal/bluetooth"
 	"xiaoya-ai/internal/config"
-	"xiaoya-ai/internal/executil"
 	"xiaoya-ai/internal/gemini"
 	"xiaoya-ai/internal/input"
-	"xiaoya-ai/internal/kws"
 	"xiaoya-ai/internal/led"
 	"xiaoya-ai/internal/system"
 	"xiaoya-ai/internal/turen"
@@ -42,24 +40,46 @@ type TranscriptEntry struct {
 	Timestamp string `json:"timestamp"`
 }
 
+// WakeStatus reports the stock turen wake path for the admin UI.
+type WakeStatus struct {
+	Enabled         bool   `json:"enabled"`
+	Engine          string `json:"engine"`
+	EventsConnected bool   `json:"events_connected"`
+	Ready           bool   `json:"ready"`
+	LastKeyword     string `json:"last_keyword"`
+	LastTriggeredAt string `json:"last_triggered_at"`
+}
+
+// DebugInfo exposes the stock audio pipeline's live counters for
+// the admin UI's debug panel: is the processed-audio tap flowing,
+// how fast, and how loud.
+type DebugInfo struct {
+	TapConnected         bool    `json:"tap_connected"`
+	TapBlocksPerSec      int     `json:"tap_blocks_per_sec"`
+	TapTotalBlocks       uint64  `json:"tap_total_blocks"`
+	TapRMS               float64 `json:"tap_rms"`
+	TapPeak              float64 `json:"tap_peak"`
+	TurenEventsConnected bool    `json:"turen_events_connected"`
+	Route                string  `json:"route"` // "session" while frames flow to Gemini, else "idle"
+}
+
 type StatusSnapshot struct {
-	State           State              `json:"state"`
-	Volume          int                `json:"volume"`
-	Muted           bool               `json:"muted"`
-	BluetoothActive bool               `json:"bluetooth_active"`
-	Bluetooth       bluetooth.Status   `json:"bluetooth"`
-	GeminiConnected bool               `json:"gemini_connected"`
-	LastError       string             `json:"last_error"`
-	MicLevel        float64            `json:"mic_level"`
-	SpeakerLevel    float64            `json:"speaker_level"`
-	ChannelRMS      [8]float64         `json:"channel_rms"`
-	CaptureRunning  bool               `json:"capture_running"`
-	WakeWord        kws.Status         `json:"wake_word"`
-	System          system.Status      `json:"system"`
-	Config          config.Config      `json:"config"`
-	Presets         []config.Preset    `json:"presets"`
-	Voices          []string           `json:"voices"`
-	Transcripts     []TranscriptEntry  `json:"transcripts"`
+	State           State             `json:"state"`
+	Volume          int               `json:"volume"`
+	Muted           bool              `json:"muted"`
+	BluetoothActive bool              `json:"bluetooth_active"`
+	Bluetooth       bluetooth.Status  `json:"bluetooth"`
+	GeminiConnected bool              `json:"gemini_connected"`
+	LastError       string            `json:"last_error"`
+	MicLevel        float64           `json:"mic_level"`
+	SpeakerLevel    float64           `json:"speaker_level"`
+	WakeWord        WakeStatus        `json:"wake_word"`
+	Debug           DebugInfo         `json:"debug"`
+	System          system.Status     `json:"system"`
+	Config          config.Config     `json:"config"`
+	Presets         []config.Preset   `json:"presets"`
+	Voices          []string          `json:"voices"`
+	Transcripts     []TranscriptEntry `json:"transcripts"`
 }
 
 type SSEEvent struct {
@@ -71,20 +91,13 @@ type Controller struct {
 	cfgMgr      *config.Manager
 	ledCtrl     *led.Controller
 	playback    *audio.Playback
-	capture     *audio.Capture
 	buttons     *input.Watcher
 	btMgr       *bluetooth.Manager
-	spotter     *kws.Spotter
 	turenClient *turen.Client
-
-	turenStarted   bool
-	spotterStarted bool
+	tapClient   *turen.TapClient
 
 	lastWakeKeyword string
 	lastWakeAt      time.Time
-
-	micMu    sync.Mutex
-	micOwner micOwnerKind
 
 	mu                sync.Mutex
 	state             State
@@ -146,23 +159,7 @@ func NewController(cfgMgr *config.Manager, hardwareEnabled bool) *Controller {
 	}
 
 	if hardwareEnabled {
-		c.capture = audio.NewCapture(
-			audio.CaptureSettings{
-				MicChannel: cfg.Audio.MicChannel,
-				MicGain:    cfg.Audio.MicGain,
-				EchoMode:   cfg.Audio.EchoMode,
-			},
-			c.playback.IsPlaying,
-			c.onAudioFrame,
-		)
 		c.buttons = input.NewWatcher("", c.onButtonEvent)
-		c.spotter = kws.NewSpotter(kws.Config{
-			Enabled:   cfg.WakeWord.Enabled,
-			Keywords:  cfg.WakeWord.Keywords,
-			Score:     cfg.WakeWord.Score,
-			Threshold: cfg.WakeWord.Threshold,
-			Threads:   cfg.WakeWord.Threads,
-		}, c.onWakeWord)
 		c.turenClient = &turen.Client{
 			OnWake: func() { c.onWakeWord("晓雅晓雅") },
 			OnEvent: func(typ int) {
@@ -173,6 +170,9 @@ func NewController(cfgMgr *config.Manager, hardwareEnabled bool) *Controller {
 				}
 			},
 		}
+		c.tapClient = &turen.TapClient{
+			OnFrame: c.onTapFrame,
+		}
 	}
 
 	c.cachedSys = system.Collect()
@@ -182,24 +182,15 @@ func NewController(cfgMgr *config.Manager, hardwareEnabled bool) *Controller {
 func (c *Controller) Start() {
 	c.ledCtrl.Start()
 	c.playback.Start()
-	if c.turenWakeConfigured() {
-		// Stock wake engine: turenproc owns the mic while idle (the
-		// boot script no longer stops it). Capture and the built-in
-		// spotter stay off; the reconciler in housekeepLoop hands the
-		// mic back and forth from here.
-		c.startTurenClient()
-	} else {
-		if c.capture != nil {
-			c.capture.Start()
-		}
-		if c.spotter != nil && !c.spotterStarted {
-			c.spotter.Start()
-			c.spotterStarted = true
-		}
-		if c.capture != nil {
-			// KWS mode: turenproc must not hold the mic.
-			go c.systemctl("stop", "turenproc.service")
-		}
+	// The stock engine is the only mic path: turenproc runs
+	// permanently, the event client brings wake hits, and the tap
+	// client streams its processed audio (see onTapFrame for the
+	// routing policy).
+	if c.turenClient != nil {
+		go c.turenClient.Run(c.stopCh)
+	}
+	if c.tapClient != nil {
+		go c.tapClient.Run(c.stopCh)
 	}
 	if c.buttons != nil {
 		c.buttons.Start()
@@ -216,12 +207,6 @@ func (c *Controller) Stop() {
 	c.closeSession()
 	if c.buttons != nil {
 		c.buttons.Stop()
-	}
-	if c.spotter != nil && c.spotterStarted {
-		c.spotter.Stop()
-	}
-	if c.capture != nil {
-		c.capture.Stop()
 	}
 	c.playback.Stop()
 	c.ledCtrl.Stop()
@@ -267,10 +252,8 @@ func (c *Controller) Snapshot() StatusSnapshot {
 	c.mu.Unlock()
 
 	var micRMS float64
-	var chRMS [8]float64
-	var capRunning bool
-	if c.capture != nil {
-		micRMS, _, chRMS, capRunning = c.capture.Telemetry()
+	if c.tapClient != nil {
+		micRMS = c.tapClient.Stats().RMS
 	}
 
 	c.sysMu.RLock()
@@ -288,9 +271,8 @@ func (c *Controller) Snapshot() StatusSnapshot {
 		LastError:       lastErr,
 		MicLevel:        normalizeRMS(micRMS),
 		SpeakerLevel:    c.playback.OutputLevel(),
-		ChannelRMS:      chRMS,
-		CaptureRunning:  capRunning,
-		WakeWord:        c.spotterStatus(),
+		WakeWord:        c.wakeStatus(),
+		Debug:           c.debugInfo(),
 		System:          sys,
 		Config:          c.cfgMgr.Get().Masked(),
 		Presets:         config.BuiltInPresets(),
@@ -301,11 +283,6 @@ func (c *Controller) Snapshot() StatusSnapshot {
 
 // StartConversation connects to Gemini Live (if not already connected) and starts listening.
 func (c *Controller) StartConversation() error {
-	if c.turenWakeConfigured() {
-		// Take the mic from turenproc before anything else; the
-		// handover (~50 ms) overlaps the Gemini connect that follows.
-		c.micToApp()
-	}
 	c.mu.Lock()
 	if c.muted {
 		c.muted = false
@@ -531,47 +508,9 @@ func (c *Controller) ApplyConfig(oldCfg, newCfg config.Config) {
 	if newCfg.Audio.Volume != oldCfg.Audio.Volume {
 		_, _ = c.SetVolume(newCfg.Audio.Volume, false)
 	}
-	if c.capture != nil {
-		c.capture.UpdateSettings(audio.CaptureSettings{
-			MicChannel: newCfg.Audio.MicChannel,
-			MicGain:    newCfg.Audio.MicGain,
-			EchoMode:   newCfg.Audio.EchoMode,
-		})
-	}
 	c.ledCtrl.UpdateConfig(newCfg.LED)
-	if c.spotter != nil {
-		c.spotter.UpdateConfig(kws.Config{
-			Enabled:   newCfg.WakeWord.Enabled,
-			Keywords:  newCfg.WakeWord.Keywords,
-			Score:     newCfg.WakeWord.Score,
-			Threshold: newCfg.WakeWord.Threshold,
-			Threads:   newCfg.WakeWord.Threads,
-		})
-	}
-	if oldCfg.WakeWord.Source != newCfg.WakeWord.Source {
-		if newCfg.WakeWord.Source == config.WakeSourceTuren {
-			c.startTurenClient()
-			// Force the reconciler to re-evaluate mic ownership.
-			c.micMu.Lock()
-			c.micOwner = micUnknown
-			c.micMu.Unlock()
-		} else {
-			if c.capture != nil {
-				c.capture.Start()
-			}
-			if c.spotter != nil && !c.spotterStarted {
-				c.spotter.Start()
-				c.spotterStarted = true
-			}
-			go c.systemctl("stop", "turenproc.service")
-			c.micMu.Lock()
-			c.micOwner = micApp
-			c.micMu.Unlock()
-		}
-	} else if newCfg.WakeWord.Source == config.WakeSourceTuren && newCfg.WakeWord.Enabled {
-		// Wake was disabled at boot, so the client never started.
-		c.startTurenClient()
-	}
+	// The wake enable toggle needs no live action: both turen
+	// clients run permanently and onWakeWord checks the flag.
 
 	geminiChanged := oldCfg.Gemini.APIKey != newCfg.Gemini.APIKey ||
 		oldCfg.Gemini.APIBaseURL != newCfg.Gemini.APIBaseURL ||
@@ -795,16 +734,24 @@ func (c *Controller) closeSession() {
 	}
 }
 
-func (c *Controller) onAudioFrame(f audio.Frame) {
+// onTapFrame is the SPDT switch for the stock processed-audio
+// stream. The tap delivers frames continuously, in every state;
+// this routing policy is all that decides where they go:
+//
+//   - no session (idle, muted, Bluetooth, connecting): frames are
+//     dropped here — turenproc keeps hearing them for wake
+//     detection, which is its own business.
+//   - session active: frames stream to Gemini. The audio is the
+//     stock front-end's output (beamformed, echo-cancelled against
+//     the amplifier loopback, noise-suppressed), so the speaker's
+//     own playback does not pollute it and the user can talk over
+//     the assistant.
+func (c *Controller) onTapFrame(f turen.TapFrame) {
 	c.mu.Lock()
 	sess := c.session
 	st := c.state
 	muted := c.muted
 	c.mu.Unlock()
-
-	if st == StateIdle && !muted && !f.LoopbackActive && c.spotter != nil && c.cfgMgr.Get().WakeWord.Source == config.WakeSourceKWS {
-		c.spotter.Feed(f.PCM16k)
-	}
 
 	if muted || sess == nil || st == StateBluetooth || st == StateIdle || st == StateConnecting {
 		return
@@ -825,18 +772,18 @@ func (c *Controller) onAudioFrame(f audio.Frame) {
 	holdMic := time.Now().Before(c.micHoldUntil)
 	c.mu.Unlock()
 	if holdMic {
-		if err := sess.SendAudio(make([]byte, len(f.PCM16k))); err != nil {
+		if err := sess.SendAudio(make([]byte, len(f.PCM))); err != nil {
 			log.Printf("warn: send audio to gemini: %v", err)
 		}
 		return
 	}
 
-	if err := sess.SendAudio(f.PCM16k); err != nil {
+	if err := sess.SendAudio(f.PCM); err != nil {
 		log.Printf("warn: send audio to gemini: %v", err)
 		return
 	}
 
-	if f.MicRMS > 180 && !f.LoopbackActive {
+	if f.RMS > 180 {
 		c.mu.Lock()
 		c.lastActivityAt = time.Now()
 		c.mu.Unlock()
@@ -1136,30 +1083,43 @@ func (c *Controller) appendTranscript(role, text string, interim bool) {
 	c.broadcast("transcripts", tx)
 }
 
-func (c *Controller) spotterStatus() kws.Status {
-	if c.turenWakeConfigured() {
-		// Report the stock engine's state in the spotter's shape so
-		// the admin UI badge works for either engine. Ready means
-		// "armed": the subscription loop is running and re-connects
-		// on its own (it drops while a conversation owns the mic).
-		st := kws.Status{
-			Enabled:   c.cfgMgr.Get().WakeWord.Enabled,
-			Available: true,
-			Running:   c.turenStarted,
-			Ready:     c.turenStarted && c.cfgMgr.Get().WakeWord.Enabled,
-		}
-		c.mu.Lock()
-		st.LastKeyword = c.lastWakeKeyword
-		if !c.lastWakeAt.IsZero() {
-			st.LastTriggeredAt = c.lastWakeAt.Format("15:04:05")
-		}
-		c.mu.Unlock()
-		return st
+func (c *Controller) wakeStatus() WakeStatus {
+	enabled := c.cfgMgr.Get().WakeWord.Enabled
+	events := c.turenClient != nil && c.turenClient.Connected()
+	st := WakeStatus{
+		Enabled:         enabled,
+		Engine:          "turen (stock)",
+		EventsConnected: events,
+		Ready:           enabled && events,
 	}
-	if c.spotter != nil {
-		return c.spotter.Status()
+	c.mu.Lock()
+	st.LastKeyword = c.lastWakeKeyword
+	if !c.lastWakeAt.IsZero() {
+		st.LastTriggeredAt = c.lastWakeAt.Format("15:04:05")
 	}
-	return kws.Status{Enabled: c.cfgMgr.Get().WakeWord.Enabled}
+	c.mu.Unlock()
+	return st
+}
+
+func (c *Controller) debugInfo() DebugInfo {
+	d := DebugInfo{Route: "idle"}
+	if c.turenClient != nil {
+		d.TurenEventsConnected = c.turenClient.Connected()
+	}
+	if c.tapClient != nil {
+		ts := c.tapClient.Stats()
+		d.TapConnected = ts.Connected
+		d.TapBlocksPerSec = ts.BlocksPerSec
+		d.TapTotalBlocks = ts.TotalBlocks
+		d.TapRMS = ts.RMS
+		d.TapPeak = ts.Peak
+	}
+	c.mu.Lock()
+	if c.session != nil {
+		d.Route = "session"
+	}
+	c.mu.Unlock()
+	return d
 }
 
 func (c *Controller) onWakeWord(keyword string) {
@@ -1170,7 +1130,7 @@ func (c *Controller) onWakeWord(keyword string) {
 	c.mu.Unlock()
 	c.broadcast("wake", map[string]any{"keyword": keyword})
 	c.mu.Lock()
-	canStart := c.state == StateIdle && !c.muted && !c.btMgr.IsActive()
+	canStart := c.cfgMgr.Get().WakeWord.Enabled && c.state == StateIdle && !c.muted && !c.btMgr.IsActive()
 	c.mu.Unlock()
 	if canStart {
 		go func() {
@@ -1180,128 +1140,6 @@ func (c *Controller) onWakeWord(keyword string) {
 			}
 			c.playWakeAck()
 		}()
-	}
-}
-
-// --- Stock turen wake engine + mic handover -------------------------
-//
-// The ALSA capture device (hw:0,3) admits exactly one opener, and the
-// stock turenproc holds it while it listens for the wake word. The mic
-// therefore has exactly one owner at a time:
-//
-//   - turenproc, while idle: it listens, xiaoya-ai only subscribes to
-//     its event channel (no capture, no built-in spotter).
-//   - the app, while a conversation runs: turenproc is stopped and
-//     the arecord pipeline feeds Gemini.
-//   - nobody, while muted or in Bluetooth mode.
-//
-// StartConversation performs the wake-direction handover
-// synchronously (systemctl stop measures ~40 ms on device, hidden
-// under the Gemini connect). A reconciler on the housekeeping tick
-// performs the return handover and repairs any drift (crashed
-// turenproc, missed transition), so every session-end path — manual
-// stop, idle timeout, disconnect, mute, Bluetooth — lands in the
-// right ownership state within a few seconds.
-
-type micOwnerKind int
-
-const (
-	micUnknown micOwnerKind = iota
-	micApp
-	micTuren
-	micNone
-)
-
-// turenWakeConfigured reports whether the stock engine is the selected
-// wake source (regardless of the wake enable toggle).
-func (c *Controller) turenWakeConfigured() bool {
-	return c.turenClient != nil && c.cfgMgr.Get().WakeWord.Source == config.WakeSourceTuren
-}
-
-func (c *Controller) startTurenClient() {
-	if c.turenClient == nil || c.turenStarted {
-		return
-	}
-	c.turenStarted = true
-	go c.turenClient.Run(c.stopCh)
-}
-
-func (c *Controller) systemctl(action, unit string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	out, err := executil.CommandContext(ctx, "systemctl", action, unit).CombinedOutput()
-	if err != nil {
-		log.Printf("warn: systemctl %s %s: %v (%s)", action, unit, err, strings.TrimSpace(string(out)))
-	}
-}
-
-// micToApp stops turenproc and starts the capture pipeline.
-func (c *Controller) micToApp() {
-	c.micMu.Lock()
-	defer c.micMu.Unlock()
-	if c.micOwner == micApp {
-		return
-	}
-	c.systemctl("stop", "turenproc.service")
-	if c.capture != nil {
-		c.capture.Start()
-	}
-	c.micOwner = micApp
-	log.Printf("mic owner: app (capture running, turenproc stopped)")
-}
-
-// micToTuren stops capture and returns the mic to turenproc.
-func (c *Controller) micToTuren() {
-	c.micMu.Lock()
-	defer c.micMu.Unlock()
-	if c.micOwner == micTuren {
-		return
-	}
-	if c.capture != nil {
-		c.capture.Stop()
-	}
-	c.systemctl("start", "turenproc.service")
-	c.micOwner = micTuren
-	log.Printf("mic owner: turenproc (wake listening)")
-}
-
-// micOff releases the mic entirely (muted / Bluetooth / wake off).
-func (c *Controller) micOff() {
-	c.micMu.Lock()
-	defer c.micMu.Unlock()
-	if c.micOwner == micNone {
-		return
-	}
-	if c.capture != nil {
-		c.capture.Stop()
-	}
-	c.systemctl("stop", "turenproc.service")
-	c.micOwner = micNone
-	log.Printf("mic owner: none")
-}
-
-// reconcileMic drives mic ownership toward the state the controller
-// is in. Called on the housekeeping system tick (3 s).
-func (c *Controller) reconcileMic() {
-	if c.capture == nil || !c.turenWakeConfigured() {
-		return
-	}
-	if !c.cfgMgr.Get().WakeWord.Enabled {
-		c.micOff()
-		return
-	}
-	c.mu.Lock()
-	sess := c.session != nil
-	st := c.state
-	muted := c.muted
-	c.mu.Unlock()
-	switch {
-	case sess || st == StateConnecting || st == StateListening || st == StateThinking || st == StateSpeaking:
-		c.micToApp()
-	case st == StateIdle && !muted && !c.btMgr.IsActive():
-		c.micToTuren()
-	default: // muted or Bluetooth
-		c.micOff()
 	}
 }
 
@@ -1379,11 +1217,11 @@ func (c *Controller) housekeepLoop() {
 			c.onMeterTick()
 		case <-sysTick.C:
 			sys, bt := c.refreshSysStatus()
-			c.reconcileMic()
 			c.broadcast("system", map[string]any{
 				"system":    sys,
 				"bluetooth": bt,
-				"wake_word": c.spotterStatus(),
+				"wake_word": c.wakeStatus(),
+				"debug":     c.debugInfo(),
 			})
 		}
 	}
@@ -1391,9 +1229,8 @@ func (c *Controller) housekeepLoop() {
 
 func (c *Controller) onMeterTick() {
 	var micRMS float64
-	var chRMS [8]float64
-	if c.capture != nil {
-		micRMS, _, chRMS, _ = c.capture.Telemetry()
+	if c.tapClient != nil {
+		micRMS = c.tapClient.Stats().RMS
 	}
 	micLvl := normalizeRMS(micRMS)
 	spkLvl := c.playback.OutputLevel()
@@ -1430,7 +1267,6 @@ func (c *Controller) onMeterTick() {
 		"state":         st,
 		"mic_level":     micLvl,
 		"speaker_level": spkLvl,
-		"channel_rms":   chRMS,
 	})
 }
 

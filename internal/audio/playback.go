@@ -285,3 +285,13 @@ func synthTone(freqHz float64, durationMs int, amp float64) []byte {
 	}
 	return out
 }
+
+func clampInt16(v float64) int16 {
+	if v > 32767 {
+		return 32767
+	}
+	if v < -32768 {
+		return -32768
+	}
+	return int16(math.Round(v))
+}
