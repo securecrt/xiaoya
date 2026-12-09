@@ -34,7 +34,7 @@ const (
 
 type TranscriptEntry struct {
 	ID        int64  `json:"id"`
-	Role      string `json:"role"` // "user" or "model"
+	Role      string `json:"role"` // "user", "model", or "tool" (tool invocation record)
 	Text      string `json:"text"`
 	Interim   bool   `json:"interim"`
 	Timestamp string `json:"timestamp"`
@@ -104,6 +104,7 @@ type Controller struct {
 	muted             bool
 	greetingActive    bool
 	wakeAckActive     bool
+	endSessionPending bool // end_conversation tool called; close at turn end (see tools.go)
 	micHoldUntil      time.Time
 	volume            int
 	session           *gemini.Session
@@ -668,6 +669,10 @@ func (c *Controller) connectSession() error {
 		now.Format("2006-01-02 15:04:05 Monday"),
 		now.Format("MST -07:00"),
 	)
+	// Tool usage guidance (the tools themselves are declared in the
+	// session setup; see tools.go). Appended here rather than stored
+	// in the editable prompt so it applies to every persona preset.
+	sysPrompt += "\n\n[工具使用：你配备了工具。当用户明确表示要结束对话时（例如说「退下」「下去吧」「没事了」「你可以走了」「结束对话」），请调用 end_conversation 结束会话：先用一句话简短礼貌地告别，并同时调用该工具，会话会在你说完告别后自动关闭。用户没有结束意图时不要调用它，也不要向用户提及工具的存在。]"
 
 	dial := func(googleSearch bool) (*gemini.Session, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -682,6 +687,7 @@ func (c *Controller) connectSession() error {
 			GoogleSearch:  googleSearch,
 			ThinkingLevel: cfg.Gemini.ThinkingLevel,
 			ResumeHandle:  handle,
+			Functions:     c.toolDeclarations(),
 		}, gemini.Callbacks{
 			OnAudio:            c.onGeminiAudio,
 			OnInputTranscript:  c.onGeminiInputTranscript,
@@ -691,6 +697,7 @@ func (c *Controller) connectSession() error {
 			OnSessionHandle:    c.onGeminiSessionHandle,
 			OnGoAway:           c.onGeminiGoAway,
 			OnDisconnect:       c.onGeminiDisconnect,
+			OnToolCall:         c.dispatchToolCall,
 		})
 	}
 
@@ -727,6 +734,7 @@ func (c *Controller) closeSession() {
 	c.session = nil
 	c.greetingActive = false
 	c.wakeAckActive = false
+	c.endSessionPending = false
 	c.micHoldUntil = time.Time{}
 	c.mu.Unlock()
 	if sess != nil {
@@ -900,10 +908,22 @@ func (c *Controller) onGeminiTurnComplete(interactionStatus string) {
 		c.wakeAckActive = false
 		c.micHoldUntil = time.Time{}
 	}
+	endPending := c.endSessionPending
+	if endPending {
+		c.endSessionPending = false
+	}
 	c.mu.Unlock()
 	c.broadcastStatus()
 	if greetingDone {
 		log.Printf("startup greeting finished; closing greeting session")
+		c.StopConversation()
+		return
+	}
+	if endPending {
+		// The model called end_conversation this turn ("退下"): its
+		// farewell has been spoken, so close the session now instead
+		// of waiting for the idle timeout.
+		log.Printf("tool end_conversation: turn complete, closing session")
 		c.StopConversation()
 	}
 }
@@ -1015,6 +1035,41 @@ func isTransientNetErr(err error) bool {
 		}
 	}
 	return true
+}
+
+// appendToolTranscript records a tool invocation in the transcript
+// (role "tool") so the admin UI shows the agent controlling the
+// program, and the call history survives for debugging.
+func (c *Controller) appendToolTranscript(text string) {
+	c.mu.Lock()
+	c.nextTranscriptID++
+	c.transcripts = append(c.transcripts, TranscriptEntry{
+		ID:        c.nextTranscriptID,
+		Role:      "tool",
+		Text:      text,
+		Timestamp: time.Now().Format("15:04:05"),
+	})
+	if len(c.transcripts) > 100 {
+		removed := len(c.transcripts) - 100
+		c.transcripts = c.transcripts[removed:]
+		if c.activeUserIdx >= 0 {
+			c.activeUserIdx -= removed
+			if c.activeUserIdx < 0 {
+				c.activeUserIdx = -1
+			}
+		}
+		if c.activeModelIdx >= 0 {
+			c.activeModelIdx -= removed
+			if c.activeModelIdx < 0 {
+				c.activeModelIdx = -1
+			}
+		}
+	}
+	tx := make([]TranscriptEntry, len(c.transcripts))
+	copy(tx, c.transcripts)
+	c.mu.Unlock()
+
+	c.broadcast("transcripts", tx)
 }
 
 func (c *Controller) appendTranscript(role, text string, interim bool) {
