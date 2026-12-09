@@ -126,7 +126,12 @@ func (c *Controller) toolDelegate(args map[string]any) (string, gemini.ToolResul
 
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
-	dec, err := client.Decide(ctx, agentDeciderPrompt, c.deciderHistory(), userText, c.actionDeclarations())
+	googleSearch := c.cfgMgr.Get().Gemini.GoogleSearch
+	prompt := agentDeciderPrompt
+	if !googleSearch {
+		prompt += "\n当前未启用 Google 内置搜索：请不要将 needs_search 设为 true；查天气请调用 get_weather，需要联网查实时信息、新闻或网页资料请调用 web_search，其余一般常识问答直接把简短、口语化、适合朗读的答案写进 answer。"
+	}
+	dec, err := client.Decide(ctx, prompt, c.deciderHistory(), userText, c.actionDeclarations())
 	if err != nil {
 		log.Printf("delegate: decide failed: %v", err)
 		return "delegate_to_agent · 后台决策失败", gemini.ToolResult{Response: map[string]any{
@@ -151,7 +156,7 @@ func (c *Controller) toolDelegate(args map[string]any) (string, gemini.ToolResul
 	case "answer":
 		answer := dec.Answer
 		via := "后台回答"
-		if dec.NeedsSearch {
+		if dec.NeedsSearch && (googleSearch || strings.TrimSpace(answer) == "") {
 			q := dec.SearchQuery
 			if q == "" {
 				q = request

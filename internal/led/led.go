@@ -54,6 +54,7 @@ const (
 	StateSpeaking   State = "speaking"
 	StateMuted      State = "muted"
 	StateBluetooth  State = "bluetooth"
+	StateClosing    State = "closing"
 	StateError      State = "error"
 )
 
@@ -373,6 +374,12 @@ func (c *Controller) renderFrame(now time.Time, elapsed float64) {
 		baseR, baseG, baseB := parseHexColor(cfg.ThinkingColor, 32, 120, 255)
 		for i := 0; i < numRingLEDs; i++ {
 			ring[i] = [3]uint8{baseR, baseG, baseB}
+		}
+	case st == StateClosing:
+		// Dim white: farewell finished, session is winding down before
+		// returning to normal idle white.
+		for i := 0; i < numRingLEDs; i++ {
+			ring[i] = [3]uint8{45, 45, 45}
 		}
 	default: // StateIdle
 		// White, steady: powered on and ready. Fixed white (not the

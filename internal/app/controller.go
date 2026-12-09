@@ -104,7 +104,8 @@ type Controller struct {
 	muted             bool
 	greetingActive    bool
 	wakeAckActive     bool
-	endSessionPending bool // end_conversation tool called; close at turn end (see tools.go)
+	endSessionPending   bool   // end_conversation tool called; close at turn end (see tools.go)
+	activePersonaPrompt string // runtime persona override (reset on session end / boot)
 	micHoldUntil      time.Time
 	volume            int
 	session           *gemini.Session
@@ -131,9 +132,40 @@ type Controller struct {
 	once   sync.Once
 }
 
+const (
+	minAudibleVolume  = 120
+	maxHardwareVolume = 220
+)
+
+func volumeRawToPct(raw int) int {
+	if raw <= minAudibleVolume {
+		if raw <= 0 {
+			return 0
+		}
+		return 1
+	}
+	if raw >= maxHardwareVolume {
+		return 100
+	}
+	return raw - minAudibleVolume
+}
+
+func volumePctToRaw(pct int) int {
+	if pct <= 0 {
+		return 0
+	}
+	if pct >= 100 {
+		return maxHardwareVolume
+	}
+	return minAudibleVolume + pct
+}
+
 func NewController(cfgMgr *config.Manager, hardwareEnabled bool) *Controller {
 	cfg := cfgMgr.Get()
 	vol := cfg.Audio.Volume
+	if vol > maxHardwareVolume {
+		vol = maxHardwareVolume
+	}
 	if hardwareEnabled {
 		if _, err := audio.SetMasterVolume(vol); err != nil {
 			log.Printf("warn: set initial volume %d failed: %v", vol, err)
@@ -354,6 +386,7 @@ func (c *Controller) StopConversation() {
 	}
 	c.activeUserIdx = -1
 	c.activeModelIdx = -1
+	c.activePersonaPrompt = ""
 	c.mu.Unlock()
 
 	if c.cfgMgr.Get().Audio.ChimeEnabled && !c.btMgr.IsActive() {
@@ -438,12 +471,12 @@ func (c *Controller) ToggleMute() {
 	c.SetMute(next)
 }
 
-// SetVolume updates hardware Master volume (0..255), shows the LED bar, and updates config.
+// SetVolume updates hardware Master volume (0..maxHardwareVolume), shows the LED bar, and updates config.
 func (c *Controller) SetVolume(vol int, persist bool) (int, error) {
 	if vol < 0 {
 		vol = 0
-	} else if vol > 255 {
-		vol = 255
+	} else if vol > maxHardwareVolume {
+		vol = maxHardwareVolume
 	}
 	if _, err := audio.SetMasterVolume(vol); err != nil {
 		log.Printf("warn: amixer set Master %d: %v", vol, err)
@@ -452,7 +485,7 @@ func (c *Controller) SetVolume(vol int, persist bool) (int, error) {
 	c.volume = vol
 	c.mu.Unlock()
 
-	c.ledCtrl.ShowVolumeOverlay(vol)
+	c.ledCtrl.ShowVolumeOverlay((volumeRawToPct(vol)*255 + 50) / 100)
 	if persist {
 		_, _ = c.cfgMgr.Update(func(cfg *config.Config) {
 			cfg.Audio.Volume = vol
@@ -638,7 +671,7 @@ func (c *Controller) tryGreeting(text string) bool {
 	c.syncLEDState()
 	c.broadcastStatus()
 
-	prompt := "请一字不差地说出这句开场白，不要添加任何其他内容：" + text
+	prompt := "请用标准普通话自然说出这句开场白（注意“小雅”读作 xiǎo yǎ，“雅”是第三声），不要添加任何其他内容，也不要念出拼音：" + text
 	if err := sess.SendText(prompt); err != nil {
 		log.Printf("startup greeting send failed: %v", err)
 		c.mu.Lock()
@@ -661,9 +694,15 @@ func (c *Controller) connectSession() error {
 	now := time.Now()
 	_, offsetSec := now.Zone()
 	offsetHours := offsetSec / 3600
+	c.mu.Lock()
+	basePrompt := c.activePersonaPrompt
+	c.mu.Unlock()
+	if basePrompt == "" {
+		basePrompt = cfg.Gemini.SystemPrompt
+	}
 	sysPrompt := fmt.Sprintf(
 		"%s\n\n[设备时间与位置参考：音箱当前所在时区为 %s（UTC%+d），建立连接时的本地时间为 %s（%s）。当用户询问当前时间、日期或早晚时，请务必按该本地时区和当前时间推算回答，不要默认使用北京时间。]",
-		cfg.Gemini.SystemPrompt,
+		basePrompt,
 		now.Location().String(),
 		offsetHours,
 		now.Format("2006-01-02 15:04:05 Monday"),
@@ -679,7 +718,7 @@ func (c *Controller) connectSession() error {
 	}
 	sysPrompt += "\n\n[语言：与用户交流一律使用简体中文。你的回复文字与转写文本都必须是简体中文，不要使用繁体字。]"
 
-	dial := func(googleSearch bool) (*gemini.Session, error) {
+	dial := func(googleSearch bool, resume string) (*gemini.Session, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		return gemini.Connect(ctx, gemini.ClientConfig{
@@ -691,7 +730,7 @@ func (c *Controller) connectSession() error {
 			SystemPrompt:  sysPrompt,
 			GoogleSearch:  googleSearch,
 			ThinkingLevel: cfg.Gemini.ThinkingLevel,
-			ResumeHandle:  handle,
+			ResumeHandle:  resume,
 			Functions:     c.toolDeclarations(),
 		}, gemini.Callbacks{
 			OnAudio:            c.onGeminiAudio,
@@ -707,10 +746,19 @@ func (c *Controller) connectSession() error {
 	}
 
 	var fallbackNote string
-	sess, err := dial(cfg.Gemini.GoogleSearch)
-	if err != nil && cfg.Gemini.GoogleSearch && strings.Contains(strings.ToLower(err.Error()), "quota") {
+	useSearch := cfg.Gemini.GoogleSearch
+	sess, err := dial(useSearch, handle)
+	if err != nil && handle != "" && isSessionConflictErr(err) {
+		log.Printf("gemini session resume conflict (%v), clearing resume handle and reconnecting fresh", err)
+		c.mu.Lock()
+		c.resumeHandle = ""
+		c.mu.Unlock()
+		handle = ""
+		sess, err = dial(useSearch, "")
+	}
+	if err != nil && useSearch && strings.Contains(strings.ToLower(err.Error()), "quota") {
 		log.Printf("gemini quota error with googleSearch=true (%v), retrying with googleSearch=false", err)
-		sess, err = dial(false)
+		sess, err = dial(false, handle)
 		if err == nil {
 			fallbackNote = "当前 API Key 不支持此模型的 Google Search 免费配额，已自动降级为不带搜索连接（可在后台关闭联网搜索或改用 gemini-2.5-flash-native-audio-latest）"
 		}
@@ -837,13 +885,19 @@ func (c *Controller) onButtonEvent(ev input.EventType) {
 	case input.EventVolUp:
 		c.ledCtrl.FlashButton(led.ButtonVolUp)
 		c.mu.Lock()
-		v := c.volume + 12
+		v := c.volume + 10
+		if v < minAudibleVolume {
+			v = minAudibleVolume
+		}
 		c.mu.Unlock()
 		_, _ = c.SetVolume(v, true)
 	case input.EventVolDown:
 		c.ledCtrl.FlashButton(led.ButtonVolDown)
 		c.mu.Lock()
-		v := c.volume - 12
+		v := c.volume - 10
+		if v < minAudibleVolume {
+			v = minAudibleVolume
+		}
 		c.mu.Unlock()
 		_, _ = c.SetVolume(v, true)
 	}
@@ -917,18 +971,47 @@ func (c *Controller) onGeminiTurnComplete(interactionStatus string) {
 	if endPending {
 		c.endSessionPending = false
 	}
+	sess := c.session
 	c.mu.Unlock()
 	c.broadcastStatus()
 	if greetingDone {
-		log.Printf("startup greeting finished; closing greeting session")
-		c.StopConversation()
+		log.Printf("startup greeting finished; waiting for playback to drain before closing")
+		go c.closeAfterPlayback(sess)
 		return
 	}
 	if endPending {
 		// The model called end_conversation this turn ("退下"): its
-		// farewell has been spoken, so close the session now instead
-		// of waiting for the idle timeout.
-		log.Printf("tool end_conversation: turn complete, closing session")
+		// farewell has been spoken, so wait for playback to drain and
+		// close the session now instead of waiting for the idle timeout.
+		log.Printf("tool end_conversation: turn complete, waiting for playback to drain before closing")
+		go c.closeAfterPlayback(sess)
+	}
+}
+
+// closeAfterPlayback waits for any queued speaker audio to finish playing
+// before closing the session, so greeting/farewell audio isn't truncated by
+// StopConversation's playback.Flush().
+func (c *Controller) closeAfterPlayback(sess *gemini.Session) {
+	if sess == nil {
+		return
+	}
+	deadline := time.Now().Add(6 * time.Second)
+	for time.Now().Before(deadline) {
+		c.mu.Lock()
+		cur := c.session
+		c.mu.Unlock()
+		if cur != sess {
+			return
+		}
+		if !c.playback.IsPlaying() {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	c.mu.Lock()
+	cur := c.session
+	c.mu.Unlock()
+	if cur == sess {
 		c.StopConversation()
 	}
 }
@@ -1011,7 +1094,7 @@ func (c *Controller) onGeminiDisconnect(err error) {
 
 func (c *Controller) autoReconnect(attempt int) {
 	log.Printf("gemini auto-reconnect attempt %d...", attempt)
-	time.Sleep(800 * time.Millisecond)
+	time.Sleep(1500 * time.Millisecond)
 
 	c.mu.Lock()
 	stillConnecting := c.state == StateConnecting && c.session == nil && !c.muted && !c.btMgr.IsActive()
@@ -1042,6 +1125,11 @@ func (c *Controller) autoReconnect(attempt int) {
 	c.mu.Unlock()
 	c.syncLEDState()
 	c.broadcastStatus()
+}
+
+func isSessionConflictErr(err error) bool {
+	s := strings.ToLower(err.Error())
+	return strings.Contains(s, "1008") || strings.Contains(s, "already connected")
 }
 
 func isTransientNetErr(err error) bool {
@@ -1256,7 +1344,12 @@ func (c *Controller) playWakeAck() {
 func (c *Controller) syncLEDState() {
 	c.mu.Lock()
 	st := c.state
+	closing := c.endSessionPending && st != StateSpeaking && st != StateIdle
 	c.mu.Unlock()
+	if closing {
+		c.ledCtrl.SetState(led.StateClosing)
+		return
+	}
 	c.ledCtrl.SetState(led.State(st))
 }
 

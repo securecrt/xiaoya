@@ -1,10 +1,16 @@
 package app
 
 import (
+	"context"
+	"fmt"
 	"log"
+	"strings"
 	"time"
 
+	"xiaoya-ai/internal/config"
 	"xiaoya-ai/internal/gemini"
+	"xiaoya-ai/internal/search"
+	"xiaoya-ai/internal/weather"
 )
 
 // Tool routing framework, in the hybrid architecture:
@@ -80,6 +86,77 @@ func (c *Controller) actionTools() []toolDef {
 			},
 			run: c.toolEndConversation,
 		},
+		{
+			decl: gemini.FunctionDeclaration{
+				Name: "set_volume",
+				Description: "调节音箱的播报和媒体音量（0% 到 100%），会直接改变硬件功放音量并点亮顶部灯环显示当前音量刻度。\n" +
+					"【何时必须调用】当用户要求调整音量时必须调用，例如：「声音大一点」「大声点」「响一点」「声音小一点」「小声点」「轻一点」「音量调到50%」「音量设为一半」「音量调到80」「音量最大」「音量最小」。\n" +
+					"【何时不要调用】用户只是在谈论音量、声音大小或别人说话声音太大，而不是让你调音箱音量时，不要调用。\n" +
+					"【调用方式】根据用户要求填写 action（set/up/down/max/min）：明确给出数值或比例（如「一半」=50）时用 action=\"set\" 并填写 percent（0..100）；相对调大/调小时用 action=\"up\" 或 \"down\"，默认 step=15（幅度较大如「大很多」可填 25~30）；「最大/拉满」用 action=\"max\"；「最小/最低」用 action=\"min\"。",
+				Parameters: &gemini.Schema{
+					Type: "OBJECT",
+					Properties: map[string]*gemini.Schema{
+						"action":  {Type: "STRING", Description: "调节方式：set（设为指定百分比）、up（调高）、down（调低）、max（最大）、min（最小）"},
+						"percent": {Type: "INTEGER", Description: "目标音量百分比（0..100），仅当 action=set 时使用"},
+						"step":    {Type: "INTEGER", Description: "相对调节幅度百分比（1..100，默认 15），当 action=up 或 down 时使用"},
+					},
+					Required: []string{"action"},
+				},
+			},
+			run: c.toolSetVolume,
+		},
+		{
+			decl: gemini.FunctionDeclaration{
+				Name: "switch_persona",
+				Description: "在当前对话中临时切换音箱的说话人设/角色（不会修改默认开机配置，下次重新唤醒或重启后自动恢复为默认的小雅管家）。\n" +
+					"【何时必须调用】当用户明确要求音箱切换角色或风格时调用，例如：「切换成英语外教」「用英语外教和我练口语」「变成故事姐姐讲故事」「切换成百科老师」「当我的幽默搭子」「切换回小雅」「变回原来的小雅管家」。\n" +
+					"【何时不要调用】用户只是在闲聊中提到老师、故事等词，并没有让你切换人设时不要调用。\n" +
+					"【调用方式】在 persona 中填写目标角色名称或 ID（内置：小雅管家/xiaoya、百科老师/teacher、幽默搭子/comedian、英语外教/english、故事姐姐/storyteller；也可以是用户指定的其他角色名）。",
+				Parameters: &gemini.Schema{
+					Type: "OBJECT",
+					Properties: map[string]*gemini.Schema{
+						"persona": {Type: "STRING", Description: "目标人设名称或 ID（如：英语外教、故事姐姐、百科老师、幽默搭子、小雅管家）"},
+					},
+					Required: []string{"persona"},
+				},
+			},
+			run: c.toolSwitchPersona,
+		},
+		{
+			decl: gemini.FunctionDeclaration{
+				Name: "get_weather",
+				Description: "查询指定城市或设备当前所在地的实时天气与未来三天天气预报。\n" +
+					"【何时必须调用】当用户询问天气、气温、降水、穿衣建议或未来几天天气预报时必须调用。\n" +
+					"【何时不要调用】用户只是在闲聊或故事中提及天气词语，而非查询天气时不要调用。\n" +
+					"【调用方式】在 location 中填写标准城市名（用户未指定城市时留空，自动使用默认所在地）；在 day 中填 today、tomorrow 或 forecast。",
+				Parameters: &gemini.Schema{
+					Type: "OBJECT",
+					Properties: map[string]*gemini.Schema{
+						"location": {Type: "STRING", Description: "目标城市名（留空则查询默认所在地）"},
+						"day":      {Type: "STRING", Description: "查询时段：today（今天）、tomorrow（明天）或 forecast（未来三天）"},
+					},
+				},
+			},
+			run: c.toolGetWeather,
+		},
+		{
+			decl: gemini.FunctionDeclaration{
+				Name: "web_search",
+				Description: "联网搜索实时网页信息与新闻资讯。\n" +
+					"【何时必须调用】当用户询问需要外部实时信息、最新动态，或你不确定的事实时必须调用（查天气优先使用 get_weather）。\n" +
+					"【何时不要调用】纯闲聊、已知常识问答，或已有专门设备控制工具可处理的需求时不要调用。\n" +
+					"【调用方式】在 query 中提炼简洁精准的搜索关键词（英文主题优先用英文关键词，中文主题用中文关键词）；在 category 中选择频道：查询新闻报道与近期热点填 \"news\"，其余通用网页与具体事实查询填 \"general\"。",
+				Parameters: &gemini.Schema{
+					Type: "OBJECT",
+					Properties: map[string]*gemini.Schema{
+						"query":    {Type: "STRING", Description: "精准搜索关键词"},
+						"category": {Type: "STRING", Description: "搜索频道：general（默认，通用网页查询）或 news（新闻与热点资讯）"},
+					},
+					Required: []string{"query"},
+				},
+			},
+			run: c.toolWebSearch,
+		},
 	}
 }
 
@@ -141,6 +218,7 @@ func (c *Controller) dispatchToolCall(id, name string, args map[string]any) gemi
 // CONTENT_TYPE_AUDIO close-1007 quirk).
 func (c *Controller) toolEndConversation(args map[string]any) (string, gemini.ToolResult) {
 	c.requestSessionEnd()
+	c.syncLEDState()
 	return "end_conversation · 结束会话", gemini.ToolResult{
 		Response:   map[string]any{"result": "会话已结束。"},
 		Scheduling: "SILENT",
@@ -171,13 +249,266 @@ func (c *Controller) requestSessionEnd() bool {
 // not complete promptly. It only ever closes the exact session the
 // tool was called in.
 func (c *Controller) endSessionFailsafe(sess *gemini.Session) {
-	time.Sleep(8 * time.Second)
+	armedAt := time.Now()
+	ticker := time.NewTicker(200 * time.Millisecond)
+	defer ticker.Stop()
+	for range ticker.C {
+		c.mu.Lock()
+		cur := c.session
+		pending := c.endSessionPending
+		st := c.state
+		c.mu.Unlock()
+		if !pending || sess == nil || cur != sess {
+			return
+		}
+		elapsed := time.Since(armedAt)
+		if elapsed >= 8*time.Second || (elapsed >= 1*time.Second && st != StateSpeaking && !c.playback.IsPlaying()) {
+			log.Printf("tool end_conversation: closing session (elapsed=%v)", elapsed.Round(time.Millisecond))
+			c.StopConversation()
+			return
+		}
+	}
+}
+
+func (c *Controller) toolSetVolume(args map[string]any) (string, gemini.ToolResult) {
 	c.mu.Lock()
-	cur := c.session
-	pending := c.endSessionPending
+	curRaw := c.volume
 	c.mu.Unlock()
-	if pending && sess != nil && cur == sess {
-		log.Printf("tool end_conversation: failsafe closing session")
-		c.StopConversation()
+	curPct := volumeRawToPct(curRaw)
+
+	action, _ := args["action"].(string)
+	action = strings.ToLower(strings.TrimSpace(action))
+	if action == "" {
+		if _, hasPct := args["percent"]; hasPct {
+			action = "set"
+		} else {
+			action = "up"
+		}
+	}
+
+	var targetPct int
+	switch action {
+	case "set":
+		targetPct = argInt(args, "percent", curPct)
+	case "up":
+		step := argInt(args, "step", 15)
+		if step < 1 {
+			step = 15
+		}
+		targetPct = curPct + step
+	case "down":
+		step := argInt(args, "step", 15)
+		if step < 1 {
+			step = 15
+		}
+		targetPct = curPct - step
+	case "max":
+		targetPct = 100
+	case "min":
+		targetPct = 10
+	default:
+		return "set_volume · 参数无效", gemini.ToolResult{Response: map[string]any{
+			"error": fmt.Sprintf("不支持的音量调节动作 %q", action),
+		}}
+	}
+
+	if targetPct < 0 {
+		targetPct = 0
+	} else if targetPct > 100 {
+		targetPct = 100
+	}
+	targetRaw := volumePctToRaw(targetPct)
+	appliedRaw, _ := c.SetVolume(targetRaw, true)
+	appliedPct := volumeRawToPct(appliedRaw)
+
+	return fmt.Sprintf("set_volume · %d%%", appliedPct), gemini.ToolResult{
+		Response: map[string]any{
+			"volume_percent":   appliedPct,
+			"previous_percent": curPct,
+			"message":          fmt.Sprintf("音量已调整为 %d%%", appliedPct),
+		},
+	}
+}
+
+func argInt(args map[string]any, key string, fallback int) int {
+	v, ok := args[key]
+	if !ok || v == nil {
+		return fallback
+	}
+	switch n := v.(type) {
+	case float64:
+		return int(n + 0.5)
+	case int:
+		return n
+	case int64:
+		return int(n)
+	default:
+		return fallback
+	}
+}
+
+func (c *Controller) toolSwitchPersona(args map[string]any) (string, gemini.ToolResult) {
+	raw, _ := args["persona"].(string)
+	target := strings.TrimSpace(raw)
+	if target == "" {
+		return "switch_persona · 参数为空", gemini.ToolResult{Response: map[string]any{
+			"error": "请说明要切换成哪个人设。",
+		}}
+	}
+
+	preset, matched := matchBuiltinPersona(target)
+	if !matched {
+		prompt := fmt.Sprintf("你现在临时切换为「%s」人设，请完全用该角色的语气、身份和风格与用户自然口语对话，每次回复简短适合朗读。", target)
+		c.mu.Lock()
+		c.activePersonaPrompt = prompt
+		c.mu.Unlock()
+		return "switch_persona · " + target, gemini.ToolResult{Response: map[string]any{
+			"persona":     target,
+			"instruction": prompt + "\n请立即用新角色向用户打个简短招呼或直接回应用户的请求。",
+		}}
+	}
+
+	if preset.ID == "xiaoya" {
+		defaultPrompt := c.cfgMgr.Get().Gemini.SystemPrompt
+		c.mu.Lock()
+		c.activePersonaPrompt = ""
+		c.mu.Unlock()
+		return "switch_persona · " + preset.Name, gemini.ToolResult{Response: map[string]any{
+			"persona":     preset.Name,
+			"instruction": "已恢复为默认人设：\n" + defaultPrompt + "\n请立即用小雅管家的口吻简短回应用户。",
+		}}
+	}
+
+	c.mu.Lock()
+	c.activePersonaPrompt = preset.SystemPrompt
+	c.mu.Unlock()
+	return "switch_persona · " + preset.Name, gemini.ToolResult{Response: map[string]any{
+		"persona":     preset.Name,
+		"instruction": "已切换到「" + preset.Name + "」人设，请从现在起完全按以下人设与用户对话：\n" + preset.SystemPrompt + "\n请立即用新角色向用户简短打招呼或直接回应。",
+	}}
+}
+
+func matchBuiltinPersona(query string) (config.Preset, bool) {
+	q := strings.ToLower(strings.TrimSpace(query))
+	presets := config.BuiltInPresets()
+	for _, p := range presets {
+		if q == strings.ToLower(p.ID) || strings.Contains(q, strings.ToLower(p.Name)) {
+			return p, true
+		}
+	}
+	keywordMap := map[string]string{
+		"小雅": "xiaoya",
+		"晓雅": "xiaoya",
+		"管家": "xiaoya",
+		"默认": "xiaoya",
+		"百科": "teacher",
+		"老师": "teacher",
+		"幽默": "comedian",
+		"搭子": "comedian",
+		"英语": "english",
+		"外教": "english",
+		"故事": "storyteller",
+		"姐姐": "storyteller",
+	}
+	for kw, id := range keywordMap {
+		if strings.Contains(q, kw) {
+			for _, p := range presets {
+				if p.ID == id {
+					return p, true
+				}
+			}
+		}
+	}
+	return config.Preset{}, false
+}
+
+func (c *Controller) toolGetWeather(args map[string]any) (string, gemini.ToolResult) {
+	loc, _ := args["location"].(string)
+	day, _ := args["day"].(string)
+	day = strings.ToLower(strings.TrimSpace(day))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	client := weather.NewClient(c.cfgMgr.Get().Gemini.ProxyURL)
+	rep, err := client.Fetch(ctx, loc)
+	if err != nil {
+		log.Printf("tool get_weather(%q) failed: %v", loc, err)
+		return "get_weather · 查询失败", gemini.ToolResult{Response: map[string]any{
+			"error": "暂时查不到天气信息，请向用户致歉。",
+		}}
+	}
+
+	summary := fmt.Sprintf("%s 当前%s，%d°C（华氏%d度），湿度%d%%。",
+		rep.Location, rep.Condition, rep.TempC, rep.TempF, rep.HumidityPct)
+	if len(rep.Days) > 0 {
+		t := rep.Days[0]
+		summary += fmt.Sprintf(" 今天最高%d°C（%d°F），最低%d°C（%d°F），降水概率%d%%。",
+			t.TempMaxC, t.TempMaxF, t.TempMinC, t.TempMinF, t.PrecipProbMax)
+	}
+	if (day == "tomorrow" || day == "forecast") && len(rep.Days) > 1 {
+		tm := rep.Days[1]
+		summary += fmt.Sprintf(" 明天%s，%d到%d°C（%d到%d°F），降水概率%d%%。",
+			tm.Condition, tm.TempMinC, tm.TempMaxC, tm.TempMinF, tm.TempMaxF, tm.PrecipProbMax)
+	}
+	if day == "forecast" && len(rep.Days) > 2 {
+		d2 := rep.Days[2]
+		summary += fmt.Sprintf(" 后天%s，%d到%d°C。", d2.Condition, d2.TempMinC, d2.TempMaxC)
+	}
+
+	return fmt.Sprintf("get_weather · %s %d°C %s", rep.Location, rep.TempC, rep.Condition), gemini.ToolResult{
+		Response: map[string]any{
+			"report":  rep,
+			"summary": summary,
+		},
+	}
+}
+
+func (c *Controller) toolWebSearch(args map[string]any) (string, gemini.ToolResult) {
+	query, _ := args["query"].(string)
+	query = strings.TrimSpace(query)
+	category, _ := args["category"].(string)
+	category = strings.ToLower(strings.TrimSpace(category))
+	if query == "" {
+		return "web_search · 关键词为空", gemini.ToolResult{Response: map[string]any{
+			"error": "搜索关键词不能为空。",
+		}}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	cfg := c.cfgMgr.Get()
+	client := search.NewClient(cfg.Gemini.SearchURL, cfg.Gemini.ProxyURL)
+	results, err := client.Search(ctx, query, category, 6)
+	if err != nil {
+		log.Printf("tool web_search(%q, %q) failed: %v", query, category, err)
+		return "web_search · 搜索失败", gemini.ToolResult{Response: map[string]any{
+			"error": "联网搜索暂时失败，请向用户致歉并建议稍后再试。",
+		}}
+	}
+	if len(results) == 0 {
+		return fmt.Sprintf("web_search · %s（无结果）", query), gemini.ToolResult{Response: map[string]any{
+			"query":   query,
+			"results": []any{},
+			"summary": "没有搜到直接匹配的网页结果。",
+		}}
+	}
+
+	var b strings.Builder
+	for i, r := range results {
+		fmt.Fprintf(&b, "%d. %s：%s\n", i+1, r.Title, r.Snippet)
+		if r.Excerpt != "" {
+			fmt.Fprintf(&b, "正文摘录：%s\n", r.Excerpt)
+		}
+	}
+	label := fmt.Sprintf("web_search · %s（%d条）", query, len(results))
+	if category == "news" {
+		label = fmt.Sprintf("web_search(news) · %s（%d条）", query, len(results))
+	}
+	return label, gemini.ToolResult{
+		Response: map[string]any{
+			"query":   query,
+			"results": results,
+			"summary": strings.TrimSpace(b.String()),
+		},
 	}
 }
