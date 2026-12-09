@@ -721,7 +721,7 @@ func (c *Controller) playStartupGreeting() {
 	// Wait for NTP to pull the clock out of its 2019 factory default.
 	// Durations use the monotonic clock, so the wrong wall clock does
 	// not break the timeout; only the year check reads wall time.
-	for i := 0; i < 18 && time.Now().Year() < 2025; i++ {
+	for i := 0; i < 18 && !system.ClockTrusted(time.Now()); i++ {
 		select {
 		case <-c.stopCh:
 			return

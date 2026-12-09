@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"xiaoya-ai/internal/system"
 )
 
 const (
@@ -285,7 +287,7 @@ func (m *Manager) loop() {
 func (m *Manager) tick() {
 	now := m.nowFunc()
 	// Wait for NTP sync on RTC-less hardware before firing or expiring tasks.
-	if now.Year() < 2025 {
+	if !system.ClockTrusted(now) {
 		return
 	}
 
