@@ -11,6 +11,7 @@ import (
 
 	"xiaoya-ai/internal/app"
 	"xiaoya-ai/internal/config"
+	"xiaoya-ai/internal/netutil"
 )
 
 //go:embed static/*
@@ -126,6 +127,13 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if strings.TrimSpace(incoming.Gemini.ProxyURL) != "" {
+		if _, _, err := netutil.ResolveProxy(incoming.Gemini.ProxyURL, nil); err != nil {
+			writeError(w, http.StatusBadRequest, "代理地址格式无效: "+err.Error())
+			return
+		}
+	}
+
 	oldCfg := s.cfgMgr.Get()
 	newCfg, err := s.cfgMgr.Update(func(c *config.Config) {
 		key := strings.TrimSpace(incoming.Gemini.APIKey)
@@ -147,6 +155,7 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		c.Gemini.AgentMode = incoming.Gemini.AgentMode
 		c.Gemini.AgentModel = incoming.Gemini.AgentModel
 		c.Gemini.AgentFallbackModels = incoming.Gemini.AgentFallbackModels
+		c.Gemini.SearchCooldownSec = incoming.Gemini.SearchCooldownSec
 		c.Gemini.SearchURL = strings.TrimSpace(incoming.Gemini.SearchURL)
 
 		c.Audio = incoming.Audio

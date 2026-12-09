@@ -263,9 +263,15 @@
           <option value="gemini-3.6-flash">gemini-3.6-flash</option>
         </datalist>
       </div>
-      <div style="margin-top:8px;">
-        <label>后台决策回退模型 (主模型无响应时依次尝试，逗号分隔；留空用内置默认链)</label>
-        <input id="agentFallbackModels" type="text" placeholder="gemini-3-flash-preview, gemini-flash-lite-latest, gemini-flash-latest" />
+      <div class="row2" style="margin-top:8px;">
+        <div>
+          <label>后台决策回退模型 (逗号分隔；留空用内置默认链)</label>
+          <input id="agentFallbackModels" type="text" placeholder="gemini-3-flash-preview, gemini-flash-lite-latest, gemini-flash-latest" />
+        </div>
+        <div>
+          <label>搜索熔断冷却时间 (秒，默认 300)</label>
+          <input id="searchCooldownSec" type="number" min="0" max="86400" placeholder="300" />
+        </div>
       </div>
       <div style="margin-top:8px;">
         <label>联网搜索服务 (SearXNG 地址)</label>
@@ -682,6 +688,7 @@ function populateForm(s) {
   document.getElementById('agentDelegate').checked = g.agent_mode !== 'direct';
   document.getElementById('agentModel').value = g.agent_model || 'gemini-3-flash-preview';
   document.getElementById('agentFallbackModels').value = (g.agent_fallback_models || []).join(', ');
+  document.getElementById('searchCooldownSec').value = g.search_cooldown_sec || '';
   document.getElementById('searchUrl').value = g.search_url || '';
 
   const a = s.config.audio;
@@ -723,6 +730,7 @@ async function saveConfig() {
       agent_mode: document.getElementById('agentDelegate').checked ? 'delegate' : 'direct',
       agent_model: document.getElementById('agentModel').value.trim(),
       agent_fallback_models: document.getElementById('agentFallbackModels').value.split(/[,\s]+/).map(s => s.trim()).filter(Boolean),
+      search_cooldown_sec: parseInt(document.getElementById('searchCooldownSec').value, 10) || 0,
       search_url: document.getElementById('searchUrl').value.trim(),
       thinking_level: document.getElementById('thinkingLevel').value,
       session_idle_timeout_sec: parseInt(document.getElementById('idleTimeout').value, 10) || 120

@@ -136,7 +136,12 @@ func classifyWSError(op string, err error, resuming bool) error {
 				ge.Kind = ErrKindSessionConflict
 			}
 		case websocket.CloseInvalidFramePayloadData: // 1007
-			ge.Kind = ErrKindInvalidRequest
+			// Native-audio Live sessions occasionally emit transient 1007
+			// mid-stream (e.g. CONTENT_TYPE_AUDIO quirk); allow reconnect on
+			// active reads while treating handshake/setup 1007 as non-transient.
+			if op != "read" {
+				ge.Kind = ErrKindInvalidRequest
+			}
 		case websocket.CloseInternalServerErr: // 1011
 			if strings.Contains(lower, "quota") || strings.Contains(lower, "resource_exhausted") {
 				ge.Kind = ErrKindQuota

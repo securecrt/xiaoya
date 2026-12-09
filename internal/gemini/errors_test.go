@@ -38,4 +38,14 @@ func TestErrorClassification(t *testing.T) {
 	if !IsTransient(tErr) {
 		t.Fatalf("WS 1006 should be transient: %v", tErr)
 	}
+
+	// WS 1007 mid-stream read -> transient (reconnectable); during setup -> non-transient
+	r1007 := classifyWSError("read", &websocket.CloseError{Code: websocket.CloseInvalidFramePayloadData, Text: "invalid payload"}, false)
+	if !IsTransient(r1007) {
+		t.Fatalf("WS 1007 on active read should be transient: %v", r1007)
+	}
+	s1007 := classifyWSError("wait setupComplete", &websocket.CloseError{Code: websocket.CloseInvalidFramePayloadData, Text: "invalid setup"}, false)
+	if IsTransient(s1007) {
+		t.Fatalf("WS 1007 on setup should be non-transient: %v", s1007)
+	}
 }
