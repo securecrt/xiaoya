@@ -180,10 +180,10 @@ type genContent struct {
 }
 
 type genRequest struct {
-	SystemInstruction *genContent   `json:"systemInstruction,omitempty"`
-	Contents          []genContent  `json:"contents"`
-	Tools             []genTool     `json:"tools,omitempty"`
-	ToolConfig        *genToolCfg   `json:"toolConfig,omitempty"`
+	SystemInstruction *genContent  `json:"systemInstruction,omitempty"`
+	Contents          []genContent `json:"contents"`
+	Tools             []genTool    `json:"tools,omitempty"`
+	ToolConfig        *genToolCfg  `json:"toolConfig,omitempty"`
 }
 
 type genTool struct {
