@@ -831,7 +831,7 @@ func (c *Controller) connectSession() error {
 	var fallbackNote string
 	useSearch := cfg.Gemini.GoogleSearch
 	sess, err := dial(useSearch, handle)
-	if err != nil && handle != "" && isSessionConflictErr(err) {
+	if err != nil && handle != "" && gemini.IsSessionConflict(err) {
 		log.Printf("gemini session resume conflict (%v), clearing resume handle and reconnecting fresh", err)
 		c.mu.Lock()
 		c.resumeHandle = ""
@@ -839,7 +839,7 @@ func (c *Controller) connectSession() error {
 		handle = ""
 		sess, err = dial(useSearch, "")
 	}
-	if err != nil && useSearch && strings.Contains(strings.ToLower(err.Error()), "quota") {
+	if err != nil && useSearch && gemini.IsQuotaError(err) {
 		log.Printf("gemini quota error with googleSearch=true (%v), retrying with googleSearch=false", err)
 		sess, err = dial(false, handle)
 		if err == nil {
@@ -1141,7 +1141,7 @@ func (c *Controller) onGeminiDisconnect(err error) {
 	endRequested := c.endSessionPending
 	c.endSessionPending = false
 	if hadSession {
-		if err != nil && !endRequested && !c.muted && !c.btMgr.IsActive() && isTransientNetErr(err) {
+		if err != nil && !endRequested && !c.muted && !c.btMgr.IsActive() && gemini.IsTransient(err) {
 			if time.Since(c.connectedAt) > 10*time.Second {
 				c.reconnectAttempts = 0
 			}
@@ -1218,21 +1218,6 @@ func (c *Controller) autoReconnect(attempt int) {
 	c.mu.Unlock()
 	c.syncLEDState()
 	c.broadcastStatus()
-}
-
-func isSessionConflictErr(err error) bool {
-	s := strings.ToLower(err.Error())
-	return strings.Contains(s, "1008") || strings.Contains(s, "already connected")
-}
-
-func isTransientNetErr(err error) bool {
-	s := strings.ToLower(err.Error())
-	for _, fatal := range []string{"quota", "api key", "api_key", "unauthorized", "403", "401", "invalid"} {
-		if strings.Contains(s, fatal) {
-			return false
-		}
-	}
-	return true
 }
 
 // appendToolTranscript records a tool invocation in the transcript

@@ -79,24 +79,21 @@ type Session struct {
 // and starts the background message receive loop.
 func Connect(ctx context.Context, cfg ClientConfig, cb Callbacks) (*Session, error) {
 	if strings.TrimSpace(cfg.APIKey) == "" {
-		return nil, errors.New("gemini api_key is not configured")
+		return nil, &Error{Kind: ErrKindConfig, Message: "gemini api_key is not configured"}
 	}
 	wsURL, err := buildWSURL(cfg.BaseURL, cfg.APIKey)
 	if err != nil {
-		return nil, err
+		return nil, &Error{Kind: ErrKindConfig, Op: "build ws url", Err: err}
 	}
 
 	dialer, err := buildDialer(cfg.ProxyURL)
 	if err != nil {
-		return nil, err
+		return nil, &Error{Kind: ErrKindConfig, Op: "build dialer", Err: err}
 	}
 
 	conn, resp, err := dialer.DialContext(ctx, wsURL, nil)
 	if err != nil {
-		if resp != nil {
-			return nil, fmt.Errorf("websocket dial failed (HTTP %d): %w", resp.StatusCode, err)
-		}
-		return nil, fmt.Errorf("websocket dial failed: %w", err)
+		return nil, classifyDialError(resp, err)
 	}
 
 	s := &Session{
@@ -127,7 +124,7 @@ func Connect(ctx context.Context, cfg ClientConfig, cb Callbacks) (*Session, err
 		_, data, err := conn.ReadMessage()
 		if err != nil {
 			_ = conn.Close()
-			return nil, fmt.Errorf("wait setupComplete: %w", err)
+			return nil, classifyWSError("wait setupComplete", err, cfg.ResumeHandle != "")
 		}
 		var msg ServerMessage
 		if err := json.Unmarshal(data, &msg); err != nil {
@@ -249,7 +246,7 @@ func (s *Session) readLoop() {
 			case <-s.closedCh:
 				return
 			default:
-				disconnectErr = err
+				disconnectErr = classifyWSError("read", err, false)
 				return
 			}
 		}
