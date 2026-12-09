@@ -167,7 +167,7 @@ cd searxng && docker compose up -d
   - [x] 逆向原厂前端调试截获口（30003 BF.out）：配置搬迁 `/data` + bind mount 开启，会话收音改吃原厂处理后的流（波束 + AEC + 降噪），AEC 实测过关（大声放音残音不高于房间底噪）
   - [x] 删除自研 `sherpa-onnx` KWS、`arecord` 裸采集与麦克风分时交接：turenproc 常驻唯一收音路径，「单刀双掷」落为路由策略
 - [ ] **Phase 4 — 工具调用与智能家居联动**
-  - [x] 工具路由框架落地（`internal/app/tools.go` 注册表 + 异步分发），已内置 `end_conversation`（结束对话）、`set_volume`（`120~220` 线性音量调节）、`switch_persona`（对话内临时人设切换，唤醒/重启自动恢复默认小雅管家）、`get_weather`（Open-Meteo 实时与 3 日预报）、`web_search`（可配置局域网 SearXNG `general`/`news` 频道 + 网页正文摘录）、`control_music`（汽水音乐点歌/暂停/继续/切歌/停止）、`manage_task`（统一任务/闹钟/倒计时/提醒管理）
+  - [x] 工具路由框架落地（`internal/app/tools.go` 注册表 + 异步分发），已内置 `end_conversation`（结束对话）、`set_volume`（`120~220` 线性音量调节）、`switch_persona`（对话内临时人设切换，唤醒/重启自动恢复默认小雅管家）、`get_weather`（Open-Meteo 实时与 3 日预报）、`web_search`（可配置局域网 SearXNG `general`/`news` 频道 + 网页正文摘录）、`control_music`（汽水音乐点歌/暂停/继续/切歌/停止）、`manage_task`（统一任务/闹钟/倒计时/提醒管理）、`get_stock_quote`（Yahoo/Nasdaq 双源股价）、`get_exchange_rate`（欧洲央行/exchangerate-api 双源汇率）、`get_air_quality`（Open-Meteo CAMS 空气质量）、`convert_units`（本地精确单位换算，oz 与 fl oz 严格区分）
   - [x] 统一任务调度引擎（`internal/tasks`，持久化 `/data/xiaoya/tasks.json`）：NTP 校时保护、开机检测完成后启动调度器、DST 夏令时安全重复周期、支持 `ring`/`speak`/`play_music`/`stop_music`/`agent` 五类动作、原厂/自定义铃声上传与试听、发声任务临时提音至 75% 并自动恢复，并提供 `/api/tasks*` REST API 供外部 Webhook / Muse 读写
   - [x] 混合决策架构：Live 只负责对话 + 一个 `delegate_to_agent` 转交工具，后台默认 `gemini-3-flash-preview`（`internal/decider`，支持单轮多工具并行执行复合指令、候选模型自动降级、`google_search` 关闭时单次直答），Live VAD 调优（`END_SENSITIVITY_LOW` + `1200ms` 静音判定）与播报排空收尾
   - [x] 汽水音乐端到端落地：PVE Docker 部署 `sodam-svc`（`medium` 音质 + 下一首自动预缓存），音箱侧独立 `48kHz` 立体声 `pacat` 播放通道（`internal/music`）、对话自动暂停/恢复仲裁、点歌/切歌后自动退出对话、Web 后台「音乐」页扫码登录与播控
@@ -175,6 +175,8 @@ cd searxng && docker compose up -d
   - 通过 Gemini Function Calling / MCP 接入 Home Assistant 与局域网设备控制
 - [ ] **Phase 5 — 多助手分流（小雅小雅 / 魔镜魔镜 / 贾维斯）**
   - 三唤醒词分流：本地命令层、Gemini 对话与数字管家、Muse 代理（Gadget SDK），设计见 [`docs/voice-assistants.md`](docs/voice-assistants.md)
+- [ ] **Phase 6 — 工具执行下沉 NUC（MCP 式工具服务）**
+  - 查询类工具迁至 NUC 工具服务，音箱经 `tools/list` + `tools/call` 动态获取声明与执行结果，此后加查询类功能不再刷机；设计与待规划项见 §9
 
 ---
 
@@ -215,4 +217,43 @@ ssh root@10.0.0.110 "amixer set Master 160"
 * **可停用的 Rokid 业务服务**：`light.service`、`lumenflinger.service`、`activation.service`、`zygote.service`、`cmccmqtt.service`、`mqtt.service`、`homebase.service`、`voiceip.service`、`track.service`、`pivotdb.service`、`servicemanager.service`、`ota.timer`
 * **必须保留**：`turenproc.service`（原厂唤醒引擎 + 唯一收音处理链，常驻运行；`burn.sh` 仅在开机时为搬迁配置重启它一次，`xiaoya-ai` 从不停它，只订阅 30200 事件口与 30003 截获口）
 * **需要保留的基础服务**：`net_manager.service`（Wi-Fi 联网）、`pulseaudio.service`（音频输出）、以及按需保留的 `bsa_server.service`（蓝牙音箱模式）
+
+---
+
+## 9. 规划中：工具执行下沉 NUC（MCP 式工具服务）
+
+> 状态：方向已定（2026-12-09），**未实施**。需仔细规划后单独开一轮重构，不与日常修补混做。
+
+### 动机
+
+- 工具目前编译在音箱二进制里：2026-12-09 一天之内，为股价、汇率、单位换算、搜索连续刷机四五次——改工具逻辑、改工具声明（手册）都要 `dd` 写入 + 重启音箱。音箱是 A53 + 256MB，迭代成本全耗在刷机上。
+- 「服务跑 NUC、音箱做瘦客户端」已被验证可靠：汽水音乐 `sodam-svc`、SearXNG 都是这个模式。本节把该模式推广到全部查询类工具：音箱孱弱的 CPU/内存只跑原厂收音链、Gemini 会话与播放，工具执行全部离开音箱。
+
+### 设计要点
+
+- NUC 新增工具服务（Go，Docker 部署，暂名 `tools-svc`），借 MCP 的形提供两个接口：`tools/list` 返回工具声明（名称、四段式说明、参数 schema），`tools/call` 执行并返回结构化结果。
+- 音箱在会话建立时拉取 `tools/list` 并缓存，与本地工具合并成一张表交给决策层（decider 的工具表本来就是逐请求动态构建的，天然适配）；拉取失败时用上次缓存，缓存也没有则查询类工具整体缺席，本地功能（唤醒、音量、音乐、任务）不受影响。
+- **声明即手册**：声明文本此后只存于工具服务，改手册 = 重启服务，不再刷机。声明延续四段式标准（作用 / 何时必须调用 / 何时不调用 / 调用方式），并鼓励在说明里给标准范例（few-shot）。
+- 执行留在 NUC 的收益：多源查询可并行 fan-out、结果可缓存、TLS 与 JSON 解析开销离开音箱；同一套工具可被其他助手（如 Muse「贾维斯」）复用；将来可接入第三方现成 MCP 服务（如日历），凭证只存 NUC、永不上音箱——这正是数字管家（Google Calendar 等）的落点。
+
+### 工具切分
+
+- **搬 NUC**：`get_weather`、`get_stock_quote`、`get_exchange_rate`、`get_air_quality`、`web_search`、`convert_units`——纯查询/计算类；其实现包（`internal/weather`、`internal/stockquote` 等）本就是独立包，迁移以机械搬家为主。
+- **留音箱**：`end_conversation`、`set_volume`、`switch_persona`、`manage_task`——设备动作与本地状态；`control_music` 本就是 `sodam-svc` 的 RPC 客户端，不动。
+
+### 不变的原则
+
+- 唤醒与本地控制永不依赖 NUC/网络：turen 唤醒、按键、音量、任务引擎全部留在设备侧。
+- 降级语义不变：工具服务或某个数据源不可达 → 该工具返回结构化错误、模型致歉，不阻塞会话。
+- 既有决策规则不变：「答案是需查或需算的数字必须走工具、模型禁止凭记忆报数」等规则继续有效，只是工具表的来源从编译内置变为服务下发。
+
+### 待规划（开工前定清）
+
+- 协议细节：严格 MCP（JSON-RPC 的 `tools/list` / `tools/call`）还是借形的简化 HTTP API；版本与兼容策略。
+- 声明刷新时机：每会话拉取 / 定时刷新 / 服务端变更通知；缓存有效期与逐级降级链。
+- 局域网内是否加共享 token 鉴权，防止同网段其他设备误调、乱调。
+- 工具配置归属：代理、SearXNG 地址、各类 key 从音箱 `config.json` 迁到服务侧后的管理方式（env / compose / 小管理页）；工具启停开关怎么做。
+- decider 本体是否也下沉：它需要近 6 轮对话上下文，下沉则上下文要过 RPC；或一期只搬执行、决策留音箱。
+- 超时与并行：单工具调用超时、decider 并行多调用时服务端的并发上限。
+- 第三方 MCP 服务接入的信任边界：只接自己部署的，还是也允许外部服务。
 
