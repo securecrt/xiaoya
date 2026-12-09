@@ -16,14 +16,19 @@ import (
 	"time"
 )
 
+// Track mirrors sodam-svc's TrackItem. Every field is required by the Rust
+// side's deserializer, so none may be omitted when a track is round-tripped
+// back through POST /play (e.g. clicking a playlist row in the web UI).
 type Track struct {
 	ID              string `json:"id"`
 	Title           string `json:"title"`
 	Artist          string `json:"artist"`
 	Album           string `json:"album"`
-	Cover           string `json:"cover,omitempty"`
+	ArtistID        string `json:"artist_id"`
+	AlbumID         string `json:"album_id"`
+	Cover           string `json:"cover"`
 	DurationSeconds int    `json:"duration_seconds"`
-	VIP             bool   `json:"vip,omitempty"`
+	VIP             bool   `json:"vip"`
 }
 
 type Health struct {

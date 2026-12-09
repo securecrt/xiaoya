@@ -2,6 +2,7 @@ package music
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -40,5 +41,23 @@ func TestClientEndpoints(t *testing.T) {
 	st, err := c.Status(context.Background())
 	if err != nil || st.State != "playing" || st.Track == nil || st.Track.Title != "晴天" {
 		t.Fatalf("Status: %+v err=%v", st, err)
+	}
+}
+
+// sodam-svc's TrackItem has no serde defaults, so a Track re-posted to /play
+// must serialize every field even when it is empty/false.
+func TestTrackJSONKeepsAllFieldsForRoundTrip(t *testing.T) {
+	raw, err := json.Marshal(Track{ID: "1", Title: "晴天"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"id", "title", "artist", "album", "artist_id", "album_id", "cover", "duration_seconds", "vip"} {
+		if _, ok := m[k]; !ok {
+			t.Fatalf("Track JSON missing required field %q: %s", k, raw)
+		}
 	}
 }
