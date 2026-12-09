@@ -25,8 +25,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use libresoda::MediaPlayed;
 use serde::{Deserialize, Serialize};
-use sodam_core::library::{self, SearchScope};
+use sodam_core::library::{self, RecommendationSource, RecommendedBatch, SearchScope};
 use sodam_core::login::LoginStatus;
 use sodam_core::{PlaybackEngine, Queue, Session, Settings, TrackItem};
 
@@ -209,7 +210,9 @@ impl Shared {
 
 enum PlayerCmd {
     PlayTracks(Vec<TrackItem>, usize),
-    PlayModeTracks(Vec<TrackItem>, String),
+    PlayModeTracks(Vec<TrackItem>, String, RecommendationSource),
+    AppendModeTracks(RecommendedBatch, u64),
+    ModeRefillFailed(u64),
     PlayQuery(String),
     Next,
     Prev,
@@ -228,6 +231,11 @@ struct Player {
     queue: Queue,
     queue_tracks: Vec<TrackItem>,
     mode_name: String,
+    mode_source: Option<RecommendationSource>,
+    mode_gen: u64,
+    played: Vec<MediaPlayed>,
+    refill_in_flight: bool,
+    starved: bool,
     failed: HashSet<String>,
     load_gen: Arc<AtomicU64>,
     last_finished_seq: u64,
@@ -250,22 +258,25 @@ impl Player {
         match cmd {
             PlayerCmd::PlayTracks(tracks, index) => {
                 self.failed.clear();
-                self.mode_name.clear();
+                self.clear_mode();
                 self.queue_tracks = tracks.clone();
                 self.queue.replace(tracks, index);
                 self.load_current();
                 self.heartbeat();
             }
-            PlayerCmd::PlayModeTracks(tracks, mode_name) => {
+            PlayerCmd::PlayModeTracks(tracks, mode_name, source) => {
                 self.failed.clear();
+                self.clear_mode();
                 self.mode_name = mode_name;
+                self.mode_source = Some(source);
                 self.queue_tracks = tracks.clone();
                 self.queue.replace(tracks, 0);
                 self.load_current();
+                self.maybe_refill();
                 self.heartbeat();
             }
             PlayerCmd::PlayQuery(query) => {
-                self.mode_name.clear();
+                self.clear_mode();
                 let settings = self.shared.settings_snapshot();
                 let tx = self.shared.cmd_tx.clone();
                 std::thread::spawn(move || {
@@ -280,14 +291,17 @@ impl Player {
                 });
             }
             PlayerCmd::Next => {
+                let pos_ms = (self.engine.snapshot().position_seconds * 1000.0) as i64;
+                self.note_departed(pos_ms);
                 if self
                     .queue
                     .advance_playable(|id| self.failed.contains(id))
                     .is_some()
                 {
                     self.load_current();
+                    self.maybe_refill();
                 } else {
-                    self.engine.stop_and_forget();
+                    self.on_queue_exhausted();
                 }
             }
             PlayerCmd::Prev => {
@@ -307,7 +321,7 @@ impl Player {
             PlayerCmd::StopPlayback => {
                 self.load_gen.fetch_add(1, Ordering::SeqCst);
                 self.loading = false;
-                self.mode_name.clear();
+                self.clear_mode();
                 self.engine.stop_and_forget();
             }
             PlayerCmd::Seek(seconds) => {
@@ -324,11 +338,186 @@ impl Player {
                     .is_some()
                 {
                     self.load_current();
+                    self.maybe_refill();
                 } else {
-                    self.engine.stop_and_forget();
+                    self.on_queue_exhausted();
+                }
+            }
+            PlayerCmd::AppendModeTracks(batch, gen) => {
+                if gen != self.mode_gen || self.mode_source.is_none() {
+                    return; // stale refill from a queue the user already left
+                }
+                self.refill_in_flight = false;
+                self.mode_source = Some(batch.source);
+                let known: HashSet<&str> = self
+                    .queue_tracks
+                    .iter()
+                    .map(|t| t.id.as_str())
+                    .chain(self.played.iter().map(|p| p.media_id.as_str()))
+                    .collect();
+                let fresh: Vec<TrackItem> = batch
+                    .tracks
+                    .into_iter()
+                    .filter(|t| !known.contains(t.id.as_str()))
+                    .collect();
+                if fresh.is_empty() {
+                    // The server has nothing new for this mode: if the
+                    // queue already ran dry, the radio really ends here.
+                    if self.starved {
+                        self.starved = false;
+                        self.loading = false;
+                        self.engine.stop_and_forget();
+                    }
+                    return;
+                }
+                self.spawn_cache_batch(&fresh);
+                self.queue.append(fresh.clone());
+                self.queue_tracks.extend(fresh);
+                if self.starved {
+                    self.starved = false;
+                    if self
+                        .queue
+                        .advance_playable(|id| self.failed.contains(id))
+                        .is_some()
+                    {
+                        self.load_current();
+                    } else {
+                        self.loading = false;
+                        self.engine.stop_and_forget();
+                    }
+                }
+                self.maybe_refill();
+                self.heartbeat();
+            }
+            PlayerCmd::ModeRefillFailed(gen) => {
+                if gen == self.mode_gen {
+                    self.refill_in_flight = false;
+                    if self.starved {
+                        self.starved = false;
+                        self.loading = false;
+                        self.engine.stop_and_forget();
+                    }
                 }
             }
         }
+    }
+
+    /// Leaving a recommendation mode (plain queue, search, or stop):
+    /// drop the refill state and invalidate any refill in flight.
+    fn clear_mode(&mut self) {
+        self.mode_gen += 1;
+        self.mode_name.clear();
+        self.mode_source = None;
+        self.played.clear();
+        self.refill_in_flight = false;
+        self.starved = false;
+    }
+
+    /// Record the track being left (finished or skipped) so the
+    /// recommendation server can continue without repeats.
+    fn note_departed(&mut self, played_ms: i64) {
+        if self.mode_source.is_none() {
+            return;
+        }
+        let Some(track) = self.queue.current().cloned() else {
+            return;
+        };
+        self.played.insert(
+            0,
+            MediaPlayed::played(
+                track.id,
+                "track".to_string(),
+                track.duration_seconds,
+                played_ms,
+            ),
+        );
+        self.played.truncate(30);
+    }
+
+    fn remaining_after_current(&self) -> usize {
+        self.queue.len().saturating_sub(self.queue.index() + 1)
+    }
+
+    /// Keep a radio queue topped up, mirroring the official player's
+    /// autoLoadMore: once the current track has at most two tracks
+    /// behind it (the fourth track of a fresh six-track batch), fetch
+    /// the next batch in the background. Appended tracks are cached
+    /// on arrival, so stepping into them is seamless.
+    fn maybe_refill(&mut self) {
+        const REFILL_REMAINING: usize = 2;
+        if self.refill_in_flight || self.remaining_after_current() > REFILL_REMAINING {
+            return;
+        }
+        let Some(source) = self.mode_source.clone() else {
+            return;
+        };
+        if !source.has_more {
+            return;
+        }
+        // The current track heads played_media, like the official
+        // client reports it; departed tracks follow, newest first.
+        let mut played = Vec::new();
+        if let Some(track) = self.queue.current().cloned() {
+            let played_ms = (self.engine.snapshot().position_seconds * 1000.0) as i64;
+            played.push(MediaPlayed::played(
+                track.id,
+                "track".to_string(),
+                track.duration_seconds,
+                played_ms,
+            ));
+        }
+        played.extend(self.played.iter().cloned());
+        let gen = self.mode_gen;
+        let settings = self.shared.settings_snapshot();
+        let tx = self.shared.cmd_tx.clone();
+        self.refill_in_flight = true;
+        std::thread::spawn(move || {
+            let session = Session::new(settings);
+            match library::recommended_append(&session, &source, &played) {
+                Ok(batch) => {
+                    let _ = tx.send(PlayerCmd::AppendModeTracks(batch, gen));
+                }
+                Err(err) => {
+                    eprintln!("[svc] mode refill failed: {err}");
+                    let _ = tx.send(PlayerCmd::ModeRefillFailed(gen));
+                }
+            }
+        });
+    }
+
+    /// The queue ran out. In a recommendation mode that is not the
+    /// end: hold (status reads as loading) while a refill lands and
+    /// resume into it. Anything else stops as before.
+    fn on_queue_exhausted(&mut self) {
+        if self.mode_source.as_ref().is_some_and(|s| s.has_more) {
+            self.starved = true;
+            self.loading = true;
+            self.maybe_refill();
+            if self.refill_in_flight {
+                return;
+            }
+        }
+        self.loading = false;
+        self.engine.stop_and_forget();
+    }
+
+    /// Download a freshly appended batch in the background so
+    /// stepping into it later is instant.
+    fn spawn_cache_batch(&self, tracks: &[TrackItem]) {
+        let settings = self.shared.settings_snapshot();
+        let tracks = tracks.to_vec();
+        std::thread::spawn(move || {
+            let session = Session::new(settings);
+            let vip = session.is_vip().ok();
+            for track in &tracks {
+                match session.download_to_cache(track, vip) {
+                    Ok(_) => eprintln!("[svc] cached refill: {} - {}", track.title, track.artist),
+                    Err(err) => {
+                        eprintln!("[svc] refill cache {} failed: {err}", track.id)
+                    }
+                }
+            }
+        });
     }
 
     fn load_current(&mut self) {
@@ -382,14 +571,21 @@ impl Player {
         if snap.finished_seq != self.last_finished_seq {
             self.last_finished_seq = snap.finished_seq;
             self.loading = false;
+            let finished_ms = self
+                .queue
+                .current()
+                .map(|t| t.duration_seconds * 1000)
+                .unwrap_or(0);
+            self.note_departed(finished_ms);
             if self
                 .queue
                 .advance_playable(|id| self.failed.contains(id))
                 .is_some()
             {
                 self.load_current();
+                self.maybe_refill();
             } else {
-                self.engine.stop_and_forget();
+                self.on_queue_exhausted();
             }
         }
         let state = if snap.playing {
@@ -666,7 +862,7 @@ fn handle_request(shared: &Arc<Shared>, mut req: tiny_http::Request) {
                 match library::recommended_start(&session, &[]) {
                     Ok(rec) => {
                         let count = rec.tracks.len();
-                        let _ = shared.cmd_tx.send(PlayerCmd::PlayModeTracks(rec.tracks, "个性推荐".to_string()));
+                        let _ = shared.cmd_tx.send(PlayerCmd::PlayModeTracks(rec.tracks, "个性推荐".to_string(), rec.source));
                         json_response(200, serde_json::json!({"ok": true, "mode": "个性推荐", "count": count}))
                     }
                     Err(err) => json_response(502, serde_json::json!({"error": format!("加载推荐失败: {err}")})),
@@ -691,7 +887,7 @@ fn handle_request(shared: &Arc<Shared>, mut req: tiny_http::Request) {
                                 match library::recommended_scene_start(&session, scene, &[]) {
                                     Ok(rec) => {
                                         let count = rec.tracks.len();
-                                        let _ = shared.cmd_tx.send(PlayerCmd::PlayModeTracks(rec.tracks, name.clone()));
+                                        let _ = shared.cmd_tx.send(PlayerCmd::PlayModeTracks(rec.tracks, name.clone(), rec.source));
                                         json_response(200, serde_json::json!({"ok": true, "mode": name, "count": count}))
                                     }
                                     Err(err) => json_response(502, serde_json::json!({"error": format!("启动模式失败: {err}")})),
@@ -873,6 +1069,11 @@ fn main() {
             queue: Queue::new(vec![]),
             queue_tracks: Vec::new(),
             mode_name: String::new(),
+            mode_source: None,
+            mode_gen: 0,
+            played: Vec::new(),
+            refill_in_flight: false,
+            starved: false,
             failed: HashSet::new(),
             load_gen: Arc::new(AtomicU64::new(0)),
             last_finished_seq: 0,

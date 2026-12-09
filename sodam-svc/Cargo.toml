@@ -7,6 +7,9 @@ description = "Headless Soda Music (汽水音乐) service built on sodam-core: Q
 
 [dependencies]
 sodam-core = { path = "vendor/sodam-core" }
+# Same pin as sodam-core's own libresoda dependency; the service
+# builds MediaPlayed records itself for recommendation refills.
+libresoda = { git = "https://github.com/sodahub-org/libresoda.git", rev = "b60422e" }
 # Same rodio build as sodam-core's: the service creates the mixer
 # and drains its source; the engine consumes the same mixer.
 rodio = { version = "0.22", default-features = false, features = ["playback", "flac", "mp3", "mp4"] }

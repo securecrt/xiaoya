@@ -1308,6 +1308,7 @@ dependencies = [
 name = "sodam-svc"
 version = "0.1.0"
 dependencies = [
+ "libresoda",
  "rodio",
  "serde",
  "serde_json",
