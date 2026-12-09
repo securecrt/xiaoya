@@ -155,6 +155,7 @@
   - [x] 逆向原厂前端调试截获口（30003 BF.out）：配置搬迁 `/data` + bind mount 开启，会话收音改吃原厂处理后的流（波束 + AEC + 降噪），AEC 实测过关（大声放音残音不高于房间底噪）
   - [x] 删除自研 `sherpa-onnx` KWS、`arecord` 裸采集与麦克风分时交接：turenproc 常驻唯一收音路径，「单刀双掷」落为路由策略
 - [ ] **Phase 4 — 工具调用与智能家居联动**
+  - [x] 工具路由框架落地（`internal/app/tools.go` 注册表 + 分发），第一个工具 `end_conversation`：「退下」即主动结束会话
   - 通过 Gemini Function Calling / MCP 接入 Home Assistant、闹钟提醒与局域网设备控制
 - [ ] **Phase 5 — 多助手分流（小雅小雅 / 魔镜魔镜 / 贾维斯）**
   - 三唤醒词分流：本地命令层、Gemini 对话与数字管家、Muse 代理（Gadget SDK），设计见 [`docs/voice-assistants.md`](docs/voice-assistants.md)
