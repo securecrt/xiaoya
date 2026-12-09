@@ -126,6 +126,12 @@ type FunctionResponse struct {
 	ID       string         `json:"id"`
 	Name     string         `json:"name"`
 	Response map[string]any `json:"response"`
+	// Scheduling controls when the model is shown the result:
+	// "" (server default, interrupt and respond), "WHEN_IDLE",
+	// or "SILENT" (the model never generates a reply to the
+	// result — right for tools like end_conversation whose
+	// farewell was already spoken before the call).
+	Scheduling string `json:"scheduling,omitempty"`
 }
 
 // Server messages

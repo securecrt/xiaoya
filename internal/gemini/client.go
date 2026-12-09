@@ -47,13 +47,20 @@ type Callbacks struct {
 	OnGoAway          func(timeLeft string)
 	OnDisconnect      func(err error)
 	// OnToolCall executes one model function invocation and returns
-	// the response payload sent back to the model. It runs on the
-	// read loop, so it must return quickly; long work belongs in a
-	// goroutine started by the handler, with the response reporting
-	// that the work has begun. A nil callback (or a nil return)
-	// answers the call with an error payload so the model's turn
-	// never stalls waiting for a response.
-	OnToolCall func(id, name string, args map[string]any) map[string]any
+	// the result sent back to the model. It runs on the read loop,
+	// so it must return quickly; long work belongs in a goroutine
+	// started by the handler, with the response reporting that the
+	// work has begun. A nil callback (or a nil Response) answers
+	// the call with an error payload so the model's turn never
+	// stalls waiting for a response.
+	OnToolCall func(id, name string, args map[string]any) ToolResult
+}
+
+// ToolResult is what an OnToolCall handler returns: the response
+// payload for the model plus how the result should be scheduled.
+type ToolResult struct {
+	Response   map[string]any
+	Scheduling string // "", "WHEN_IDLE", or "SILENT"
 }
 
 type Session struct {
@@ -299,14 +306,14 @@ func (s *Session) answerFunctionCalls(calls []FunctionCall) {
 			}
 			s.answeredCalls[fc.ID] = true
 		}
-		var resp map[string]any
+		var res ToolResult
 		if s.cb.OnToolCall != nil {
-			resp = s.cb.OnToolCall(fc.ID, fc.Name, fc.Args)
+			res = s.cb.OnToolCall(fc.ID, fc.Name, fc.Args)
 		}
-		if resp == nil {
-			resp = map[string]any{"error": "tool not handled: " + fc.Name}
+		if res.Response == nil {
+			res.Response = map[string]any{"error": "tool not handled: " + fc.Name}
 		}
-		responses = append(responses, FunctionResponse{ID: fc.ID, Name: fc.Name, Response: resp})
+		responses = append(responses, FunctionResponse{ID: fc.ID, Name: fc.Name, Response: res.Response, Scheduling: res.Scheduling})
 	}
 	if len(responses) == 0 {
 		return

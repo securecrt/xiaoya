@@ -32,9 +32,9 @@ func TestAnswerFunctionCallsDedupes(t *testing.T) {
 	var got []string
 	s := &Session{
 		answeredCalls: make(map[string]bool),
-		cb: Callbacks{OnToolCall: func(id, name string, args map[string]any) map[string]any {
+		cb: Callbacks{OnToolCall: func(id, name string, args map[string]any) ToolResult {
 			got = append(got, id+":"+name)
-			return map[string]any{"result": "ok"}
+			return ToolResult{Response: map[string]any{"result": "ok"}}
 		}},
 	}
 	s.answerFunctionCalls([]FunctionCall{{ID: "a", Name: "end_conversation"}})
