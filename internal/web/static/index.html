@@ -434,11 +434,31 @@
 
     <div class="card full">
       <h2>
+        <span>听歌模式</span>
+        <button class="sm" onclick="refreshMusicModes()">刷新模式</button>
+      </h2>
+      <div id="musicModesBox" class="btn-row">
+        <button class="sm" onclick="playMusicMode('个性推荐')">个性推荐</button>
+      </div>
+    </div>
+
+    <div class="card full">
+      <h2>
         <span>当前播放列表</span>
         <span id="musicQueueCount" style="font-size:0.78rem;color:var(--muted);font-weight:400;"></span>
       </h2>
-      <div id="musicQueueList" style="max-height:260px;overflow-y:auto;">
+      <div id="musicQueueList" style="max-height:240px;overflow-y:auto;">
         <div style="color:var(--muted);font-size:0.84rem;">暂无播放队列</div>
+      </div>
+    </div>
+
+    <div class="card full">
+      <h2>
+        <span>实时歌词</span>
+        <span id="musicLyricTitle" style="font-size:0.78rem;color:var(--muted);font-weight:400;"></span>
+      </h2>
+      <div id="musicLyricsBox" style="max-height:240px;overflow-y:auto;text-align:center;line-height:1.9;padding:6px 0;">
+        <div style="color:var(--muted);font-size:0.84rem;">暂无歌词</div>
       </div>
     </div>
   </div>
@@ -680,6 +700,7 @@ function switchTab(name, btn) {
   document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b === btn));
   if (name === 'music') {
     refreshMusicStatus();
+    refreshMusicModes();
     if (!musicPollTimer) {
       musicPollTimer = setInterval(refreshMusicStatus, 1500);
     }
@@ -968,6 +989,8 @@ let musicQrTimer = null;
 let musicPollTimer = null;
 let lastMusicTracks = [];
 let currentMusicQueue = [];
+let currentLyricTrackId = '';
+let currentLyricLines = [];
 
 function fmtSec(sec) {
   const s = Math.max(0, Math.floor(sec || 0));
@@ -1006,6 +1029,32 @@ async function playQueueAt(idx) {
   if (!currentMusicQueue.length) return;
   await postJSON('/api/music/play', {tracks: currentMusicQueue, index: idx});
   setTimeout(refreshMusicStatus, 600);
+}
+
+async function refreshMusicModes() {
+  const box = document.getElementById('musicModesBox');
+  if (!box) return;
+  try {
+    const res = await fetch('/api/music/modes');
+    if (!res.ok) return;
+    const d = await res.json();
+    const modes = d.modes || [];
+    const btns = [`<button class="sm primary" onclick="playMusicMode('个性推荐')">个性推荐</button>`];
+    for (const m of modes) {
+      if (!m.text) continue;
+      const safe = m.text.replace(/'/g, "\\'");
+      btns.push(`<button class="sm" onclick="playMusicMode('${safe}')">${m.text}</button>`);
+    }
+    box.innerHTML = btns.join('');
+  } catch (_) {}
+}
+
+async function playMusicMode(mode) {
+  const res = await postJSON('/api/music/play_mode', {mode});
+  if (res && res.ok) {
+    toast('已开启模式: ' + (res.mode || mode));
+    setTimeout(refreshMusicStatus, 600);
+  }
 }
 
 async function refreshMusicStatus() {
@@ -1054,8 +1103,58 @@ async function refreshMusicStatus() {
     document.getElementById('musicPos').textContent = fmtSec(pos);
     document.getElementById('musicDur').textContent = fmtSec(dur);
     renderMusicQueue(st.queue || [], st.queue_index || 0, st.state || 'stopped');
+    const tid = st.track && st.track.id ? st.track.id : '';
+    if (tid !== currentLyricTrackId) {
+      loadMusicLyrics(tid, st.track ? st.track.title : '');
+    }
+    renderMusicLyrics(pos);
   } catch (e) {
     badge.textContent = '检测失败';
+  }
+}
+
+async function loadMusicLyrics(trackId, title) {
+  currentLyricTrackId = trackId || '';
+  currentLyricLines = [];
+  const titleEl = document.getElementById('musicLyricTitle');
+  const box = document.getElementById('musicLyricsBox');
+  if (titleEl) titleEl.textContent = title || '';
+  if (!trackId) {
+    if (box) box.innerHTML = '<div style="color:var(--muted);font-size:0.84rem;">暂无歌词</div>';
+    return;
+  }
+  try {
+    const res = await fetch('/api/music/lyrics?id=' + encodeURIComponent(trackId));
+    if (!res.ok) return;
+    const d = await res.json();
+    if (currentLyricTrackId !== trackId) return;
+    currentLyricLines = Array.isArray(d.lines) ? d.lines : [];
+    renderMusicLyrics(0);
+  } catch (_) {}
+}
+
+function renderMusicLyrics(pos) {
+  const box = document.getElementById('musicLyricsBox');
+  if (!box) return;
+  if (!currentLyricLines.length) {
+    box.innerHTML = '<div style="color:var(--muted);font-size:0.84rem;">暂无歌词</div>';
+    return;
+  }
+  let activeIdx = -1;
+  for (let i = 0; i < currentLyricLines.length; i++) {
+    if (currentLyricLines[i].time <= pos + 0.3) activeIdx = i;
+    else break;
+  }
+  box.innerHTML = currentLyricLines.map((l, i) => {
+    const active = i === activeIdx;
+    return `<div data-lrc-idx="${i}" style="font-size:${active ? '0.96rem' : '0.84rem'};font-weight:${active ? '600' : '400'};color:${active ? '#38bdf8' : 'var(--muted)'};transition:color 0.2s;">${l.text || '♪'}</div>`;
+  }).join('');
+  if (activeIdx >= 0) {
+    const el = box.querySelector(`[data-lrc-idx="${activeIdx}"]`);
+    if (el) {
+      const targetTop = el.offsetTop - box.offsetTop - box.clientHeight / 2 + el.clientHeight / 2;
+      box.scrollTo({top: Math.max(0, targetTop), behavior: 'smooth'});
+    }
   }
 }
 

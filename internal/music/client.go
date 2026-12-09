@@ -36,6 +36,19 @@ type Health struct {
 	LoggedIn bool `json:"logged_in"`
 }
 
+type SceneMode struct {
+	Text         string `json:"text"`
+	EntryType    string `json:"entry_type"`
+	SceneModeID  int64  `json:"scene_mode_id"`
+	SubQueueType string `json:"sub_queue_type"`
+	Cover        string `json:"cover,omitempty"`
+}
+
+type LyricLine struct {
+	Time float64 `json:"time"`
+	Text string  `json:"text"`
+}
+
 type Status struct {
 	State           string  `json:"state"`
 	Track           *Track  `json:"track"`
@@ -131,6 +144,42 @@ func (c *Client) Status(ctx context.Context) (Status, error) {
 	var out Status
 	err := c.doJSON(ctx, http.MethodGet, "/status", nil, &out)
 	return out, err
+}
+
+func (c *Client) Modes(ctx context.Context) ([]SceneMode, error) {
+	var out struct {
+		Modes []SceneMode `json:"modes"`
+	}
+	if err := c.doJSON(ctx, http.MethodGet, "/modes", nil, &out); err != nil {
+		return nil, err
+	}
+	return out.Modes, nil
+}
+
+func (c *Client) PlayMode(ctx context.Context, mode string) (string, int, error) {
+	var out struct {
+		OK    bool   `json:"ok"`
+		Mode  string `json:"mode"`
+		Count int    `json:"count"`
+	}
+	if err := c.doJSON(ctx, http.MethodPost, "/play_mode", map[string]any{"mode": strings.TrimSpace(mode)}, &out); err != nil {
+		return "", 0, err
+	}
+	return out.Mode, out.Count, nil
+}
+
+func (c *Client) Lyrics(ctx context.Context, trackID string) ([]LyricLine, error) {
+	path := "/lyrics"
+	if id := strings.TrimSpace(trackID); id != "" {
+		path += "?id=" + url.QueryEscape(id)
+	}
+	var out struct {
+		Lines []LyricLine `json:"lines"`
+	}
+	if err := c.doJSON(ctx, http.MethodGet, path, nil, &out); err != nil {
+		return nil, err
+	}
+	return out.Lines, nil
 }
 
 func (c *Client) doJSON(ctx context.Context, method, path string, reqBody any, out any) error {

@@ -137,6 +137,28 @@ func (c *Controller) MusicPrev(ctx context.Context) error {
 	return nil
 }
 
+func (c *Controller) MusicModes(ctx context.Context) ([]music.SceneMode, error) {
+	if !c.musicClient.Configured() {
+		return nil, fmt.Errorf("未配置音乐服务地址")
+	}
+	return c.musicClient.Modes(ctx)
+}
+
+func (c *Controller) MusicPlayMode(ctx context.Context, mode string) (string, int, error) {
+	if !c.musicClient.Configured() {
+		return "", 0, fmt.Errorf("未配置音乐服务地址")
+	}
+	matched, count, err := c.musicClient.PlayMode(ctx, mode)
+	if err != nil {
+		return "", 0, err
+	}
+	c.mu.Lock()
+	c.musicPausedByConv = false
+	c.mu.Unlock()
+	c.musicPlayer.Start(c.musicClient.URL())
+	return matched, count, nil
+}
+
 func (c *Controller) toolControlMusic(args map[string]any) (string, gemini.ToolResult) {
 	if !c.musicClient.Configured() {
 		return "control_music · 未配置服务", gemini.ToolResult{Response: map[string]any{
@@ -155,7 +177,20 @@ func (c *Controller) toolControlMusic(args map[string]any) (string, gemini.ToolR
 	switch action {
 	case "play":
 		if query == "" {
-			query = "热门音乐"
+			matched, count, err := c.MusicPlayMode(ctx, "个性推荐")
+			if err != nil {
+				log.Printf("tool control_music(play default radio) failed: %v", err)
+				return "control_music · 推荐电台失败", gemini.ToolResult{Response: map[string]any{
+					"error": "点歌失败，请确认音乐服务已登录并正常运行。",
+				}}
+			}
+			c.requestSessionEnd()
+			return "control_music · " + matched, gemini.ToolResult{Response: map[string]any{
+				"ok":      true,
+				"mode":    matched,
+				"count":   count,
+				"message": fmt.Sprintf("已为你开启「%s」电台播放音乐，简短确认一句即可，随后对话会自动结束。", matched),
+			}}
 		}
 		single, _ := args["single"].(bool)
 		var playErr error
@@ -209,6 +244,39 @@ func (c *Controller) toolControlMusic(args map[string]any) (string, gemini.ToolR
 		}
 		c.requestSessionEnd()
 		return "control_music · 上一首", gemini.ToolResult{Response: map[string]any{"ok": true, "message": "已切换到上一首，简短确认一句即可。"}}
+	case "modes":
+		modes, err := c.MusicModes(ctx)
+		if err != nil {
+			return "control_music · 查询模式失败", gemini.ToolResult{Response: map[string]any{"error": err.Error()}}
+		}
+		names := make([]string, 0, len(modes))
+		for _, m := range modes {
+			if strings.TrimSpace(m.Text) != "" {
+				names = append(names, m.Text)
+			}
+		}
+		return fmt.Sprintf("control_music · 听歌模式 (%d种)", len(names)), gemini.ToolResult{Response: map[string]any{
+			"ok":      true,
+			"modes":   names,
+			"message": fmt.Sprintf("当前支持的听歌模式包括个性推荐以及：%s。请简短自然地介绍几种代表模式，询问用户想听哪种。", strings.Join(names, "、")),
+		}}
+	case "play_mode":
+		modeName, _ := args["mode"].(string)
+		modeName = strings.TrimSpace(modeName)
+		matched, count, err := c.MusicPlayMode(ctx, modeName)
+		if err != nil {
+			log.Printf("tool control_music(play_mode %q) failed: %v", modeName, err)
+			return "control_music · 切换模式失败", gemini.ToolResult{Response: map[string]any{
+				"error": err.Error(),
+			}}
+		}
+		c.requestSessionEnd()
+		return "control_music · 模式 " + matched, gemini.ToolResult{Response: map[string]any{
+			"ok":      true,
+			"mode":    matched,
+			"count":   count,
+			"message": fmt.Sprintf("已为你开启「%s」听歌模式，简短确认一句即可，随后对话会自动结束。", matched),
+		}}
 	default:
 		return "control_music · 未知动作", gemini.ToolResult{Response: map[string]any{
 			"error": fmt.Sprintf("不支持的音乐控制动作 %q", action),

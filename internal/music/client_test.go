@@ -20,6 +20,10 @@ func TestClientEndpoints(t *testing.T) {
 			_, _ = w.Write([]byte(`{"tracks":[{"id":"1","title":"晴天","artist":"周杰伦","duration_seconds":269}]}`))
 		case "/status":
 			_, _ = w.Write([]byte(`{"state":"playing","track":{"id":"1","title":"晴天","artist":"周杰伦"},"queue_len":1}`))
+		case "/modes":
+			_, _ = w.Write([]byte(`{"modes":[{"text":"专注模式","entry_type":"scene_mode","scene_mode_id":101,"sub_queue_type":"focus"}]}`))
+		case "/play_mode":
+			_, _ = w.Write([]byte(`{"ok":true,"mode":"专注模式","count":15}`))
 		default:
 			_, _ = w.Write([]byte(`{"ok":true}`))
 		}
@@ -41,6 +45,14 @@ func TestClientEndpoints(t *testing.T) {
 	st, err := c.Status(context.Background())
 	if err != nil || st.State != "playing" || st.Track == nil || st.Track.Title != "晴天" {
 		t.Fatalf("Status: %+v err=%v", st, err)
+	}
+	modes, err := c.Modes(context.Background())
+	if err != nil || len(modes) != 1 || modes[0].Text != "专注模式" {
+		t.Fatalf("Modes: %+v err=%v", modes, err)
+	}
+	modeName, cnt, err := c.PlayMode(context.Background(), "专注")
+	if err != nil || modeName != "专注模式" || cnt != 15 {
+		t.Fatalf("PlayMode: mode=%q cnt=%d err=%v", modeName, cnt, err)
 	}
 }
 

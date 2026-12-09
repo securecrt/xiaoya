@@ -26,7 +26,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use sodam_core::library::SearchScope;
+use sodam_core::library::{self, SearchScope};
 use sodam_core::login::LoginStatus;
 use sodam_core::{PlaybackEngine, Queue, Session, Settings, TrackItem};
 
@@ -402,6 +402,11 @@ impl Player {
 // ---------------------------------------------------------------------------
 
 #[derive(Deserialize)]
+struct PlayModeRequest {
+    mode: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct PlayRequest {
     tracks: Option<Vec<TrackItem>>,
     index: Option<usize>,
@@ -572,6 +577,104 @@ fn handle_request(shared: &Arc<Shared>, mut req: tiny_http::Request) {
                     Err(err) => {
                         json_response(502, serde_json::json!({"error": format!("搜索失败: {err}")}))
                     }
+                }
+            }
+        }
+        ("GET", "/modes") => {
+            let session = Session::new(shared.settings_snapshot());
+            match library::scene_modes(&session) {
+                Ok(modes) => json_response(200, serde_json::json!({"modes": modes})),
+                Err(err) => {
+                    json_response(502, serde_json::json!({"error": format!("读取听歌模式失败: {err}")}))
+                }
+            }
+        }
+        ("GET", "/lyrics") => {
+            let id_param = query
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("id="))
+                .map(|v| percent_decode(v.as_bytes()))
+                .unwrap_or_default();
+            let current = shared.status.lock().unwrap().track.clone();
+            let track = if !id_param.trim().is_empty() {
+                TrackItem { id: id_param, ..Default::default() }
+            } else if let Some(t) = current {
+                t
+            } else {
+                TrackItem::default()
+            };
+            if track.id.trim().is_empty() {
+                json_response(200, serde_json::json!({"track_id": "", "lines": []}))
+            } else {
+                let session = Session::new(shared.settings_snapshot());
+                match session.lyrics(&track) {
+                    Ok(lines) => {
+                        let items: Vec<serde_json::Value> = lines
+                            .iter()
+                            .map(|l| serde_json::json!({"time": l.start_seconds(), "text": l.text()}))
+                            .collect();
+                        json_response(200, serde_json::json!({"track_id": track.id, "lines": items}))
+                    }
+                    Err(err) => {
+                        json_response(502, serde_json::json!({"error": format!("获取歌词失败: {err}")}))
+                    }
+                }
+            }
+        }
+        ("POST", "/play_mode") => {
+            let body = read_body(&mut req);
+            let mode_req: PlayModeRequest = serde_json::from_str(&body).unwrap_or(PlayModeRequest { mode: None });
+            let requested = mode_req.mode.unwrap_or_default().trim().to_string();
+            let session = Session::new(shared.settings_snapshot());
+
+            let lower = requested.to_lowercase();
+            let is_default_rec = requested.is_empty()
+                || requested == "推荐"
+                || requested == "个性推荐"
+                || requested == "每日推荐"
+                || requested == "推荐模式"
+                || lower == "recommend"
+                || lower == "radio";
+
+            if is_default_rec {
+                match library::recommended_start(&session, &[]) {
+                    Ok(rec) => {
+                        let count = rec.tracks.len();
+                        let _ = shared.cmd_tx.send(PlayerCmd::PlayTracks(rec.tracks, 0));
+                        json_response(200, serde_json::json!({"ok": true, "mode": "个性推荐", "count": count}))
+                    }
+                    Err(err) => json_response(502, serde_json::json!({"error": format!("加载推荐失败: {err}")})),
+                }
+            } else {
+                match library::scene_modes(&session) {
+                    Ok(modes) => {
+                        let matched = modes
+                            .iter()
+                            .find(|m| m.text.eq_ignore_ascii_case(&requested) || m.sub_queue_type.eq_ignore_ascii_case(&requested))
+                            .or_else(|| {
+                                modes.iter().find(|m| {
+                                    let mt = m.text.to_lowercase();
+                                    let ms = m.sub_queue_type.to_lowercase();
+                                    mt.contains(&lower) || lower.contains(&mt) || (!ms.is_empty() && (ms.contains(&lower) || lower.contains(&ms)))
+                                })
+                            })
+                            .cloned();
+                        match matched {
+                            Some(scene) => {
+                                let name = scene.text.clone();
+                                match library::recommended_scene_start(&session, scene, &[]) {
+                                    Ok(rec) => {
+                                        let count = rec.tracks.len();
+                                        let _ = shared.cmd_tx.send(PlayerCmd::PlayTracks(rec.tracks, 0));
+                                        json_response(200, serde_json::json!({"ok": true, "mode": name, "count": count}))
+                                    }
+                                    Err(err) => json_response(502, serde_json::json!({"error": format!("启动模式失败: {err}")})),
+                                }
+                            }
+                            None => json_response(404, serde_json::json!({"error": format!("未找到匹配的听歌模式: {requested}")})),
+                        }
+                    }
+                    Err(err) => json_response(502, serde_json::json!({"error": format!("读取听歌模式失败: {err}")})),
                 }
             }
         }
