@@ -36,8 +36,8 @@
 
 计划采用 **单个静态编译 Go 二进制（`CGO_ENABLED=0 GOOS=linux GOARCH=arm64`）**，通过 Docker 交叉编译后直接部署至 `/data/bin/xiaoya-ai`，内嵌 Web 管理后台与最新 CA 根证书（避免老系统证书过期问题）：
 
-* **音频管线**：
-  * 采集：`arecord -D hw:0,3 -f S32_LE -r 48000 -c 8` → 提取主麦克风通道并 3:1 降采样为 `16kHz` 单声道 `S16_LE` PCM 流；
+* **音频管线**（全部走原厂收音链，我方不碰原始麦克风）：
+  * 采集：原厂 `turenproc` 独占麦克风阵列，其前端（波束成形 + 基于 CH6/7 功放回采的 AEC + 降噪 + VAD）处理后的 `16kHz` 单声道浮点流由调试口 `127.0.0.1:30003` 截获，`xiaoya-ai` 转换为 `S16_LE`（增益 + 软限幅）后按路由策略送入会话；
   * 对话：通过 WebSocket 直连 **Gemini Live API**（`gemini-3.8-live`），支持端到端语音流、实时打断（`interrupted`）与 Google 实时搜索；
   * 播放：将 Gemini 返回的 `24kHz` 单声道 `S16_LE` PCM 实时送入 `pacat` 播放。
 * **实体交互与 12 颗 RGB 灯环状态机**：
@@ -45,10 +45,11 @@
   * `KEY_MUTE`：一键禁麦并亮红灯提示；
   * `KEY_VOLUMEUP` / `KEY_VOLUMEDOWN`：调节 `amixer Master` 硬件音量，同时灯环实时展示音量进度条；
   * 状态灯效（固定方案）：待机白色常亮、连接/思考蓝色闪烁、聆听绿色常亮、说话蓝色常亮、禁麦红色、蓝牙紫色，细节见 §5。
-* **语音唤醒（默认原厂 turen 引擎）**：
-  * `burn.sh` 不再停 `turenproc.service`，由它独占麦克风阵列监听「晓雅晓雅」；`xiaoya-ai` 订阅其本机事件口 `127.0.0.1:30200`（连接后须先发 1024 字节 `turen.client` 报头注册，事件类型 `20` = `LocalAwake`）；
-  * 麦克风分时复用：唤醒后停 `turenproc` 并启动 `arecord` 接管麦克风进行 Gemini 对话，会话结束再交回（`systemctl stop` 实测约 40ms，延迟被建连与唤醒应答掩盖）；静音/蓝牙模式下双方都释放麦克风；
-  * 内置 `sherpa-onnx` KWS 保留为网页后台可切换的备选引擎（常驻约 34% CPU、唤醒效果不及原厂）。
+* **语音唤醒与收音（原厂 turen 引擎，唯一路径）**：
+  * `turenproc.service` 常驻不停止，独占麦克风阵列：本地监听「晓雅晓雅」的同时持续运行原厂前端处理链；`xiaoya-ai` 只做两个订阅——事件口 `127.0.0.1:30200`（连接后须先发 1024 字节 `turen.client` 报头注册，事件类型 `20` = `LocalAwake`）与处理后音频截获口 `127.0.0.1:30003`；
+  * 截获口默认不开：`burn.sh` 开机时把原厂配置目录复制到可写的 `/data/workdir_asr_cn`、将 `ctc.xyxy.cfg` 的 `start.server` 改为 `30003,30017`，再 bind mount 顶替回 `/system/workdir_asr_cn` 并重启一次 `turenproc` 使其生效（零刷机、重启即还原）；
+  * 「单刀双掷」实现为路由策略：截获流常年流动，未唤醒时帧在 `xiaoya-ai` 内直接丢弃（turen 照常听唤醒），唤醒开会话后帧改道送 Gemini，会话结束停送——没有麦克风交接、没有停/启 turenproc、唤醒后零交接延迟；因 AEC 在原厂链内完成，放音乐时照样能唤醒与语音控制；
+  * 自研 `sherpa-onnx` KWS 与 `arecord` 裸采集路径已整体删除（常驻约 34% CPU、唤醒与降噪效果均不及原厂），不留兼容。
 * **内置 Web 管理后台（`http://<音箱IP>:8080`）**：
   * 配置 **Gemini API Key**、模型、音色、系统提示词（人设预设切换）与 Google Search 联网开关；
   * 音量滑块、静音、RGB 灯环亮度/颜色与夜间关灯时段设置；
@@ -59,15 +60,15 @@
 
 ## 4. 8 通道麦克风阵列实测分析（`hw:0,3`）
 
-通过 [scripts/analyze_mic.py](scripts/analyze_mic.py) 对 `arecord -D hw:0,3 -f S32_LE -r 48000 -c 8` 采集的 32 位左对齐 PCM 数据进行静默态与 440Hz 播放回采测试，验证通道分布如下：
+该设备由原厂 `turenproc` 独占打开，我方不直接采集；下表为早期逆向实测得到的硬件通道分布，也是理解原厂前端（波束/AEC 参考来源）的依据：
 
-| 通道 | 物理映射 | 数据特征与处理策略 |
+| 通道 | 物理映射 | 数据特征 |
 | :--- | :--- | :--- |
-| **CH0 ~ CH3** | **4 颗有效硅麦**（PDM 阵列） | `sample >> 16` 对应标准 16-bit 电平；CH0/CH1、CH2/CH3 呈成对空间相关；支持 Web 后台切换 `avg4` 均值或单麦 |
-| **CH4 ~ CH5** | **悬空未接通道**（PDM lane 2） | CH4 与 CH5 数据完全一致，存在显著启动瞬态与杂散耦合，**丢弃不用** |
-| **CH6 ~ CH7** | **硬件回采参考通道**（TDM-C → Loopback） | 静默时为严格 `0`，放音时精确回采 `AD82584F` 输出波形，用于回声抑制（`guard` / `aec`） |
+| **CH0 ~ CH3** | **4 颗有效硅麦**（PDM 阵列） | `sample >> 16` 对应标准 16-bit 电平；CH0/CH1、CH2/CH3 呈成对空间相关；原厂配置增益 4.5，作波束成形输入 |
+| **CH4 ~ CH5** | **悬空未接通道**（PDM lane 2） | CH4 与 CH5 数据完全一致，存在显著启动瞬态与杂散耦合，原厂亦不用 |
+| **CH6 ~ CH7** | **硬件回采参考通道**（TDM-C → Loopback） | 静默时为严格 `0`，放音时精确回采 `AD82584F` 功放输出波形；原厂 AEC 以此为参考减去自家放音（放音乐可唤醒的原因） |
 
-* **启动直流瞬态处理**：打开 `hw:0,3` 前 ~0.4s 存在 PDM 滤波器直流建立瞬态，程序保持 `arecord` 常驻运行、丢弃前 `~448ms` 数据，并在 3:1 降采样到 `16kHz` 后施加一阶 DC-blocking 高通滤波。
+* 原厂处理链（`libr2ssp`）：8 通道 48kHz/32bit 原始帧 → 波束成形 → AEC → 降噪 → VAD → 16kHz 单声道浮点流，一路喂本地唤醒引擎，一路由 30003 调试图截获（见 §3）。线上浮点未归一化（实测语音峰值可达标称满量程约 25 倍），转 `S16_LE` 需增益加软限幅。
 
 ---
 
@@ -121,12 +122,7 @@
 ./scripts/build.sh
 ```
 
-默认唤醒引擎为原厂 turen（随系统服务运行，无需额外构建）。仅当要在网页后台切换到内置 KWS 备选引擎时，才需另外执行一次 KWS 辅助程序与模型构建（基于 `sherpa-onnx` + WenetSpeech 3.3M int8 中文模型，编译为 `glibc 2.17+` 兼容的 `aarch64` 助手）：
-
-```sh
-./scripts/build-kws.sh
-./scripts/deploy-kws.sh root@10.0.0.110
-```
+唤醒与收音全部由原厂 `turenproc` 系统服务承担，无额外组件需要构建；其配置搬迁与截获口开启由 `burn.sh` 在开机时自动完成（见 §3）。
 
 ### 一键部署至音箱
 上传 `dist/xiaoya-ai` 到 `/data/bin/xiaoya-ai`，更新开机自启脚本 `/data/burn-in/burn.sh`（停用原厂封闭服务、保留 Dropbear SSH 与 PulseAudio），并立即拉起服务：
@@ -138,8 +134,8 @@
 ### Web 管理后台 (`http://10.0.0.110:8080`)
 * **快捷控制**：开始对话/打断、结束对话、禁麦开关、蓝牙 A2DP 音箱切换、硬件主音量滑块、提示音与灯环演示；
 * **Gemini Live 配置**：API Key（脱敏存储）、自定义 Base URL / HTTP/SOCKS5 代理、模型选择（`gemini-3.8-live` / `extended-thinking` / `gemini-2.5-flash-native-audio-latest`）、30 种官方音色、5 套内置人设预设、Google Search 联网开关；
-* **离线语音唤醒**：待机时本地监听「小雅小雅」，唤醒引擎二选一——原厂 turen（默认，固定唤醒词）或内置 KWS（可自定义拼音唤醒词、阈值、Score 与 CPU 线程，参数仅此模式生效）；唤醒后播唤醒应答、亮绿灯并建立 Gemini Live 对话；
-* **音频与灯效**：麦通道/增益、回声抑制模式（`guard` / `aec` / `none`）、8 通道实时电平监控、灯环亮度/配色/夜间关灯时段；
+* **离线语音唤醒**：待机时原厂 turen 本地监听「晓雅晓雅」（后台仅一个启用开关）；唤醒后播唤醒应答、亮绿灯并建立 Gemini Live 对话；
+* **灯效与调试**：灯环亮度/配色/夜间关灯时段、按键与对话提示音开关；「系统」页带收音管线调试面板（30003 截获连接状态、块速率、当前电平 RMS/峰值、30200 事件通道、音频路由）；
 * **实时转写与文字播报**：通过 SSE 实时展示语音识别与 AI 回复文字，并支持网页直接输入文字触发语音播报。
 
 ---
@@ -151,13 +147,13 @@
   - 部署静态 `aarch64` Dropbear SSH
   - 实测验证 8 通道录音、PulseAudio 放音、12 颗 RGB 灯环、4 颗实体按键与蓝牙 A2DP 音箱模式
 - [x] **Phase 2 — 核心 Go 程序 (`xiaoya-ai`) 与 Web 管理后台**
-  - 完成 `hw:0,3` 8 通道硅麦与硬件回采分析，实现 48kHz→16kHz 降采样、DC 消除及回声处理（`guard` / `NLMS AEC`）
+  - 完成 `hw:0,3` 8 通道硅麦与硬件回采分析（早期自研采集/降采样/NLMS AEC 路径已在 Phase 3 整体退役）
   - 4 键监听（含电源键长按切换蓝牙）、12 颗灯环 20FPS 动画引擎、蓝牙模式切换、硬件音量控制
   - 接入 Gemini Live API 实时双向语音流（内嵌最新 CA 证书与代理支持）+ 内嵌 Web 管理界面（`:8080`）
-- [ ] **Phase 3 — 多麦阵列与本地离线唤醒**
-  - 利用 CH0~CH3 4 麦相位差实现波束成形 / DOA 声源定位（配合 12 颗灯环指向）
-  - [x] 集成轻量本地离线唤醒词（`sherpa-onnx` 3.3M int8 Zipformer），实现「小雅小雅」免按键语音唤醒
-  - [x] 逆向原厂 turen 唤醒事件协议并改为默认引擎（30200 事件订阅 + 麦克风分时交接），`sherpa-onnx` 降为备选
+- [x] **Phase 3 — 本地离线唤醒与原厂收音链接管**
+  - [x] 逆向原厂 turen 唤醒事件协议（30200 事件订阅）并实测唤醒效果远胜自研
+  - [x] 逆向原厂前端调试截获口（30003 BF.out）：配置搬迁 `/data` + bind mount 开启，会话收音改吃原厂处理后的流（波束 + AEC + 降噪），AEC 实测过关（大声放音残音不高于房间底噪）
+  - [x] 删除自研 `sherpa-onnx` KWS、`arecord` 裸采集与麦克风分时交接：turenproc 常驻唯一收音路径，「单刀双掷」落为路由策略
 - [ ] **Phase 4 — 工具调用与智能家居联动**
   - 通过 Gemini Function Calling / MCP 接入 Home Assistant、闹钟提醒与局域网设备控制
 - [ ] **Phase 5 — 多助手分流（小雅小雅 / 魔镜魔镜 / 贾维斯）**
@@ -174,6 +170,7 @@
   * `/data/bin/{dropbear,dropbearkey,scp}`（静态 `aarch64` SSH 组件）
   * `/data/ssh/dropbear_ed25519_host_key`
   * `/data/burn-in/burn.sh` + `/data/test.wav`（开机自启钩子）
+  * `/data/workdir_asr_cn/`（原厂 turen 配置的 `/data` 副本，`burn.sh` 播种并 bind mount 顶替，含开启 30003 截获口的 `ctc.xyxy.cfg`）
   * `/data/hwtest/hwtest.sh`（对应本地 [scripts/hwtest.sh](scripts/hwtest.sh)）
 
 ### 硬件测试脚本 (`scripts/hwtest.sh`)
@@ -200,6 +197,6 @@ ssh root@10.0.0.110 "amixer set Master 160"
 
 ### 原厂 `systemd` 服务裁剪参考
 * **可停用的 Rokid 业务服务**：`light.service`、`lumenflinger.service`、`activation.service`、`zygote.service`、`cmccmqtt.service`、`mqtt.service`、`homebase.service`、`voiceip.service`、`track.service`、`pivotdb.service`、`servicemanager.service`、`ota.timer`
-* **必须保留**：`turenproc.service`（原厂唤醒引擎，由 `xiaoya-ai` 按会话停/启以交接麦克风）
+* **必须保留**：`turenproc.service`（原厂唤醒引擎 + 唯一收音处理链，常驻运行；`burn.sh` 仅在开机时为搬迁配置重启它一次，`xiaoya-ai` 从不停它，只订阅 30200 事件口与 30003 截获口）
 * **需要保留的基础服务**：`net_manager.service`（Wi-Fi 联网）、`pulseaudio.service`（音频输出）、以及按需保留的 `bsa_server.service`（蓝牙音箱模式）
 
