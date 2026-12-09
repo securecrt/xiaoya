@@ -48,7 +48,7 @@
     .tab-btn.active { background: linear-gradient(135deg, #0ea5e9, #2563eb); border-color: transparent; color: #fff; }
     .tab-panel { display: none; }
     .tab-panel.active { display: grid; grid-template-columns: repeat(auto-fit, minmax(330px, 1fr)); gap: 14px; }
-    #panel-chat.active { grid-template-columns: minmax(300px, 1fr) 2fr; }
+    #panel-chat.active { grid-template-columns: 1fr; }
     #panel-music.active { grid-template-columns: 1fr 1fr; }
     @media (max-width: 760px) { #panel-chat.active, #panel-music.active { grid-template-columns: 1fr; } }
     .player-stage { display: flex; flex-direction: column; align-items: center; text-align: center; justify-content: center; min-height: 340px; }
@@ -116,7 +116,7 @@
     .meter-bar { height: 8px; background: #0a0f1c; border-radius: 99px; overflow: hidden; border: 1px solid var(--border); }
     .meter-fill { height: 100%; width: 0%; background: linear-gradient(90deg, var(--accent), var(--green)); transition: width 0.12s; }
     .chat-box {
-      height: 250px; overflow-y: auto; background: #0b1120; border: 1px solid var(--border);
+      height: min(560px, 62vh); overflow-y: auto; background: #0b1120; border: 1px solid var(--border);
       border-radius: 10px; padding: 10px; display: flex; flex-direction: column; gap: 8px;
     }
     .msg { padding: 8px 11px; border-radius: 10px; max-width: 88%; font-size: 0.88rem; }
