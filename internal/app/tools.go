@@ -884,20 +884,24 @@ func (c *Controller) toolWebSearch(args map[string]any) (string, gemini.ToolResu
 
 	var b strings.Builder
 	for i, r := range results {
-		fmt.Fprintf(&b, "%d. %s：%s\n", i+1, r.Title, r.Snippet)
+		if r.Published != "" {
+			fmt.Fprintf(&b, "%d. [%s] %s：%s\n", i+1, r.Published, r.Title, r.Snippet)
+		} else {
+			fmt.Fprintf(&b, "%d. %s：%s\n", i+1, r.Title, r.Snippet)
+		}
 		if r.Excerpt != "" {
 			fmt.Fprintf(&b, "正文摘录：%s\n", r.Excerpt)
 		}
 	}
 	label := fmt.Sprintf("web_search · %s（%d条）", query, len(results))
+	resp := map[string]any{
+		"query":   query,
+		"results": results,
+		"summary": strings.TrimSpace(b.String()),
+	}
 	if category == "news" {
 		label = fmt.Sprintf("web_search(news) · %s（%d条）", query, len(results))
+		resp["note"] = "播报要求：按日期从新到旧播报最相关的几条，并带上每条的发布日期；如果结果里没有今天发布的新闻，先明确告诉用户今天暂无新消息，再播报最近日期的几条——不要说「没有查询到」，那会让用户以为搜索失败。"
 	}
-	return label, gemini.ToolResult{
-		Response: map[string]any{
-			"query":   query,
-			"results": results,
-			"summary": strings.TrimSpace(b.String()),
-		},
-	}
+	return label, gemini.ToolResult{Response: resp}
 }

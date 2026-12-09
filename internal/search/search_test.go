@@ -40,6 +40,27 @@ func TestSearchSearXNGAndExcerpt(t *testing.T) {
 	}
 }
 
+func TestSearchCarriesPublishedDate(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"results":[
+			{"title":"Today item","url":"https://example.com/a","content":"fresh","publishedDate":"2026-12-09T07:30:00"},
+			{"title":"Odd format","url":"https://example.com/b","content":"older","publishedDate":"2026-12-05 10:00:00+00:00"},
+			{"title":"Undated","url":"https://example.com/c","content":"no date"}
+		]}`))
+	}))
+	defer srv.Close()
+
+	c := &Client{searxURL: srv.URL, http: srv.Client()}
+	res, err := c.Search(context.Background(), "folsom news", "news", 5)
+	if err != nil {
+		t.Fatalf("Search: %v", err)
+	}
+	if len(res) != 3 || res[0].Published != "2026-12-09" || res[1].Published != "2026-12-05" || res[2].Published != "" {
+		t.Fatalf("unexpected published dates: %+v", res)
+	}
+}
+
 func TestSearchUnconfiguredReturnsError(t *testing.T) {
 	c, err := NewClient("", "")
 	if err != nil {

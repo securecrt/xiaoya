@@ -20,10 +20,11 @@ import (
 )
 
 type Result struct {
-	Title   string `json:"title"`
-	URL     string `json:"url"`
-	Snippet string `json:"snippet"`
-	Excerpt string `json:"excerpt,omitempty"`
+	Title     string `json:"title"`
+	URL       string `json:"url"`
+	Snippet   string `json:"snippet"`
+	Excerpt   string `json:"excerpt,omitempty"`
+	Published string `json:"published,omitempty"` // YYYY-MM-DD when the engine reports it
 }
 
 type Client struct {
@@ -88,9 +89,10 @@ func (c *Client) Search(ctx context.Context, query, category string, maxResults 
 			Content string `json:"content"`
 		} `json:"infoboxes"`
 		Results []struct {
-			Title   string `json:"title"`
-			URL     string `json:"url"`
-			Content string `json:"content"`
+			Title         string `json:"title"`
+			URL           string `json:"url"`
+			Content       string `json:"content"`
+			PublishedDate string `json:"publishedDate"`
 		} `json:"results"`
 	}
 	if err := json.Unmarshal(body, &payload); err != nil {
@@ -123,9 +125,10 @@ func (c *Client) Search(ctx context.Context, query, category string, maxResults 
 			continue
 		}
 		out = append(out, Result{
-			Title:   title,
-			URL:     u,
-			Snippet: snippet,
+			Title:     title,
+			URL:       u,
+			Snippet:   snippet,
+			Published: normalizeDate(it.PublishedDate),
 		})
 		if len(out) >= maxResults {
 			break
@@ -180,6 +183,23 @@ func (c *Client) fetchExcerpt(ctx context.Context, pageURL string, maxRunes int)
 		return string(runes[:maxRunes]) + "..."
 	}
 	return text
+}
+
+// normalizeDate reduces a SearXNG publishedDate (ISO 8601 in
+// varying shapes) to YYYY-MM-DD; unparseable values yield "".
+func normalizeDate(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) >= 10 && s[4] == '-' && s[7] == '-' {
+		if _, err := time.Parse("2006-01-02", s[:10]); err == nil {
+			return s[:10]
+		}
+	}
+	for _, layout := range []string{time.RFC3339, "2006-01-02 15:04:05Z07:00", "2006-01-02 15:04:05"} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t.Format("2006-01-02")
+		}
+	}
+	return ""
 }
 
 func cleanText(s string) string {
