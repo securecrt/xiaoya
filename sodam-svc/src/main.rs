@@ -167,6 +167,7 @@ struct ServiceStatus {
     preview: bool,
     queue_index: usize,
     queue_len: usize,
+    queue: Vec<TrackItem>,
     error: String,
 }
 
@@ -210,6 +211,7 @@ struct Player {
     shared: Arc<Shared>,
     engine: Arc<PlaybackEngine>,
     queue: Queue,
+    queue_tracks: Vec<TrackItem>,
     failed: HashSet<String>,
     load_gen: Arc<AtomicU64>,
     last_finished_seq: u64,
@@ -232,6 +234,7 @@ impl Player {
         match cmd {
             PlayerCmd::PlayTracks(tracks, index) => {
                 self.failed.clear();
+                self.queue_tracks = tracks.clone();
                 self.queue.replace(tracks, index);
                 self.load_current();
             }
@@ -377,6 +380,7 @@ impl Player {
         status.preview = snap.preview;
         status.queue_index = self.queue.index();
         status.queue_len = self.queue.len();
+        status.queue = self.queue_tracks.clone();
         status.error = snap.error.clone();
     }
 }
@@ -716,6 +720,7 @@ fn main() {
             shared: shared.clone(),
             engine: engine.clone(),
             queue: Queue::new(vec![]),
+            queue_tracks: Vec::new(),
             failed: HashSet::new(),
             load_gen: Arc::new(AtomicU64::new(0)),
             last_finished_seq: 0,

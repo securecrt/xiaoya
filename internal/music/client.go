@@ -41,6 +41,7 @@ type Status struct {
 	Preview         bool    `json:"preview"`
 	QueueIndex      int     `json:"queue_index"`
 	QueueLen        int     `json:"queue_len"`
+	Queue           []Track `json:"queue,omitempty"`
 	Error           string  `json:"error,omitempty"`
 }
 
