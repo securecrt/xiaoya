@@ -22,6 +22,7 @@ import (
 type StreamPlayer struct {
 	mu            sync.Mutex
 	active        bool
+	startedAt     time.Time
 	baseURL       string
 	cancel        context.CancelFunc
 	doneCh        chan struct{}
@@ -73,6 +74,7 @@ func (p *StreamPlayer) Start(baseURL string) {
 	done := make(chan struct{})
 	p.mu.Lock()
 	p.active = true
+	p.startedAt = time.Now()
 	p.baseURL = u
 	p.cancel = cancel
 	p.doneCh = done
@@ -116,6 +118,12 @@ func (p *StreamPlayer) IsActive() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.active
+}
+
+func (p *StreamPlayer) StartedAt() time.Time {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.startedAt
 }
 
 func (p *StreamPlayer) run(ctx context.Context, baseURL string, done chan struct{}) {

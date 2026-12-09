@@ -1457,6 +1457,7 @@ func (c *Controller) housekeepLoop() {
 		case <-meterTick.C:
 			c.onMeterTick()
 		case <-sysTick.C:
+			c.syncMusicPlaybackEnd()
 			sys, bt := c.refreshSysStatus()
 			c.broadcast("system", map[string]any{
 				"system":    sys,
@@ -1465,6 +1466,28 @@ func (c *Controller) housekeepLoop() {
 				"debug":     c.debugInfo(),
 			})
 		}
+	}
+}
+
+// syncMusicPlaybackEnd stops the local PCM stream player (and returns the LED
+// equalizer ring to idle) once sodam-svc finishes playing a single-track or
+// finite queue and enters "stopped".
+func (c *Controller) syncMusicPlaybackEnd() {
+	if c.musicPlayer == nil || !c.musicPlayer.IsActive() || !c.musicClient.Configured() {
+		return
+	}
+	if time.Since(c.musicPlayer.StartedAt()) < 8*time.Second {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	st, err := c.musicClient.Status(ctx)
+	if err != nil {
+		return
+	}
+	if st.State == "stopped" {
+		log.Printf("music: remote queue ended (stopped); releasing local stream player")
+		c.musicPlayer.Stop()
 	}
 }
 

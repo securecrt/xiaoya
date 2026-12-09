@@ -29,6 +29,20 @@ func (c *Controller) MusicPlayQuery(ctx context.Context, query string) error {
 	return nil
 }
 
+func (c *Controller) MusicPlaySingleQuery(ctx context.Context, query string) error {
+	if !c.musicClient.Configured() {
+		return fmt.Errorf("未配置音乐服务地址")
+	}
+	tracks, err := c.musicClient.Search(ctx, query)
+	if err != nil {
+		return err
+	}
+	if len(tracks) == 0 {
+		return fmt.Errorf("未找到匹配的歌曲")
+	}
+	return c.MusicPlayTracks(ctx, tracks[:1], 0)
+}
+
 func (c *Controller) MusicPlayTracks(ctx context.Context, tracks []music.Track, index int) error {
 	if !c.musicClient.Configured() {
 		return fmt.Errorf("未配置音乐服务地址")
@@ -143,13 +157,26 @@ func (c *Controller) toolControlMusic(args map[string]any) (string, gemini.ToolR
 		if query == "" {
 			query = "热门音乐"
 		}
-		if err := c.MusicPlayQuery(ctx, query); err != nil {
-			log.Printf("tool control_music(play %q) failed: %v", query, err)
+		single, _ := args["single"].(bool)
+		var playErr error
+		if single {
+			playErr = c.MusicPlaySingleQuery(ctx, query)
+		} else {
+			playErr = c.MusicPlayQuery(ctx, query)
+		}
+		if playErr != nil {
+			log.Printf("tool control_music(play %q single=%v) failed: %v", query, single, playErr)
 			return "control_music · 播放失败", gemini.ToolResult{Response: map[string]any{
 				"error": "点歌失败，请确认音乐服务已登录并正常运行。",
 			}}
 		}
 		c.requestSessionEnd()
+		if single {
+			return "control_music · 单曲播放 " + query, gemini.ToolResult{Response: map[string]any{
+				"ok":      true,
+				"message": fmt.Sprintf("已开始单曲播放「%s」，播完会自动停止，简短确认一句即可，随后对话会自动结束。", query),
+			}}
+		}
 		return "control_music · 播放 " + query, gemini.ToolResult{Response: map[string]any{
 			"ok":      true,
 			"message": fmt.Sprintf("已开始为你播放「%s」，简短确认一句即可，随后对话会自动结束。", query),

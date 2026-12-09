@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"strings"
@@ -273,6 +274,7 @@ func (c *Client) generate(ctx context.Context, req genRequest) (*genResponse, er
 		if err == nil {
 			return out, nil
 		}
+		log.Printf("decider: model %s failed: %v", model, err)
 		lastErr = err
 		if ctx.Err() != nil {
 			return nil, lastErr
@@ -282,13 +284,14 @@ func (c *Client) generate(ctx context.Context, req genRequest) (*genResponse, er
 }
 
 func (c *Client) generateOnce(ctx context.Context, model string, body []byte) (*genResponse, error) {
-	endpoint := fmt.Sprintf("%s/v1beta/models/%s:generateContent?key=%s",
-		c.base, url.PathEscape(model), url.QueryEscape(c.apiKey))
+	endpoint := fmt.Sprintf("%s/v1beta/models/%s:generateContent",
+		c.base, url.PathEscape(model))
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("x-goog-api-key", c.apiKey)
 	resp, err := c.http.Do(httpReq)
 	if err != nil {
 		return nil, fmt.Errorf("decider: request failed: %w", err)
