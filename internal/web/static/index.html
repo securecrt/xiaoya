@@ -138,6 +138,7 @@
   <div class="tabs">
     <button class="tab-btn active" onclick="switchTab('chat', this)">对话</button>
     <button class="tab-btn" onclick="switchTab('music', this); refreshMusicStatus()">音乐</button>
+    <button class="tab-btn" onclick="switchTab('tasks', this); refreshTasks()">任务</button>
     <button class="tab-btn" onclick="switchTab('gemini', this)">Gemini 配置</button>
     <button class="tab-btn" onclick="switchTab('hardware', this)">硬件与唤醒</button>
     <button class="tab-btn" onclick="switchTab('system', this)">系统</button>
@@ -368,6 +369,63 @@
     </div>
   </div>
 
+  <div class="tab-panel" id="panel-tasks">
+    <div class="card">
+      <h2>
+        <span>新建定时任务</span>
+        <button id="btnDismissAlarm" class="sm" style="display:none;background:#f59e0b;color:#111;border:none;font-weight:600;" onclick="dismissAlarm()">停止响铃</button>
+      </h2>
+      <form onsubmit="createTask(event)">
+        <label>任务标题</label>
+        <input id="taskTitle" type="text" placeholder="如：早上起床闹钟 / 关火提醒 / 晨间天气播报" />
+        <div class="row2">
+          <div>
+            <label>执行动作</label>
+            <select id="taskActionType">
+              <option value="ring">闹钟响铃 (本地铃声)</option>
+              <option value="speak">语音提醒 / 倒计时</option>
+              <option value="play_music">定时播放音乐</option>
+              <option value="agent">定时 AI 指令</option>
+            </select>
+          </div>
+          <div>
+            <label>重复周期</label>
+            <select id="taskRepeat">
+              <option value="">一次性</option>
+              <option value="daily">每天</option>
+              <option value="weekdays">工作日 (周一~周五)</option>
+              <option value="weekends">周末 (周六~周日)</option>
+            </select>
+          </div>
+        </div>
+        <div class="row2">
+          <div>
+            <label>触发时间 (HH:MM 或 YYYY-MM-DD HH:MM)</label>
+            <input id="taskAt" type="text" placeholder="如 07:30 或 2026-12-09 08:00" />
+          </div>
+          <div>
+            <label>或 相对倒计时 (秒)</label>
+            <input id="taskDelay" type="number" min="0" placeholder="如 300 (5分钟)" />
+          </div>
+        </div>
+        <label>内容 / 歌名 / AI 指令 (Payload)</label>
+        <input id="taskPayload" type="text" placeholder="提醒内容、点播歌名或要让小雅执行的指令" />
+        <div class="btn-row" style="margin-top:10px;">
+          <button class="primary" type="submit">创建任务</button>
+          <button type="button" onclick="refreshTasks()">刷新列表</button>
+        </div>
+      </form>
+      <div style="margin-top:10px;font-size:0.78rem;color:var(--muted);">
+        外部 Webhook / Muse 可直接调用 <code>GET/POST/DELETE /api/tasks</code> 读写任务。
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>任务列表</h2>
+      <div id="taskList" style="max-height:420px;overflow-y:auto;"></div>
+    </div>
+  </div>
+
   <div class="tab-panel" id="panel-system">
     <!-- Save & System Telemetry -->
     <div class="card full" style="display:flex;flex-wrap:wrap;gap:16px;align-items:center;justify-content:space-between;">
@@ -465,6 +523,11 @@ function applySnapshot(s) {
   updateSystem(s.system, s.bluetooth, s.wake_word, s.debug);
   renderTranscripts(s.transcripts || []);
 
+  const alarmBtn = document.getElementById('btnDismissAlarm');
+  if (alarmBtn) {
+    alarmBtn.style.display = s.alarming ? 'inline-block' : 'none';
+    if (s.alarming && s.alarm_title) alarmBtn.textContent = '停止响铃 (' + s.alarm_title + ')';
+  }
   if (!formLoaded && s.config) {
     formLoaded = true;
     populateForm(s);
@@ -682,6 +745,79 @@ function startSSE() {
     const d = JSON.parse(e.data);
     toast('语音唤醒: ' + (d.keyword || '小雅小雅'));
   });
+  es.addEventListener('tasks', e => renderTasks(JSON.parse(e.data)));
+}
+
+async function refreshTasks() {
+  try {
+    const res = await fetch('/api/tasks');
+    const d = await res.json();
+    renderTasks(d.tasks || []);
+  } catch (_) {}
+}
+
+function renderTasks(list) {
+  const box = document.getElementById('taskList');
+  if (!box) return;
+  if (!list || !list.length) {
+    box.innerHTML = '<div style="color:var(--muted);font-size:0.86rem;">暂无定时任务，可通过语音或左侧表单创建。</div>';
+    return;
+  }
+  const typeLabel = {ring: '闹钟', speak: '提醒', play_music: '放歌', agent: 'AI任务'};
+  box.innerHTML = list.map(t => {
+    const fire = t.fire_at ? new Date(t.fire_at).toLocaleString('zh-CN', {hour12:false}) : '--';
+    const rep = t.repeat ? ` · ${t.repeat}` : '';
+    const st = t.last_status ? ` · 上次:${t.last_status}` : '';
+    return `
+      <div class="kv" style="flex-direction:column;align-items:stretch;gap:6px;padding:10px 0;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+          <strong>${t.title || t.id} <small style="color:#7ce8ff">[${typeLabel[t.action_type] || t.action_type}]</small></strong>
+          <div style="display:flex;gap:6px;align-items:center;">
+            <input type="checkbox" ${t.enabled ? 'checked' : ''} onchange="toggleTask('${t.id}', this.checked)" />
+            <button class="sm" onclick="runTaskNow('${t.id}')">立即执行</button>
+            <button class="sm" onclick="deleteTask('${t.id}')">删除</button>
+          </div>
+        </div>
+        <div style="font-size:0.78rem;color:var(--muted);">
+          下次触发: ${fire}${rep}${st}${t.payload && t.payload !== t.title ? ' · ' + t.payload : ''}
+        </div>
+      </div>`;
+  }).join('');
+}
+
+async function createTask(e) {
+  e.preventDefault();
+  const payload = {
+    title: document.getElementById('taskTitle').value.trim(),
+    action_type: document.getElementById('taskActionType').value,
+    repeat: document.getElementById('taskRepeat').value,
+    at: document.getElementById('taskAt').value.trim(),
+    delay_seconds: parseInt(document.getElementById('taskDelay').value, 10) || 0,
+    payload: document.getElementById('taskPayload').value.trim()
+  };
+  await postJSON('/api/tasks', payload);
+  document.getElementById('taskTitle').value = '';
+  document.getElementById('taskAt').value = '';
+  document.getElementById('taskDelay').value = '';
+  document.getElementById('taskPayload').value = '';
+  refreshTasks();
+}
+
+async function toggleTask(id, enabled) {
+  await postJSON('/api/tasks/toggle', {id, enabled});
+}
+
+async function runTaskNow(id) {
+  await postJSON('/api/tasks/run', {id});
+}
+
+async function deleteTask(id) {
+  const res = await fetch('/api/tasks?id=' + encodeURIComponent(id), {method: 'DELETE'});
+  if (res.ok) { toast('已删除'); refreshTasks(); }
+}
+
+async function dismissAlarm() {
+  await postJSON('/api/tasks/dismiss', {});
 }
 
 let musicQrTimer = null;

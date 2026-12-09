@@ -127,7 +127,14 @@ func (c *Controller) toolDelegate(args map[string]any) (string, gemini.ToolResul
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 	googleSearch := c.cfgMgr.Get().Gemini.GoogleSearch
-	prompt := agentDeciderPrompt
+	now := time.Now()
+	_, offsetSec := now.Zone()
+	prompt := fmt.Sprintf("%s\n当前设备本地时间：%s（%s，UTC%+d）。",
+		agentDeciderPrompt,
+		now.Format("2006-01-02 15:04:05 Monday"),
+		now.Location().String(),
+		offsetSec/3600,
+	)
 	if !googleSearch {
 		prompt += "\n当前未启用 Google 内置搜索：请不要将 needs_search 设为 true；查天气请调用 get_weather，需要联网查实时信息、新闻或网页资料请调用 web_search，其余一般常识问答直接把简短、口语化、适合朗读的答案写进 answer。"
 	}

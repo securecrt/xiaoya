@@ -90,6 +90,7 @@
 | :--- | :--- |
 | 待机 | 白色常亮 |
 | 退出收尾（告别后断连前） | 暗白色常亮 |
+| 闹钟响铃 | 暖橙白脉冲 |
 | 连接中 / 思考中 | 蓝色闪烁（2.5Hz） |
 | 聆听（用户说话） | 绿色常亮 |
 | AI 说话 | 蓝色常亮 |
@@ -136,6 +137,7 @@
 * **快捷控制**：开始对话/打断、结束对话、禁麦开关、蓝牙 A2DP 音箱切换、硬件主音量滑块（有效线性区间 `120~220`，避开静音死区与功放削波失真区）、提示音与灯环演示；
 * **Gemini Live 配置**：API Key（脱敏存储）、自定义 Base URL / HTTP/SOCKS5 代理、模型选择（`gemini-3.8-live` / `extended-thinking` / `gemini-2.5-flash-native-audio-latest`）、官方音色选择（含 `zh-CN` 扩展音色与 30 种标准音色）、默认小雅管家系统提示词、Google Search 开关、后台委托决策模型（默认 `gemini-3-flash-preview`）与 **SearXNG 局域网搜索服务地址**；
 * **音乐页（汽水音乐 `sodam-svc`）**：配置局域网 `sodam-svc` 地址（如 `http://10.0.0.20:8377`）、网页扫码登录汽水音乐、当前播放曲目展示、上一首/暂停/继续/下一首/停止、搜索与点歌；
+* **任务页（定时任务 / 闹钟 / 提醒）**：统一管理闹钟响铃（`ring`）、语音提醒/倒计时（`speak`）、定时放歌（`play_music`）、定时 AI 指令（`agent`），支持手动新建、启停开关、立即测试执行与停铃；同时暴露标准 REST API（`GET/POST/DELETE /api/tasks`、`POST /api/tasks/{toggle,run,dismiss}`）供外部 Webhook 或 Muse 读写；
 * **离线语音唤醒与开机音效**：待机时原厂 turen 本地监听「晓雅晓雅」（后台仅一个启用开关）；开机在 Gemini Live 联网握手就绪后本地播放原厂 `/etc/activation/custom/res/startup0.ogg`；
 * **灯效与调试**：灯环亮度/配色/夜间关灯时段、按键与对话提示音开关；「系统」页带收音管线调试面板（30003 截获连接状态、块速率、当前电平 RMS/峰值、30200 事件通道、音频路由）；
 * **实时转写与文字播报**：通过 SSE 实时展示语音识别与 AI 回复文字，并支持网页直接输入文字触发语音播报。
@@ -164,11 +166,12 @@ cd searxng && docker compose up -d
   - [x] 逆向原厂前端调试截获口（30003 BF.out）：配置搬迁 `/data` + bind mount 开启，会话收音改吃原厂处理后的流（波束 + AEC + 降噪），AEC 实测过关（大声放音残音不高于房间底噪）
   - [x] 删除自研 `sherpa-onnx` KWS、`arecord` 裸采集与麦克风分时交接：turenproc 常驻唯一收音路径，「单刀双掷」落为路由策略
 - [ ] **Phase 4 — 工具调用与智能家居联动**
-  - [x] 工具路由框架落地（`internal/app/tools.go` 注册表 + 异步分发），已内置 `end_conversation`（结束对话）、`set_volume`（`120~220` 线性音量调节）、`switch_persona`（对话内临时人设切换，唤醒/重启自动恢复默认小雅管家）、`get_weather`（Open-Meteo 实时与 3 日预报）、`web_search`（可配置局域网 SearXNG `general`/`news` 频道 + 网页正文摘录）、`control_music`（汽水音乐点歌/暂停/继续/切歌/停止）
+  - [x] 工具路由框架落地（`internal/app/tools.go` 注册表 + 异步分发），已内置 `end_conversation`（结束对话）、`set_volume`（`120~220` 线性音量调节）、`switch_persona`（对话内临时人设切换，唤醒/重启自动恢复默认小雅管家）、`get_weather`（Open-Meteo 实时与 3 日预报）、`web_search`（可配置局域网 SearXNG `general`/`news` 频道 + 网页正文摘录）、`control_music`（汽水音乐点歌/暂停/继续/切歌/停止）、`manage_task`（统一任务/闹钟/倒计时/提醒管理）
+  - [x] 统一任务调度引擎（`internal/tasks`，持久化 `/data/xiaoya/tasks.json`）：NTP 校时保护、DST 夏令时安全重复周期、支持 `ring`/`speak`/`play_music`/`agent` 四类动作、原厂铃声与响铃仲裁，并提供 `/api/tasks*` REST API 供外部 Webhook / Muse 读写
   - [x] 混合决策架构：Live 只负责对话 + 一个 `delegate_to_agent` 转交工具，后台默认 `gemini-3-flash-preview`（`internal/decider`，支持候选模型自动降级、`google_search` 关闭时单次直答），Live VAD 调优（`END_SENSITIVITY_LOW` + `1200ms` 静音判定）与播报排空收尾
-  - [x] 汽水音乐端到端落地：PVE Docker 部署 `sodam-svc`（`medium` 音质提速），音箱侧独立 `48kHz` 立体声 `pacat` 播放通道（`internal/music`）、对话自动暂停/恢复仲裁、点歌/切歌后自动退出对话、Web 后台「音乐」页扫码登录与播控
+  - [x] 汽水音乐端到端落地：PVE Docker 部署 `sodam-svc`（`medium` 音质 + 下一首自动预缓存），音箱侧独立 `48kHz` 立体声 `pacat` 播放通道（`internal/music`）、对话自动暂停/恢复仲裁、点歌/切歌后自动退出对话、Web 后台「音乐」页扫码登录与播控
   - [x] 原厂开机音效：Gemini Live 联网就绪后本地播放 `/etc/activation/custom/res/startup0.ogg`
-  - 通过 Gemini Function Calling / MCP 接入 Home Assistant、闹钟提醒与局域网设备控制
+  - 通过 Gemini Function Calling / MCP 接入 Home Assistant 与局域网设备控制
 - [ ] **Phase 5 — 多助手分流（小雅小雅 / 魔镜魔镜 / 贾维斯）**
   - 三唤醒词分流：本地命令层、Gemini 对话与数字管家、Muse 代理（Gadget SDK），设计见 [`docs/voice-assistants.md`](docs/voice-assistants.md)
 

@@ -1,0 +1,276 @@
+package app
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"strings"
+	"time"
+
+	"xiaoya-ai/internal/audio"
+	"xiaoya-ai/internal/gemini"
+	"xiaoya-ai/internal/tasks"
+)
+
+const stockAlarmRingtone = "/usr/lua/applications/activation/res/alarm_default_ringtone.mp3"
+
+func (c *Controller) TaskManager() *tasks.Manager {
+	return c.taskMgr
+}
+
+// StopAlarm cancels an active local alarm ringtone if one is sounding.
+// Returns true if an alarm was active and stopped.
+func (c *Controller) StopAlarm() bool {
+	c.mu.Lock()
+	wasAlarming := c.alarming
+	cancel := c.alarmCancel
+	c.alarming = false
+	c.alarmTitle = ""
+	c.alarmCancel = nil
+	c.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if wasAlarming {
+		c.syncLEDState()
+		c.broadcastStatus()
+	}
+	return wasAlarming
+}
+
+func (c *Controller) executeScheduledTask(t tasks.Task) error {
+	log.Printf("task triggered: id=%s action=%s title=%q payload=%q", t.ID, t.ActionType, t.Title, t.Payload)
+
+	switch t.ActionType {
+	case tasks.ActionRing:
+		return c.runAlarmRing(t.Title, 60*time.Second)
+
+	case tasks.ActionPlayMusic:
+		query := strings.TrimSpace(t.Payload)
+		if query == "" {
+			query = t.Title
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		defer cancel()
+		return c.MusicPlayQuery(ctx, query)
+
+	case tasks.ActionSpeak:
+		msg := strings.TrimSpace(t.Payload)
+		if msg == "" {
+			msg = t.Title
+		}
+		prompt := fmt.Sprintf("定时提醒时间到了，请用自然温暖的简短口语播报以下提醒内容（不要追问、不要开启新话题）：%s", msg)
+		if err := c.runOneShotTaskSpeech(prompt); err != nil {
+			log.Printf("task speak failed (%v), falling back to local ringtone", err)
+			return c.runAlarmRing(t.Title, 30*time.Second)
+		}
+		return nil
+
+	case tasks.ActionAgent:
+		prompt := strings.TrimSpace(t.Payload)
+		if prompt == "" {
+			prompt = t.Title
+		}
+		return c.runOneShotTaskSpeech(prompt)
+
+	default:
+		return c.runAlarmRing(t.Title, 30*time.Second)
+	}
+}
+
+func (c *Controller) runOneShotTaskSpeech(prompt string) error {
+	c.StopAlarm()
+	// Wait briefly if a user voice conversation is actively in progress.
+	for i := 0; i < 15; i++ {
+		c.mu.Lock()
+		busy := c.session != nil
+		c.mu.Unlock()
+		if !busy {
+			break
+		}
+		time.Sleep(2 * time.Second)
+	}
+	if err := c.SpeakText(prompt); err != nil {
+		return err
+	}
+	c.requestSessionEnd()
+	return nil
+}
+
+func (c *Controller) runAlarmRing(title string, maxDur time.Duration) error {
+	c.StopAlarm()
+	// Pause any playing music so the alarm is heard clearly.
+	if c.musicPlayer != nil && c.musicPlayer.IsActive() {
+		c.musicPlayer.Stop()
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			_ = c.musicClient.Pause(ctx)
+		}()
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), maxDur)
+	c.mu.Lock()
+	c.alarming = true
+	c.alarmTitle = title
+	c.alarmCancel = cancel
+	c.mu.Unlock()
+	c.syncLEDState()
+	c.broadcastStatus()
+
+	defer func() {
+		cancel()
+		c.mu.Lock()
+		if c.alarmCancel != nil {
+			c.alarming = false
+			c.alarmTitle = ""
+			c.alarmCancel = nil
+		}
+		c.mu.Unlock()
+		c.syncLEDState()
+		c.broadcastStatus()
+	}()
+
+	for ctx.Err() == nil {
+		if err := audio.PlayFileContext(ctx, stockAlarmRingtone); err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			// Fallback to synthesized chime if stock ringtone isn't available.
+			c.playback.PlayChime(audio.ChimeStart)
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(1500 * time.Millisecond):
+			}
+			continue
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(600 * time.Millisecond):
+		}
+	}
+	return nil
+}
+
+func (c *Controller) toolManageTask(args map[string]any) (string, gemini.ToolResult) {
+	action, _ := args["action"].(string)
+	action = strings.ToLower(strings.TrimSpace(action))
+
+	switch action {
+	case "create":
+		in := tasks.CreateInput{
+			Title:        strArg(args, "title"),
+			ActionType:   strArg(args, "action_type"),
+			Payload:      strArg(args, "payload"),
+			DelaySeconds: argInt(args, "delay_seconds", 0),
+			At:           strArg(args, "at"),
+			Repeat:       strArg(args, "repeat"),
+		}
+		t, err := c.taskMgr.Create(in)
+		if err != nil {
+			return "manage_task · 创建失败", gemini.ToolResult{Response: map[string]any{"error": err.Error()}}
+		}
+		when := t.FireAt.Local().Format("01-02 15:04")
+		return fmt.Sprintf("manage_task · 创建 %s (%s)", t.Title, when), gemini.ToolResult{
+			Response: map[string]any{
+				"task":    t,
+				"message": fmt.Sprintf("已设好「%s」，将在 %s 触发。", t.Title, when),
+			},
+		}
+
+	case "list":
+		list := c.taskMgr.List()
+		if len(list) == 0 {
+			return "manage_task · 暂无任务", gemini.ToolResult{Response: map[string]any{
+				"tasks":   []any{},
+				"message": "当前没有任何定时任务或闹钟。",
+			}}
+		}
+		var b strings.Builder
+		for _, t := range list {
+			state := "启用"
+			if !t.Enabled {
+				state = "停用"
+			}
+			rep := ""
+			if t.Repeat != "" {
+				rep = "，重复:" + t.Repeat
+			}
+			fmt.Fprintf(&b, "- %s（%s，%s%s，%s）\n", t.Title, t.ActionType, t.FireAt.Local().Format("01-02 15:04"), rep, state)
+		}
+		return fmt.Sprintf("manage_task · 共 %d 项", len(list)), gemini.ToolResult{
+			Response: map[string]any{
+				"tasks":   list,
+				"summary": strings.TrimSpace(b.String()),
+			},
+		}
+
+	case "delete":
+		target := strArg(args, "target")
+		if target == "" {
+			target = strArg(args, "title")
+		}
+		n, err := c.taskMgr.Delete(target)
+		if err != nil {
+			return "manage_task · 删除失败", gemini.ToolResult{Response: map[string]any{"error": err.Error()}}
+		}
+		if n == 0 {
+			return "manage_task · 未找到匹配任务", gemini.ToolResult{Response: map[string]any{
+				"removed": 0,
+				"message": "没有找到匹配的定时任务或闹钟。",
+			}}
+		}
+		return fmt.Sprintf("manage_task · 删除 %d 项", n), gemini.ToolResult{
+			Response: map[string]any{
+				"removed": n,
+				"message": fmt.Sprintf("已取消 %d 个定时任务。", n),
+			},
+		}
+
+	case "dismiss":
+		stopped := c.StopAlarm()
+		if !stopped {
+			return "manage_task · 无响铃", gemini.ToolResult{Response: map[string]any{"message": "当前没有正在响的闹钟。"}}
+		}
+		return "manage_task · 已关闭响铃", gemini.ToolResult{Response: map[string]any{"message": "已关闭闹钟。"}}
+
+	case "snooze":
+		c.mu.Lock()
+		title := c.alarmTitle
+		c.mu.Unlock()
+		if title == "" {
+			title = "贪睡闹钟"
+		}
+		c.StopAlarm()
+		delay := argInt(args, "delay_seconds", 300)
+		if delay < 30 {
+			delay = 300
+		}
+		t, err := c.taskMgr.Create(tasks.CreateInput{
+			Title:        title,
+			ActionType:   tasks.ActionRing,
+			DelaySeconds: delay,
+		})
+		if err != nil {
+			return "manage_task · 贪睡失败", gemini.ToolResult{Response: map[string]any{"error": err.Error()}}
+		}
+		return fmt.Sprintf("manage_task · 贪睡 %d 分钟", delay/60), gemini.ToolResult{
+			Response: map[string]any{
+				"task":    t,
+				"message": fmt.Sprintf("好的，已将闹钟延迟 %d 分钟后再响。", delay/60),
+			},
+		}
+
+	default:
+		return "manage_task · 未知动作", gemini.ToolResult{Response: map[string]any{
+			"error": fmt.Sprintf("不支持的任务操作 %q", action),
+		}}
+	}
+}
+
+func strArg(args map[string]any, key string) string {
+	v, _ := args[key].(string)
+	return strings.TrimSpace(v)
+}

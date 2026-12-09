@@ -315,6 +315,10 @@ func Load(path string) (*Manager, error) {
 }
 
 // Get returns a value copy of the current configuration.
+func (m *Manager) Path() string {
+	return m.path
+}
+
 func (m *Manager) Get() Config {
 	m.mu.RLock()
 	defer m.mu.RUnlock()

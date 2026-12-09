@@ -1,6 +1,7 @@
 package audio
 
 import (
+	"context"
 	"encoding/binary"
 	"io"
 	"math"
@@ -301,13 +302,19 @@ func clampInt16(v float64) int16 {
 // PlayFile plays a local audio file via PulseAudio (direct paplay for .wav,
 // or ffmpeg -> paplay for compressed formats such as .ogg/.mp3).
 func PlayFile(path string) error {
+	return PlayFileContext(context.Background(), path)
+}
+
+// PlayFileContext plays a local audio file via PulseAudio and terminates
+// playback immediately if ctx is canceled.
+func PlayFileContext(ctx context.Context, path string) error {
 	paplayPath := executil.Resolve("paplay")
 	if strings.EqualFold(filepath.Ext(path), ".wav") {
-		return exec.Command(paplayPath, path).Run()
+		return exec.CommandContext(ctx, paplayPath, path).Run()
 	}
 	ffmpegPath := executil.Resolve("ffmpeg")
-	ff := exec.Command(ffmpegPath, "-v", "error", "-i", path, "-f", "wav", "-")
-	pa := exec.Command(paplayPath)
+	ff := exec.CommandContext(ctx, ffmpegPath, "-v", "error", "-i", path, "-f", "wav", "-")
+	pa := exec.CommandContext(ctx, paplayPath)
 	pipe, err := ff.StdoutPipe()
 	if err != nil {
 		return err

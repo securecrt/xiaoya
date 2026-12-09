@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -18,6 +19,7 @@ import (
 	"xiaoya-ai/internal/led"
 	"xiaoya-ai/internal/music"
 	"xiaoya-ai/internal/system"
+	"xiaoya-ai/internal/tasks"
 	"xiaoya-ai/internal/turen"
 )
 
@@ -81,6 +83,8 @@ type StatusSnapshot struct {
 	Presets         []config.Preset   `json:"presets"`
 	Voices          []string          `json:"voices"`
 	Transcripts     []TranscriptEntry `json:"transcripts"`
+	Alarming        bool              `json:"alarming"`
+	AlarmTitle      string            `json:"alarm_title,omitempty"`
 }
 
 type SSEEvent struct {
@@ -98,6 +102,7 @@ type Controller struct {
 	tapClient   *turen.TapClient
 	musicClient *music.Client
 	musicPlayer *music.StreamPlayer
+	taskMgr     *tasks.Manager
 
 	lastWakeKeyword string
 	lastWakeAt      time.Time
@@ -107,9 +112,12 @@ type Controller struct {
 	muted               bool
 	greetingActive      bool
 	wakeAckActive       bool
-	endSessionPending   bool   // end_conversation tool called; close at turn end (see tools.go)
-	activePersonaPrompt string // runtime persona override (reset on session end / boot)
-	musicPausedByConv   bool   // music was paused on wake/StartConversation; resume on StopConversation
+	endSessionPending   bool               // end_conversation tool called; close at turn end (see tools.go)
+	activePersonaPrompt string             // runtime persona override (reset on session end / boot)
+	musicPausedByConv   bool               // music was paused on wake/StartConversation; resume on StopConversation
+	alarming            bool               // local alarm ringtone currently sounding
+	alarmTitle          string             // title of currently sounding alarm
+	alarmCancel         context.CancelFunc // cancels active ringtone loop
 	micHoldUntil      time.Time
 	volume            int
 	session           *gemini.Session
@@ -215,6 +223,13 @@ func NewController(cfgMgr *config.Manager, hardwareEnabled bool) *Controller {
 	}
 
 	c.cachedSys = system.Collect()
+	tasksPath := ""
+	if p := cfgMgr.Path(); p != "" {
+		tasksPath = filepath.Join(filepath.Dir(p), "tasks.json")
+	}
+	c.taskMgr = tasks.NewManager(tasksPath, c.executeScheduledTask, func() {
+		c.broadcast("tasks", c.taskMgr.List())
+	})
 	return c
 }
 
@@ -235,6 +250,7 @@ func (c *Controller) Start() {
 		c.buttons.Start()
 	}
 	c.syncLEDState()
+	c.taskMgr.Start()
 	go c.housekeepLoop()
 	go c.playStartupGreeting()
 }
@@ -243,6 +259,10 @@ func (c *Controller) Stop() {
 	c.once.Do(func() {
 		close(c.stopCh)
 	})
+	c.StopAlarm()
+	if c.taskMgr != nil {
+		c.taskMgr.Stop()
+	}
 	c.closeSession()
 	if c.buttons != nil {
 		c.buttons.Stop()
@@ -287,6 +307,8 @@ func (c *Controller) Snapshot() StatusSnapshot {
 	muted := c.muted
 	connected := c.session != nil
 	lastErr := c.lastError
+	alarming := c.alarming
+	alarmTitle := c.alarmTitle
 	tx := make([]TranscriptEntry, len(c.transcripts))
 	copy(tx, c.transcripts)
 	c.mu.Unlock()
@@ -318,6 +340,8 @@ func (c *Controller) Snapshot() StatusSnapshot {
 		Presets:         config.BuiltInPresets(),
 		Voices:          config.AvailableVoices(),
 		Transcripts:     tx,
+		Alarming:        alarming,
+		AlarmTitle:      alarmTitle,
 	}
 }
 
@@ -394,6 +418,10 @@ func (c *Controller) StartConversation() error {
 // StopConversation ends the active voice turn and disconnects Gemini Live.
 func (c *Controller) StopConversation() {
 	c.playback.Flush()
+	c.StopAlarm()
+	if c.taskMgr != nil {
+		c.taskMgr.Stop()
+	}
 	c.closeSession()
 
 	c.mu.Lock()
@@ -477,7 +505,11 @@ func (c *Controller) SpeakText(text string) error {
 func (c *Controller) SetMute(muted bool) {
 	if muted {
 		c.playback.Flush()
-		c.closeSession()
+		c.StopAlarm()
+	if c.taskMgr != nil {
+		c.taskMgr.Stop()
+	}
+	c.closeSession()
 	}
 	c.mu.Lock()
 	c.muted = muted
@@ -532,7 +564,11 @@ func (c *Controller) SetVolume(vol int, persist bool) (int, error) {
 func (c *Controller) SetBluetooth(enabled bool) error {
 	if enabled {
 		c.playback.Flush()
-		c.closeSession()
+		c.StopAlarm()
+	if c.taskMgr != nil {
+		c.taskMgr.Stop()
+	}
+	c.closeSession()
 		if c.cfgMgr.Get().Audio.ChimeEnabled {
 			c.playback.PlayChime(audio.ChimeBTOn)
 			time.Sleep(280 * time.Millisecond)
@@ -602,7 +638,11 @@ func (c *Controller) ApplyConfig(oldCfg, newCfg config.Config) {
 		wasActive := c.session != nil
 		c.mu.Unlock()
 		if wasActive {
-			c.closeSession()
+			c.StopAlarm()
+	if c.taskMgr != nil {
+		c.taskMgr.Stop()
+	}
+	c.closeSession()
 			go func() {
 				_ = c.StartConversation()
 			}()
@@ -692,6 +732,10 @@ func (c *Controller) tryStartupSound() bool {
 	if err := c.connectSession(); err != nil {
 		log.Printf("startup gemini connectivity check failed: %v", err)
 		return false
+	}
+	c.StopAlarm()
+	if c.taskMgr != nil {
+		c.taskMgr.Stop()
 	}
 	c.closeSession()
 
@@ -875,6 +919,9 @@ func (c *Controller) onButtonEvent(ev input.EventType) {
 	switch ev {
 	case input.EventPowerShort:
 		c.ledCtrl.FlashButton(led.ButtonPlayPause)
+		if c.StopAlarm() {
+			return
+		}
 		c.mu.Lock()
 		st := c.state
 		c.mu.Unlock()
@@ -1049,7 +1096,11 @@ func (c *Controller) onGeminiGoAway(timeLeft string) {
 	}
 	log.Printf("gemini GoAway imminent (%s), reconnecting with session resumption...", timeLeft)
 	go func() {
-		c.closeSession()
+		c.StopAlarm()
+	if c.taskMgr != nil {
+		c.taskMgr.Stop()
+	}
+	c.closeSession()
 		_ = c.connectSession()
 		c.broadcastStatus()
 	}()
@@ -1303,6 +1354,7 @@ func (c *Controller) debugInfo() DebugInfo {
 
 func (c *Controller) onWakeWord(keyword string) {
 	log.Printf("wake word triggered: %q", keyword)
+	c.StopAlarm()
 	c.mu.Lock()
 	c.lastWakeKeyword = keyword
 	c.lastWakeAt = time.Now()
@@ -1363,8 +1415,13 @@ func (c *Controller) playWakeAck() {
 func (c *Controller) syncLEDState() {
 	c.mu.Lock()
 	st := c.state
+	alarming := c.alarming
 	closing := c.endSessionPending && st != StateSpeaking && st != StateIdle
 	c.mu.Unlock()
+	if alarming {
+		c.ledCtrl.SetState(led.StateAlarming)
+		return
+	}
 	if closing {
 		c.ledCtrl.SetState(led.StateClosing)
 		return

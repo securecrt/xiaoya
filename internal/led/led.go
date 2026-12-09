@@ -55,6 +55,7 @@ const (
 	StateMuted      State = "muted"
 	StateBluetooth  State = "bluetooth"
 	StateClosing    State = "closing"
+	StateAlarming   State = "alarming"
 	StateError      State = "error"
 )
 
@@ -374,6 +375,15 @@ func (c *Controller) renderFrame(now time.Time, elapsed float64) {
 		baseR, baseG, baseB := parseHexColor(cfg.ThinkingColor, 32, 120, 255)
 		for i := 0; i < numRingLEDs; i++ {
 			ring[i] = [3]uint8{baseR, baseG, baseB}
+		}
+	case st == StateAlarming:
+		// Warm amber-white pulse while an alarm/ring task is active.
+		pulse := 0.25 + 0.75*math.Abs(math.Sin(elapsed*6))
+		r := uint8(255 * pulse)
+		g := uint8(165 * pulse)
+		b := uint8(40 * pulse)
+		for i := 0; i < numRingLEDs; i++ {
+			ring[i] = [3]uint8{r, g, b}
 		}
 	case st == StateClosing:
 		// Dim white: farewell finished, session is winding down before
