@@ -15,7 +15,7 @@ func testClient(t *testing.T, handler http.HandlerFunc) *Client {
 	t.Helper()
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
-	c, err := New("TESTKEY", "gemini-latest-flash", srv.URL, "")
+	c, err := New("TESTKEY", "gemini-flash-latest", srv.URL, "")
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -30,7 +30,7 @@ func respondJSON(w http.ResponseWriter, body string) {
 func TestDecideToolCall(t *testing.T) {
 	var gotReq map[string]any
 	c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
-		if !strings.Contains(r.URL.Path, "/v1beta/models/gemini-latest-flash:generateContent") {
+		if !strings.Contains(r.URL.Path, "/v1beta/models/gemini-flash-latest:generateContent") {
 			t.Errorf("unexpected path: %s", r.URL.Path)
 		}
 		_ = json.NewDecoder(r.Body).Decode(&gotReq)

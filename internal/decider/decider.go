@@ -90,7 +90,7 @@ func New(apiKey, model, baseURL, proxyURL string) (*Client, error) {
 		return nil, fmt.Errorf("decider: api key is not configured")
 	}
 	if strings.TrimSpace(model) == "" {
-		model = "gemini-latest-flash"
+		model = "gemini-flash-latest"
 	}
 	base := strings.TrimSpace(baseURL)
 	if base == "" {
