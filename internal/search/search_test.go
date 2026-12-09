@@ -23,7 +23,7 @@ func TestSearchSearXNGAndExcerpt(t *testing.T) {
 	defer srv.Close()
 
 	c := &Client{searxURL: srv.URL, http: srv.Client()}
-	res, err := c.Search(context.Background(), "academic calendar", "general", 5)
+	res, err := c.Search(context.Background(), "academic calendar", "general", 5, "")
 	if err != nil {
 		t.Fatalf("Search: %v", err)
 	}
@@ -31,7 +31,7 @@ func TestSearchSearXNGAndExcerpt(t *testing.T) {
 		t.Fatalf("unexpected results: %+v", res)
 	}
 
-	resNews, err := c.Search(context.Background(), "tech news", "news", 5)
+	resNews, err := c.Search(context.Background(), "tech news", "news", 5, "")
 	if err != nil {
 		t.Fatalf("Search news: %v", err)
 	}
@@ -52,7 +52,7 @@ func TestSearchCarriesPublishedDate(t *testing.T) {
 	defer srv.Close()
 
 	c := &Client{searxURL: srv.URL, http: srv.Client()}
-	res, err := c.Search(context.Background(), "folsom news", "news", 5)
+	res, err := c.Search(context.Background(), "folsom news", "news", 5, "")
 	if err != nil {
 		t.Fatalf("Search: %v", err)
 	}
@@ -61,12 +61,34 @@ func TestSearchCarriesPublishedDate(t *testing.T) {
 	}
 }
 
+func TestSearchPassesTimeRange(t *testing.T) {
+	var gotTR string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotTR = r.URL.Query().Get("time_range")
+		_, _ = w.Write([]byte(`{"results":[]}`))
+	}))
+	defer srv.Close()
+	c := &Client{searxURL: srv.URL, http: srv.Client()}
+	if _, err := c.Search(context.Background(), "folsom news", "news", 5, "day"); err != nil {
+		t.Fatalf("Search: %v", err)
+	}
+	if gotTR != "day" {
+		t.Fatalf("time_range = %q, want day", gotTR)
+	}
+	if _, err := c.Search(context.Background(), "folsom news", "news", 5, "bogus"); err != nil {
+		t.Fatalf("Search: %v", err)
+	}
+	if gotTR != "" {
+		t.Fatalf("invalid time_range must be dropped, got %q", gotTR)
+	}
+}
+
 func TestSearchUnconfiguredReturnsError(t *testing.T) {
 	c, err := NewClient("", "")
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
 	}
-	if _, err := c.Search(context.Background(), "hello", "general", 5); err == nil {
+	if _, err := c.Search(context.Background(), "hello", "general", 5, ""); err == nil {
 		t.Fatal("expected error when searxURL is empty")
 	}
 }

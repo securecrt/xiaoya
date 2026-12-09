@@ -48,7 +48,11 @@ var (
 	htmlTagRe     = regexp.MustCompile(`<[^>]+>`)
 )
 
-func (c *Client) Search(ctx context.Context, query, category string, maxResults int) ([]Result, error) {
+// Search runs a SearXNG query. timeRange, when one of
+// day/week/month/year, is passed through as SearXNG's recency
+// filter — the way to ask for "today's" results; a literal date
+// string inside the query only pollutes matching.
+func (c *Client) Search(ctx context.Context, query, category string, maxResults int, timeRange string) ([]Result, error) {
 	if c.searxURL == "" {
 		return nil, fmt.Errorf("search: searxng url is not configured")
 	}
@@ -64,6 +68,10 @@ func (c *Client) Search(ctx context.Context, query, category string, maxResults 
 	endpoint := fmt.Sprintf("%s/search?q=%s&format=json", c.searxURL, url.QueryEscape(q))
 	if cat == "news" {
 		endpoint += "&categories=news"
+	}
+	switch strings.ToLower(strings.TrimSpace(timeRange)) {
+	case "day", "week", "month", "year":
+		endpoint += "&time_range=" + strings.ToLower(strings.TrimSpace(timeRange))
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {

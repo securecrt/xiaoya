@@ -220,12 +220,13 @@ func (c *Controller) actionTools() []toolDef {
 				Description: "联网搜索实时网页信息与新闻资讯。\n" +
 					"【何时必须调用】当用户询问需要外部实时信息、最新动态，或你不确定的事实时必须调用（查天气优先使用 get_weather）。\n" +
 					"【何时不要调用】纯闲聊、已知常识问答，或已有专门设备控制工具可处理的需求时不要调用。\n" +
-					"【调用方式】在 query 中提炼简洁精准的搜索关键词（英文主题优先用英文关键词，中文主题用中文关键词）；在 category 中选择频道：查询新闻报道与近期热点填 \"news\"，其余通用网页与具体事实查询填 \"general\"。",
+					"【调用方式】在 query 中提炼简洁精准的搜索关键词（英文主题优先用英文关键词，中文主题用中文关键词）；在 category 中选择频道：查询新闻报道与近期热点填 \"news\"，其余通用网页与具体事实查询填 \"general\"。时效要求用 time_range 表达：问今天、最新的填 \"day\"，问最近一周的填 \"week\"；不要把具体日期（如 2026-12-09）写进 query，那会干扰搜索引擎匹配。",
 				Parameters: &gemini.Schema{
 					Type: "OBJECT",
 					Properties: map[string]*gemini.Schema{
-						"query":    {Type: "STRING", Description: "精准搜索关键词"},
-						"category": {Type: "STRING", Description: "搜索频道：general（默认，通用网页查询）或 news（新闻与热点资讯）"},
+						"query":      {Type: "STRING", Description: "精准搜索关键词"},
+						"category":   {Type: "STRING", Description: "搜索频道：general（默认，通用网页查询）或 news（新闻与热点资讯）"},
+						"time_range": {Type: "STRING", Description: "时效范围，可选：day（今天/最新）、week、month、year；无时效要求时不填"},
 					},
 					Required: []string{"query"},
 				},
@@ -867,7 +868,8 @@ func (c *Controller) toolWebSearch(args map[string]any) (string, gemini.ToolResu
 			"error": "网络代理配置无效，请检查后台设置。",
 		}}
 	}
-	results, err := client.Search(ctx, query, category, 6)
+	timeRange, _ := args["time_range"].(string)
+	results, err := client.Search(ctx, query, category, 6, timeRange)
 	if err != nil {
 		log.Printf("tool web_search(%q, %q) failed: %v", query, category, err)
 		return "web_search · 搜索失败", gemini.ToolResult{Response: map[string]any{
