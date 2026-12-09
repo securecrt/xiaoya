@@ -62,8 +62,18 @@ const agentDeciderPrompt = "你是智能音箱的后台执行大脑。音箱本�
 const agentSearchPrompt = "你是语音音箱的后台查询助手。根据搜索结果用中文简短回答，两三句话，口语化、适合直接朗读；只说结论和关键信息，不列举来源，不用列表和符号。"
 
 func (c *Controller) newDecider() (*decider.Client, error) {
+	c.clientsMu.Lock()
+	defer c.clientsMu.Unlock()
+	if c.deciderClient != nil {
+		return c.deciderClient, nil
+	}
 	cfg := c.cfgMgr.Get()
-	return decider.New(cfg.Gemini.APIKey, cfg.Gemini.AgentModel, cfg.Gemini.APIBaseURL, cfg.Gemini.ProxyURL)
+	cl, err := decider.New(cfg.Gemini.APIKey, cfg.Gemini.AgentModel, cfg.Gemini.APIBaseURL, cfg.Gemini.ProxyURL)
+	if err != nil {
+		return nil, err
+	}
+	c.deciderClient = cl
+	return cl, nil
 }
 
 // deciderHistory returns the last few conversation turns as

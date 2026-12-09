@@ -492,6 +492,43 @@ func matchBuiltinPersona(query string) (config.Preset, bool) {
 	return config.Preset{}, false
 }
 
+func (c *Controller) resetOutboundClients() {
+	c.clientsMu.Lock()
+	c.weatherClient = nil
+	c.searchClient = nil
+	c.deciderClient = nil
+	c.clientsMu.Unlock()
+}
+
+func (c *Controller) getWeatherClient() (*weather.Client, error) {
+	c.clientsMu.Lock()
+	defer c.clientsMu.Unlock()
+	if c.weatherClient != nil {
+		return c.weatherClient, nil
+	}
+	cl, err := weather.NewClient(c.cfgMgr.Get().Gemini.ProxyURL)
+	if err != nil {
+		return nil, err
+	}
+	c.weatherClient = cl
+	return cl, nil
+}
+
+func (c *Controller) getSearchClient() (*search.Client, error) {
+	c.clientsMu.Lock()
+	defer c.clientsMu.Unlock()
+	if c.searchClient != nil {
+		return c.searchClient, nil
+	}
+	cfg := c.cfgMgr.Get().Gemini
+	cl, err := search.NewClient(cfg.SearchURL, cfg.ProxyURL)
+	if err != nil {
+		return nil, err
+	}
+	c.searchClient = cl
+	return cl, nil
+}
+
 func (c *Controller) toolGetWeather(args map[string]any) (string, gemini.ToolResult) {
 	loc, _ := args["location"].(string)
 	day, _ := args["day"].(string)
@@ -499,7 +536,13 @@ func (c *Controller) toolGetWeather(args map[string]any) (string, gemini.ToolRes
 
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
-	client := weather.NewClient(c.cfgMgr.Get().Gemini.ProxyURL)
+	client, err := c.getWeatherClient()
+	if err != nil {
+		log.Printf("tool get_weather client init failed: %v", err)
+		return "get_weather · 配置错误", gemini.ToolResult{Response: map[string]any{
+			"error": "网络代理配置无效，请检查后台设置。",
+		}}
+	}
 	rep, err := client.Fetch(ctx, loc)
 	if err != nil {
 		log.Printf("tool get_weather(%q) failed: %v", loc, err)
@@ -546,8 +589,13 @@ func (c *Controller) toolWebSearch(args map[string]any) (string, gemini.ToolResu
 
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
-	cfg := c.cfgMgr.Get()
-	client := search.NewClient(cfg.Gemini.SearchURL, cfg.Gemini.ProxyURL)
+	client, err := c.getSearchClient()
+	if err != nil {
+		log.Printf("tool web_search client init failed: %v", err)
+		return "web_search · 配置错误", gemini.ToolResult{Response: map[string]any{
+			"error": "网络代理配置无效，请检查后台设置。",
+		}}
+	}
 	results, err := client.Search(ctx, query, category, 6)
 	if err != nil {
 		log.Printf("tool web_search(%q, %q) failed: %v", query, category, err)

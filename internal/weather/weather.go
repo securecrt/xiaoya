@@ -5,19 +5,16 @@ package weather
 
 import (
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
 	"math"
-	"net"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
 
-	"golang.org/x/net/proxy"
-	"xiaoya-ai/internal/certs"
+	"xiaoya-ai/internal/netutil"
 )
 
 const (
@@ -57,52 +54,16 @@ type Client struct {
 	http         *http.Client
 }
 
-func NewClient(proxyURL string) *Client {
-	transport := &http.Transport{
-		DialContext: (&net.Dialer{Timeout: 8 * time.Second, KeepAlive: 15 * time.Second}).DialContext,
-		TLSClientConfig: &tls.Config{
-			RootCAs:    certs.RootCAs(),
-			MinVersion: tls.VersionTLS12,
-		},
-		ResponseHeaderTimeout: 10 * time.Second,
+func NewClient(proxyURL string) (*Client, error) {
+	httpClient, err := netutil.NewHTTPClient(proxyURL, 8*time.Second, 10*time.Second, 12*time.Second)
+	if err != nil {
+		return nil, fmt.Errorf("weather: %w", err)
 	}
-	applyProxy(transport, proxyURL)
 	return &Client{
 		geocodeBase:  defaultGeocodeBase,
 		forecastBase: defaultForecastBase,
-		http:         &http.Client{Transport: transport, Timeout: 12 * time.Second},
-	}
-}
-
-func applyProxy(t *http.Transport, proxyURL string) {
-	proxyURL = strings.TrimSpace(proxyURL)
-	if proxyURL == "" {
-		return
-	}
-	u, err := url.Parse(proxyURL)
-	if err != nil {
-		return
-	}
-	switch strings.ToLower(u.Scheme) {
-	case "http", "https":
-		t.Proxy = http.ProxyURL(u)
-	case "socks5", "socks5h":
-		var auth *proxy.Auth
-		if u.User != nil {
-			pw, _ := u.User.Password()
-			auth = &proxy.Auth{User: u.User.Username(), Password: pw}
-		}
-		sd, err := proxy.SOCKS5("tcp", u.Host, auth, proxy.Direct)
-		if err != nil {
-			return
-		}
-		t.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-			if cd, ok := sd.(proxy.ContextDialer); ok {
-				return cd.DialContext(ctx, network, addr)
-			}
-			return sd.Dial(network, addr)
-		}
-	}
+		http:         httpClient,
+	}, nil
 }
 
 func (c *Client) Fetch(ctx context.Context, location string) (Report, error) {

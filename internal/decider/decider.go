@@ -15,21 +15,17 @@ package decider
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"strings"
 	"sync/atomic"
 	"time"
 
-	"golang.org/x/net/proxy"
-
-	"xiaoya-ai/internal/certs"
 	"xiaoya-ai/internal/gemini"
+	"xiaoya-ai/internal/netutil"
 )
 
 // Message is one conversation turn for context (role "user" or
@@ -117,58 +113,17 @@ func New(apiKey, model, baseURL, proxyURL string) (*Client, error) {
 	}
 	base = u.Scheme + "://" + u.Host
 
-	transport := &http.Transport{
-		DialContext: (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 15 * time.Second}).DialContext,
-		TLSClientConfig: &tls.Config{
-			RootCAs:    certs.RootCAs(),
-			MinVersion: tls.VersionTLS12,
-		},
-		ResponseHeaderTimeout: 20 * time.Second,
-	}
-	if err := applyProxy(transport, proxyURL); err != nil {
-		return nil, err
+	httpClient, err := netutil.NewHTTPClient(proxyURL, 10*time.Second, 20*time.Second, 30*time.Second)
+	if err != nil {
+		return nil, fmt.Errorf("decider: %w", err)
 	}
 
 	return &Client{
 		apiKey: apiKey,
 		model:  model,
 		base:   base,
-		http:   &http.Client{Transport: transport, Timeout: 30 * time.Second},
+		http:   httpClient,
 	}, nil
-}
-
-func applyProxy(t *http.Transport, proxyURL string) error {
-	proxyURL = strings.TrimSpace(proxyURL)
-	if proxyURL == "" {
-		return nil
-	}
-	u, err := url.Parse(proxyURL)
-	if err != nil {
-		return fmt.Errorf("decider: invalid proxy url: %w", err)
-	}
-	switch strings.ToLower(u.Scheme) {
-	case "http", "https":
-		t.Proxy = http.ProxyURL(u)
-	case "socks5", "socks5h":
-		var auth *proxy.Auth
-		if u.User != nil {
-			pw, _ := u.User.Password()
-			auth = &proxy.Auth{User: u.User.Username(), Password: pw}
-		}
-		sd, err := proxy.SOCKS5("tcp", u.Host, auth, proxy.Direct)
-		if err != nil {
-			return fmt.Errorf("decider: invalid socks5 proxy: %w", err)
-		}
-		t.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-			if cd, ok := sd.(proxy.ContextDialer); ok {
-				return cd.DialContext(ctx, network, addr)
-			}
-			return sd.Dial(network, addr)
-		}
-	default:
-		return fmt.Errorf("decider: unsupported proxy scheme %q", u.Scheme)
-	}
-	return nil
 }
 
 // --- wire types ---

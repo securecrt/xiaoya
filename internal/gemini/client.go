@@ -2,23 +2,20 @@ package gemini
 
 import (
 	"context"
-	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"net"
-	"net/http"
 	"net/url"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
-	"golang.org/x/net/proxy"
 
-	"xiaoya-ai/internal/certs"
+	"xiaoya-ai/internal/netutil"
 )
 
 const defaultWSBase = "wss://generativelanguage.googleapis.com"
@@ -404,47 +401,14 @@ func buildDialer(proxyURL string) (*websocket.Dialer, error) {
 		Timeout:   15 * time.Second,
 		KeepAlive: 15 * time.Second,
 	}
-	dialer := &websocket.Dialer{
-		HandshakeTimeout: 15 * time.Second,
-		NetDialContext:   netDialer.DialContext,
-		TLSClientConfig: &tls.Config{
-			RootCAs:    certs.RootCAs(),
-			MinVersion: tls.VersionTLS12,
-		},
-	}
-
-	proxyURL = strings.TrimSpace(proxyURL)
-	if proxyURL == "" {
-		return dialer, nil
-	}
-	u, err := url.Parse(proxyURL)
+	proxyFn, dialFn, err := netutil.ResolveProxy(proxyURL, netDialer)
 	if err != nil {
-		return nil, fmt.Errorf("invalid proxy_url: %w", err)
+		return nil, err
 	}
-	switch strings.ToLower(u.Scheme) {
-	case "http", "https":
-		dialer.Proxy = http.ProxyURL(u)
-	case "socks5", "socks5h":
-		var auth *proxy.Auth
-		if u.User != nil {
-			pw, _ := u.User.Password()
-			auth = &proxy.Auth{
-				User:     u.User.Username(),
-				Password: pw,
-			}
-		}
-		sd, err := proxy.SOCKS5("tcp", u.Host, auth, proxy.Direct)
-		if err != nil {
-			return nil, fmt.Errorf("invalid socks5 proxy: %w", err)
-		}
-		dialer.NetDialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-			if cd, ok := sd.(proxy.ContextDialer); ok {
-				return cd.DialContext(ctx, network, addr)
-			}
-			return sd.Dial(network, addr)
-		}
-	default:
-		return nil, fmt.Errorf("unsupported proxy scheme %q (use http://, https://, or socks5://)", u.Scheme)
-	}
-	return dialer, nil
+	return &websocket.Dialer{
+		HandshakeTimeout: 15 * time.Second,
+		Proxy:            proxyFn,
+		NetDialContext:   dialFn,
+		TLSClientConfig:  netutil.TLSConfig(),
+	}, nil
 }

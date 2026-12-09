@@ -14,13 +14,16 @@ import (
 	"xiaoya-ai/internal/audio"
 	"xiaoya-ai/internal/bluetooth"
 	"xiaoya-ai/internal/config"
+	"xiaoya-ai/internal/decider"
 	"xiaoya-ai/internal/gemini"
 	"xiaoya-ai/internal/input"
 	"xiaoya-ai/internal/led"
 	"xiaoya-ai/internal/music"
+	"xiaoya-ai/internal/search"
 	"xiaoya-ai/internal/system"
 	"xiaoya-ai/internal/tasks"
 	"xiaoya-ai/internal/turen"
+	"xiaoya-ai/internal/weather"
 )
 
 type State string
@@ -137,6 +140,11 @@ type Controller struct {
 	sysMu     sync.RWMutex
 	cachedSys system.Status
 	cachedBT  bluetooth.Status
+
+	clientsMu     sync.Mutex
+	weatherClient *weather.Client
+	searchClient  *search.Client
+	deciderClient *decider.Client
 
 	subMu       sync.Mutex
 	subscribers map[chan SSEEvent]struct{}
@@ -625,6 +633,13 @@ func (c *Controller) ApplyConfig(oldCfg, newCfg config.Config) {
 		if newCfg.Music.URL == "" {
 			c.musicPlayer.Stop()
 		}
+	}
+	if oldCfg.Gemini.ProxyURL != newCfg.Gemini.ProxyURL ||
+		oldCfg.Gemini.SearchURL != newCfg.Gemini.SearchURL ||
+		oldCfg.Gemini.APIKey != newCfg.Gemini.APIKey ||
+		oldCfg.Gemini.APIBaseURL != newCfg.Gemini.APIBaseURL ||
+		oldCfg.Gemini.AgentModel != newCfg.Gemini.AgentModel {
+		c.resetOutboundClients()
 	}
 	// The wake enable toggle needs no live action: both turen
 	// clients run permanently and onWakeWord checks the flag.

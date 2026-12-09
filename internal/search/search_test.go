@@ -41,7 +41,10 @@ func TestSearchSearXNGAndExcerpt(t *testing.T) {
 }
 
 func TestSearchUnconfiguredReturnsError(t *testing.T) {
-	c := NewClient("", "")
+	c, err := NewClient("", "")
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
 	if _, err := c.Search(context.Background(), "hello", "general", 5); err == nil {
 		t.Fatal("expected error when searxURL is empty")
 	}
