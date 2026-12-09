@@ -31,6 +31,13 @@ type GeminiConfig struct {
 	GoogleSearch          bool   `json:"google_search"`
 	ThinkingLevel         string `json:"thinking_level"`
 	SessionIdleTimeoutSec int    `json:"session_idle_timeout_sec"`
+	// AgentMode selects the tool architecture: "delegate" (the
+	// Live model only talks and delegates; a backend model makes
+	// all tool decisions — see internal/app/delegate.go) or
+	// "direct" (the Live model calls action tools itself).
+	AgentMode string `json:"agent_mode"`
+	// AgentModel is the backend decision model (standard API).
+	AgentModel string `json:"agent_model"`
 }
 
 type AudioConfig struct {
@@ -135,6 +142,8 @@ func DefaultConfig() Config {
 			GoogleSearch:          false,
 			ThinkingLevel:         "low",
 			SessionIdleTimeoutSec: 120,
+			AgentMode:             "delegate",
+			AgentModel:            "gemini-3.8-flash",
 		},
 		Audio: AudioConfig{
 			Volume:          160,
@@ -180,6 +189,12 @@ func (c *Config) normalize() {
 	}
 	if c.Gemini.ThinkingLevel == "" {
 		c.Gemini.ThinkingLevel = def.Gemini.ThinkingLevel
+	}
+	if c.Gemini.AgentMode != "delegate" && c.Gemini.AgentMode != "direct" {
+		c.Gemini.AgentMode = def.Gemini.AgentMode
+	}
+	if strings.TrimSpace(c.Gemini.AgentModel) == "" {
+		c.Gemini.AgentModel = def.Gemini.AgentModel
 	}
 	if c.Gemini.SessionIdleTimeoutSec < 15 {
 		c.Gemini.SessionIdleTimeoutSec = 15
