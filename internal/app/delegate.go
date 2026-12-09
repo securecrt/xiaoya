@@ -1,0 +1,184 @@
+package app
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"strings"
+	"time"
+
+	"xiaoya-ai/internal/decider"
+	"xiaoya-ai/internal/gemini"
+)
+
+// Hybrid decision architecture: the Live voice model is the mouth
+// and ears — it chats, and when the user wants something DONE or
+// looked up, it calls its single tool, delegate_to_agent. The
+// actual decision — which action tool, with what arguments, or
+// whether a web search is needed — is made by a stronger backend
+// text model (internal/decider) that sees the user's own words,
+// the recent conversation, and the action-tool registry, and must
+// answer with one structured decision (the decider call forces
+// function-calling mode ANY). The program then executes the
+// decision deterministically and hands the outcome back to the
+// Live model to speak.
+//
+// Why: native-audio Live models are comparatively weak and flaky
+// at tool calling (missed calls, and a server-side close-1007
+// quirk around post-tool audio generation), and the Live model
+// with Google Search enabled is a weaker model still. Moving the
+// decision to a text model makes tool use accurate, observable
+// (every decision is logged and shown in the transcript), and
+// testable offline against recorded utterances.
+
+// delegateDeclaration is the only tool the Live model sees in
+// delegate mode. Written to the four-part declaration standard
+// (see actionTools).
+var delegateDeclaration = gemini.FunctionDeclaration{
+	Name: "delegate_to_agent",
+	Description: "把用户的需求转交给后台处理。你自己不执行任何实际动作，也没有实时信息；凡是需要「做事」或「查证」的需求都必须通过本工具转交。\n" +
+		"① 用户要求执行某个动作：结束对话、播放/暂停/控制音乐、设置提醒、查询日历等任何需要实际执行的需求；② 用户提出需要实时信息、或你凭自身知识无法可靠回答的问题：天气、新闻、价格、营业时间、赛况、汇率等。把用户的需求完整、原意不变地写进 request 参数（带上地点、对象、时间等必要上下文）。\n" +
+		"纯闲聊、情感交流、讲笑话、以及你凭常识能可靠答好的问题，不要调用。\n" +
+		"问题类需求：不要先自行回答，调用后以后台返回的结果为准作答，不要增删或编造结果中没有的信息。结束对话类需求：先用一句话简短告别，同时调用本工具。不要向用户提及工具或后台的存在。",
+	Parameters: &gemini.Schema{
+		Type: "OBJECT",
+		Properties: map[string]*gemini.Schema{
+			"request": {Type: "STRING", Description: "用户的需求：一句话完整转述，保留地点、对象、时间等关键信息"},
+		},
+		Required: []string{"request"},
+	},
+}
+
+// agentDeciderPrompt instructs the backend decision model. The
+// last rule is the heart of the design: decisions follow the
+// user's intent, never the mere presence of a word.
+const agentDeciderPrompt = "你是智能音箱的后台执行大脑。音箱本体只负责语音对话；凡是需要实际执行或查证的需求都转交给你决定。你必须、且只能调用一个函数作出结构化决定：\n" +
+	"1. 用户要求执行某个动作、且工具列表里有对应工具时，调用该工具并准确填写参数；\n" +
+	"2. 用户在提问题时调用 answer_question：凭常识能可靠回答的，把简短答案写进 answer；涉及实时信息（天气、新闻、价格、营业时间、赛况等）或你不确定的事实，把 needs_search 设为 true 并在 search_query 里写清要查的内容；\n" +
+	"3. 纯闲聊、情感交流、讲笑话、或不需要任何动作与外部信息时，调用 no_action。\n" +
+	"判断依据是用户的真实意图，而不是话里是否出现某个词：用户在讲故事、引用别人的话或讨论词语本身时提到某个动作，并不等于要求执行。只有当用户确实在要求做这件事时，才调用动作工具。"
+
+// agentSearchPrompt shapes grounded answers for voice playback.
+const agentSearchPrompt = "你是语音音箱的后台查询助手。根据搜索结果用中文简短回答，两三句话，口语化、适合直接朗读；只说结论和关键信息，不列举来源，不用列表和符号。"
+
+func (c *Controller) newDecider() (*decider.Client, error) {
+	cfg := c.cfgMgr.Get()
+	return decider.New(cfg.Gemini.APIKey, cfg.Gemini.AgentModel, cfg.Gemini.APIBaseURL, cfg.Gemini.ProxyURL)
+}
+
+// deciderHistory returns the last few conversation turns as
+// decider context.
+func (c *Controller) deciderHistory() []decider.Message {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var msgs []decider.Message
+	for _, t := range c.transcripts {
+		if t.Role == "user" || t.Role == "model" {
+			msgs = append(msgs, decider.Message{Role: t.Role, Text: t.Text})
+		}
+	}
+	if len(msgs) > 6 {
+		msgs = msgs[len(msgs)-6:]
+	}
+	return msgs
+}
+
+func (c *Controller) lastUserTranscript() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for i := len(c.transcripts) - 1; i >= 0; i-- {
+		if c.transcripts[i].Role == "user" {
+			return c.transcripts[i].Text
+		}
+	}
+	return ""
+}
+
+// toolDelegate is the Live model's single tool in delegate mode:
+// it forwards the request to the backend decider and executes
+// its decision. Unlike other handlers it may block for the
+// backend round trip (hard-capped by the context timeout) —
+// that wait is the product's core path, and the Live model is
+// itself waiting for this result before it can continue.
+func (c *Controller) toolDelegate(args map[string]any) (string, gemini.ToolResult) {
+	request, _ := args["request"].(string)
+	request = strings.TrimSpace(request)
+	if request == "" {
+		return "delegate_to_agent · 缺少 request 参数", gemini.ToolResult{Response: map[string]any{
+			"error": "request 参数为空，未能转交后台；请向用户确认他想做什么。",
+		}}
+	}
+
+	client, err := c.newDecider()
+	if err != nil {
+		log.Printf("delegate: build decider: %v", err)
+		return "delegate_to_agent · 后台不可用", gemini.ToolResult{Response: map[string]any{
+			"error": "后台暂时不可用，请向用户致歉并建议稍后再试。",
+		}}
+	}
+
+	// Ground truth first: the decider judges the user's own
+	// words; the Live model's paraphrase rides along as context.
+	userText := request
+	if orig := c.lastUserTranscript(); orig != "" && orig != request {
+		userText = fmt.Sprintf("用户原话：「%s」\n音箱转述的需求：「%s」", orig, request)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	dec, err := client.Decide(ctx, agentDeciderPrompt, c.deciderHistory(), userText, c.actionDeclarations())
+	if err != nil {
+		log.Printf("delegate: decide failed: %v", err)
+		return "delegate_to_agent · 后台决策失败", gemini.ToolResult{Response: map[string]any{
+			"error": "后台决策失败，请向用户致歉并建议稍后再试。",
+		}}
+	}
+	log.Printf("delegate: decision kind=%s tool=%s needsSearch=%v", dec.Kind, dec.ToolName, dec.NeedsSearch)
+
+	switch dec.Kind {
+	case "tool":
+		for _, d := range c.actionTools() {
+			if d.decl.Name == dec.ToolName {
+				display, res := d.run(dec.Args)
+				return "delegate_to_agent · 后台执行 " + display, res
+			}
+		}
+		log.Printf("delegate: decider picked unknown tool %q", dec.ToolName)
+		return "delegate_to_agent · 后台选了未知工具", gemini.ToolResult{Response: map[string]any{
+			"error": "后台未能执行这个需求，请向用户致歉。",
+		}}
+
+	case "answer":
+		answer := dec.Answer
+		via := "后台回答"
+		if dec.NeedsSearch {
+			q := dec.SearchQuery
+			if q == "" {
+				q = request
+			}
+			ans, err := client.AnswerWithSearch(ctx, agentSearchPrompt, q)
+			if err != nil {
+				log.Printf("delegate: search failed: %v", err)
+				return "delegate_to_agent · 后台搜索失败", gemini.ToolResult{Response: map[string]any{
+					"error": "查询失败，请向用户致歉并建议稍后再问。",
+				}}
+			}
+			answer = ans
+			via = "后台联网搜索回答"
+		}
+		if strings.TrimSpace(answer) == "" {
+			return "delegate_to_agent · 后台无答案", gemini.ToolResult{Response: map[string]any{
+				"error": "后台没有得到答案，请向用户致歉。",
+			}}
+		}
+		return "delegate_to_agent · " + via, gemini.ToolResult{Response: map[string]any{
+			"answer":      answer,
+			"instruction": "请把 answer 的内容用自然口语告诉用户，不要增删关键信息，不要提及后台或工具。",
+		}}
+
+	default: // no_action
+		return "delegate_to_agent · 后台判定无需动作", gemini.ToolResult{Response: map[string]any{
+			"result": "这是闲聊，不需要后台执行任何动作，请直接自然地回应用户刚才的话。",
+		}}
+	}
+}

@@ -672,7 +672,12 @@ func (c *Controller) connectSession() error {
 	// Tool usage guidance (the tools themselves are declared in the
 	// session setup; see tools.go). Appended here rather than stored
 	// in the editable prompt so it applies to every persona preset.
-	sysPrompt += "\n\n[工具使用：你配备了 end_conversation 工具，它是你结束对话的唯一手段。当用户明确表达结束对话的意图（告别、让你退下或离开）时，必须在说一句简短告别的同时调用它——只口头答应而不实际调用是错误的，会话不会自己结束。用户只是在谈话内容中提到相关词语、或没有表达结束意图时，不要调用。具体的调用与不调用条件以工具说明为准。不要向用户提及工具的存在。]"
+	if cfg.Gemini.AgentMode == "direct" {
+		sysPrompt += "\n\n[工具使用：你配备了 end_conversation 工具，它是你结束对话的唯一手段。当用户明确表达结束对话的意图（告别、让你退下或离开）时，必须在说一句简短告别的同时调用它——只口头答应而不实际调用是错误的，会话不会自己结束。用户只是在谈话内容中提到相关词语、或没有表达结束意图时，不要调用。具体的调用与不调用条件以工具说明为准。不要向用户提及工具的存在。]"
+	} else {
+		sysPrompt += "\n\n[工具使用：你配备了 delegate_to_agent 工具。凡是用户要求你做一件事（结束对话、播放或控制音乐、设提醒、查日历等任何需要实际执行的需求），或提出你凭自身知识无法可靠回答、需要实时信息的问题（天气、新闻、价格、营业时间等），不要自己执行、不要编造答案，必须调用 delegate_to_agent，把需求完整转述到 request 参数里；后台处理后会把结果返回给你，你再根据结果回答用户。纯闲聊、情感交流和你能直接答好的常识问题，不要调用。结束对话的需求也要走它：先说一句简短告别，同时调用。不要向用户提及工具或后台的存在。]"
+	}
+	sysPrompt += "\n\n[语言：与用户交流一律使用简体中文。你的回复文字与转写文本都必须是简体中文，不要使用繁体字。]"
 
 	dial := func(googleSearch bool) (*gemini.Session, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)

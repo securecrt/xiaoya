@@ -7,32 +7,39 @@ import (
 	"xiaoya-ai/internal/gemini"
 )
 
-// Tool routing framework: the Gemini model controls the program by
-// calling tools; this file is the registry and dispatcher.
+// Tool routing framework, in the hybrid architecture:
 //
-// How it fits together:
-//   - registeredTools() lists every tool as a gemini.FunctionDeclaration
-//     (what the model sees in the session setup) plus a handler.
-//   - connectSession passes the declarations into the session and
-//     wires dispatchToolCall as the gemini client's OnToolCall.
-//   - dispatchToolCall runs the handler, logs the call, records it
-//     in the transcript (role "tool", shown in the admin UI), and
-//     returns the response payload the client sends back to the
-//     model. Unknown tools get an error payload so the model can
-//     recover verbally instead of stalling.
+//   - actionTools() is the registry of things the program can DO
+//     (end the conversation, control music, query the calendar…).
+//     Each entry is a gemini.FunctionDeclaration plus a handler.
+//   - What the Live (voice) model sees depends on the agent mode
+//     (liveTools()):
+//     "delegate" — the Live model sees exactly one tool,
+//     delegate_to_agent, and a backend model (internal/decider)
+//     makes every tool decision over actionTools();
+//     "direct" — the Live model sees actionTools() itself.
+//   - connectSession passes liveTools()' declarations into the
+//     session and wires dispatchToolCall as the gemini client's
+//     OnToolCall. dispatchToolCall runs the handler, logs the
+//     call, records it in the transcript (role "tool", shown in
+//     the admin UI), and returns the result payload the client
+//     sends back to the model. Unknown tools get an error payload
+//     so the model can recover verbally instead of stalling.
 //
 // Handler contract:
-//   - Handlers run on the gemini read loop: they must return
-//     quickly. Long work (network calls, searches) starts a
-//     goroutine and the response reports that it has begun.
+//   - Handlers run on the gemini read loop. They should return
+//     quickly; the one sanctioned exception is the delegate
+//     handler, whose backend round trip is the product's core
+//     path and is hard-capped by a context timeout.
 //   - Side effects that must wait for the model to finish speaking
 //     (like closing the session) follow the pending-flag pattern:
 //     set state now, let onGeminiTurnComplete act on it, and arm a
 //     failsafe timer in case the turn never completes.
 //
 // To add a tool: write a handler method and add one entry to
-// registeredTools(). Music control, calendar/butler queries, Muse
-// delegation and TV display all plug in here.
+// actionTools(). Music control, calendar/butler queries, Muse
+// delegation and TV display all plug in here — in delegate mode
+// they become available to the backend decider automatically.
 
 type toolHandler func(args map[string]any) (display string, result gemini.ToolResult)
 
@@ -41,11 +48,13 @@ type toolDef struct {
 	run  toolHandler
 }
 
-// registeredTools is the single source of truth for the tool set.
+// actionTools is the single source of truth for the action-tool
+// set — the tools the backend decider chooses from (and, in
+// direct mode, the tools the Live model itself sees).
 //
 // Declaration-writing standard (every tool, no exceptions): the
-// model can only act on what the declaration says, so each
-// declaration must state four things explicitly —
+// deciding model can only act on what the declaration says, so
+// each declaration must state four things explicitly —
 //  1. what the tool does and its observable effect;
 //  2. WHEN to call it, with concrete example utterances;
 //  3. when NOT to call it (mere mentions, quotes, negations);
@@ -53,7 +62,7 @@ type toolDef struct {
 //
 // Vague descriptions are the root cause of missed and false tool
 // calls; precision here is the framework's accuracy layer.
-func (c *Controller) registeredTools() []toolDef {
+func (c *Controller) actionTools() []toolDef {
 	return []toolDef{
 		{
 			decl: gemini.FunctionDeclaration{
@@ -74,10 +83,30 @@ func (c *Controller) registeredTools() []toolDef {
 	}
 }
 
-// toolDeclarations returns the declarations for the session setup,
-// in registration order.
+// liveTools returns the tools declared to the Live voice model,
+// per the configured agent mode.
+func (c *Controller) liveTools() []toolDef {
+	if c.cfgMgr.Get().Gemini.AgentMode == "direct" {
+		return c.actionTools()
+	}
+	return []toolDef{{decl: delegateDeclaration, run: c.toolDelegate}}
+}
+
+// toolDeclarations returns the Live session's declarations, in
+// registration order.
 func (c *Controller) toolDeclarations() []gemini.FunctionDeclaration {
-	defs := c.registeredTools()
+	defs := c.liveTools()
+	out := make([]gemini.FunctionDeclaration, 0, len(defs))
+	for _, d := range defs {
+		out = append(out, d.decl)
+	}
+	return out
+}
+
+// actionDeclarations returns the action tools' declarations for
+// the backend decider.
+func (c *Controller) actionDeclarations() []gemini.FunctionDeclaration {
+	defs := c.actionTools()
 	out := make([]gemini.FunctionDeclaration, 0, len(defs))
 	for _, d := range defs {
 		out = append(out, d.decl)
@@ -87,7 +116,7 @@ func (c *Controller) toolDeclarations() []gemini.FunctionDeclaration {
 
 // dispatchToolCall is the gemini client's OnToolCall callback.
 func (c *Controller) dispatchToolCall(id, name string, args map[string]any) gemini.ToolResult {
-	for _, d := range c.registeredTools() {
+	for _, d := range c.liveTools() {
 		if d.decl.Name == name {
 			display, res := d.run(args)
 			log.Printf("tool call: %s args=%v -> %s", name, args, display)
@@ -137,8 +166,6 @@ func (c *Controller) requestSessionEnd() bool {
 	go c.endSessionFailsafe(sess)
 	return true
 }
-
-
 
 // endSessionFailsafe closes the session if the farewell turn does
 // not complete promptly. It only ever closes the exact session the
