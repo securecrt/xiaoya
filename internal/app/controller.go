@@ -16,6 +16,7 @@ import (
 	"xiaoya-ai/internal/gemini"
 	"xiaoya-ai/internal/input"
 	"xiaoya-ai/internal/led"
+	"xiaoya-ai/internal/music"
 	"xiaoya-ai/internal/system"
 	"xiaoya-ai/internal/turen"
 )
@@ -95,17 +96,20 @@ type Controller struct {
 	btMgr       *bluetooth.Manager
 	turenClient *turen.Client
 	tapClient   *turen.TapClient
+	musicClient *music.Client
+	musicPlayer *music.StreamPlayer
 
 	lastWakeKeyword string
 	lastWakeAt      time.Time
 
-	mu                sync.Mutex
-	state             State
-	muted             bool
-	greetingActive    bool
-	wakeAckActive     bool
+	mu                  sync.Mutex
+	state               State
+	muted               bool
+	greetingActive      bool
+	wakeAckActive       bool
 	endSessionPending   bool   // end_conversation tool called; close at turn end (see tools.go)
 	activePersonaPrompt string // runtime persona override (reset on session end / boot)
+	musicPausedByConv   bool   // music was paused on wake/StartConversation; resume on StopConversation
 	micHoldUntil      time.Time
 	volume            int
 	session           *gemini.Session
@@ -182,6 +186,8 @@ func NewController(cfgMgr *config.Manager, hardwareEnabled bool) *Controller {
 		ledCtrl:        led.New(ledPath, cfg.LED),
 		playback:       audio.NewPlayback(),
 		btMgr:          bluetooth.NewManager(),
+		musicClient:    music.NewClient(cfg.Music.URL),
+		musicPlayer:    music.NewStreamPlayer(hardwareEnabled),
 		state:          StateIdle,
 		volume:         vol,
 		activeUserIdx:  -1,
@@ -242,6 +248,7 @@ func (c *Controller) Stop() {
 		c.buttons.Stop()
 	}
 	c.playback.Stop()
+	c.musicPlayer.Stop()
 	c.ledCtrl.Stop()
 	<-c.doneCh
 }
@@ -340,7 +347,20 @@ func (c *Controller) StartConversation() error {
 	c.state = StateConnecting
 	c.reconnectAttempts = 0
 	c.lastError = ""
+	pauseMusic := c.musicPlayer.IsActive()
+	if pauseMusic {
+		c.musicPausedByConv = true
+	}
 	c.mu.Unlock()
+
+	if pauseMusic {
+		c.musicPlayer.Stop()
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			_ = c.musicClient.Pause(ctx)
+		}()
+	}
 
 	c.syncLEDState()
 	c.broadcastStatus()
@@ -387,10 +407,23 @@ func (c *Controller) StopConversation() {
 	c.activeUserIdx = -1
 	c.activeModelIdx = -1
 	c.activePersonaPrompt = ""
+	resumeMusic := c.musicPausedByConv && !c.btMgr.IsActive() && c.musicClient.Configured()
+	c.musicPausedByConv = false
 	c.mu.Unlock()
 
 	if c.cfgMgr.Get().Audio.ChimeEnabled && !c.btMgr.IsActive() {
 		c.playback.PlayChime(audio.ChimeStop)
+	}
+	if resumeMusic {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			defer cancel()
+			if err := c.musicClient.Resume(ctx); err != nil {
+				log.Printf("music auto-resume failed: %v", err)
+				return
+			}
+			c.musicPlayer.Start(c.musicClient.URL())
+		}()
 	}
 	c.syncLEDState()
 	c.broadcastStatus()
@@ -515,7 +548,9 @@ func (c *Controller) SetBluetooth(enabled bool) error {
 		c.mu.Lock()
 		c.state = StateBluetooth
 		c.lastError = ""
+		c.musicPausedByConv = false
 		c.mu.Unlock()
+		c.musicPlayer.Stop()
 	} else {
 		if err := c.btMgr.Disable(); err != nil {
 			return err
@@ -543,6 +578,12 @@ func (c *Controller) ApplyConfig(oldCfg, newCfg config.Config) {
 		_, _ = c.SetVolume(newCfg.Audio.Volume, false)
 	}
 	c.ledCtrl.UpdateConfig(newCfg.LED)
+	if newCfg.Music.URL != oldCfg.Music.URL {
+		c.musicClient.SetURL(newCfg.Music.URL)
+		if newCfg.Music.URL == "" {
+			c.musicPlayer.Stop()
+		}
+	}
 	// The wake enable toggle needs no live action: both turen
 	// clients run permanently and onWakeWord checks the flag.
 
@@ -598,17 +639,15 @@ func (c *Controller) PlayTestChime() {
 // 2019 and every TLS handshake fails ("certificate has expired or is
 // not yet valid"). The greeting therefore waits for a sane clock
 // before connecting, and retries the connect once after a short delay.
+const stockStartupSound = "/etc/activation/custom/res/startup0.ogg"
+
 func (c *Controller) playStartupGreeting() {
 	cfg := c.cfgMgr.Get()
 	if !cfg.Audio.GreetingEnabled {
 		return
 	}
-	text := strings.TrimSpace(cfg.Audio.GreetingText)
-	if text == "" {
-		return
-	}
 
-	// Let capture/playback settle before opening the session.
+	// Let capture/playback settle before probing Gemini connectivity.
 	select {
 	case <-c.stopCh:
 		return
@@ -626,7 +665,7 @@ func (c *Controller) playStartupGreeting() {
 		}
 	}
 
-	for attempt := 0; attempt < 2; attempt++ {
+	for attempt := 0; attempt < 3; attempt++ {
 		if attempt > 0 {
 			select {
 			case <-c.stopCh:
@@ -634,16 +673,15 @@ func (c *Controller) playStartupGreeting() {
 			case <-time.After(5 * time.Second):
 			}
 		}
-		if c.tryGreeting(text) {
+		if c.tryStartupSound() {
 			return
 		}
 	}
 }
 
-// tryGreeting makes one greeting attempt and reports whether the
-// greeting was handed to a live session (or legitimately skipped
-// because the speaker got busy in the meantime).
-func (c *Controller) tryGreeting(text string) bool {
+// tryStartupSound verifies that Gemini Live is reachable and then plays the
+// stock boot sound (startup0.ogg) locally, without opening a spoken AI turn.
+func (c *Controller) tryStartupSound() bool {
 	c.mu.Lock()
 	busy := c.muted || c.session != nil
 	c.mu.Unlock()
@@ -651,34 +689,15 @@ func (c *Controller) tryGreeting(text string) bool {
 		return true
 	}
 
-	if err := c.StartConversation(); err != nil {
-		log.Printf("startup greeting attempt failed: %v", err)
+	if err := c.connectSession(); err != nil {
+		log.Printf("startup gemini connectivity check failed: %v", err)
 		return false
 	}
+	c.closeSession()
 
-	c.mu.Lock()
-	sess := c.session
-	if sess != nil {
-		c.greetingActive = true
-		c.state = StateThinking
-		c.lastActivityAt = time.Now()
-		c.micHoldUntil = time.Now().Add(10 * time.Second)
-	}
-	c.mu.Unlock()
-	if sess == nil {
-		return false
-	}
-	c.syncLEDState()
-	c.broadcastStatus()
-
-	prompt := "请用标准普通话自然说出这句开场白（注意“小雅”读作 xiǎo yǎ，“雅”是第三声），不要添加任何其他内容，也不要念出拼音：" + text
-	if err := sess.SendText(prompt); err != nil {
-		log.Printf("startup greeting send failed: %v", err)
-		c.mu.Lock()
-		c.greetingActive = false
-		c.mu.Unlock()
-		c.StopConversation()
-		return false
+	log.Printf("startup gemini ready; playing %s", stockStartupSound)
+	if err := audio.PlayFile(stockStartupSound); err != nil {
+		log.Printf("warn: play startup sound %s: %v", stockStartupSound, err)
 	}
 	return true
 }

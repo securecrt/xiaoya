@@ -72,11 +72,16 @@ type WakeWordConfig struct {
 	Enabled bool `json:"enabled"`
 }
 
+type MusicConfig struct {
+	URL string `json:"url"`
+}
+
 type Config struct {
 	Gemini   GeminiConfig   `json:"gemini"`
 	Audio    AudioConfig    `json:"audio"`
 	LED      LEDConfig      `json:"led"`
 	WakeWord WakeWordConfig `json:"wake_word"`
+	Music    MusicConfig    `json:"music"`
 }
 
 // BuiltInPresets returns the curated persona presets for Xiaoya Mini.
@@ -182,6 +187,7 @@ func (c *Config) normalize() {
 	}
 	c.Gemini.APIBaseURL = strings.TrimRight(strings.TrimSpace(c.Gemini.APIBaseURL), "/")
 	c.Gemini.ProxyURL = strings.TrimSpace(c.Gemini.ProxyURL)
+	c.Music.URL = strings.TrimRight(strings.TrimSpace(c.Music.URL), "/")
 	if strings.TrimSpace(c.Gemini.Model) == "" {
 		c.Gemini.Model = def.Gemini.Model
 	}

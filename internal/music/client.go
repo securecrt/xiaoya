@@ -1,0 +1,172 @@
+// Package music integrates xiaoya-ai with sodam-svc (the headless Soda Music
+// HTTP/PCM service running on the LAN PVE/NUC host).
+package music
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+)
+
+type Track struct {
+	ID              string `json:"id"`
+	Title           string `json:"title"`
+	Artist          string `json:"artist"`
+	Album           string `json:"album"`
+	Cover           string `json:"cover,omitempty"`
+	DurationSeconds int    `json:"duration_seconds"`
+	VIP             bool   `json:"vip,omitempty"`
+}
+
+type Health struct {
+	OK       bool `json:"ok"`
+	LoggedIn bool `json:"logged_in"`
+}
+
+type Status struct {
+	State           string  `json:"state"`
+	Track           *Track  `json:"track"`
+	PositionSeconds float64 `json:"position_seconds"`
+	DurationSeconds float64 `json:"duration_seconds"`
+	Volume          float64 `json:"volume"`
+	Quality         string  `json:"quality"`
+	Preview         bool    `json:"preview"`
+	QueueIndex      int     `json:"queue_index"`
+	QueueLen        int     `json:"queue_len"`
+	Error           string  `json:"error,omitempty"`
+}
+
+type Client struct {
+	mu      sync.RWMutex
+	baseURL string
+	http    *http.Client
+}
+
+func NewClient(baseURL string) *Client {
+	transport := &http.Transport{
+		DialContext:           (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 15 * time.Second}).DialContext,
+		ResponseHeaderTimeout: 10 * time.Second,
+	}
+	return &Client{
+		baseURL: strings.TrimRight(strings.TrimSpace(baseURL), "/"),
+		http:    &http.Client{Transport: transport, Timeout: 12 * time.Second},
+	}
+}
+
+func (c *Client) SetURL(u string) {
+	c.mu.Lock()
+	c.baseURL = strings.TrimRight(strings.TrimSpace(u), "/")
+	c.mu.Unlock()
+}
+
+func (c *Client) URL() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.baseURL
+}
+
+func (c *Client) Configured() bool {
+	return c.URL() != ""
+}
+
+func (c *Client) Health(ctx context.Context) (Health, error) {
+	var out Health
+	err := c.doJSON(ctx, http.MethodGet, "/health", nil, &out)
+	return out, err
+}
+
+func (c *Client) LoginQR(ctx context.Context) (map[string]any, error) {
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodPost, "/login/qr", nil, &out)
+	return out, err
+}
+
+func (c *Client) LoginStatus(ctx context.Context) (map[string]any, error) {
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodGet, "/login/status", nil, &out)
+	return out, err
+}
+
+func (c *Client) Search(ctx context.Context, query string) ([]Track, error) {
+	var out struct {
+		Tracks []Track `json:"tracks"`
+	}
+	path := "/search?q=" + url.QueryEscape(strings.TrimSpace(query))
+	if err := c.doJSON(ctx, http.MethodGet, path, nil, &out); err != nil {
+		return nil, err
+	}
+	return out.Tracks, nil
+}
+
+func (c *Client) PlayQuery(ctx context.Context, query string) error {
+	return c.doJSON(ctx, http.MethodPost, "/play", map[string]any{"query": strings.TrimSpace(query)}, nil)
+}
+
+func (c *Client) PlayTracks(ctx context.Context, tracks []Track, index int) error {
+	return c.doJSON(ctx, http.MethodPost, "/play", map[string]any{"tracks": tracks, "index": index}, nil)
+}
+
+func (c *Client) Pause(ctx context.Context) error  { return c.doJSON(ctx, http.MethodPost, "/pause", nil, nil) }
+func (c *Client) Resume(ctx context.Context) error { return c.doJSON(ctx, http.MethodPost, "/resume", nil, nil) }
+func (c *Client) Toggle(ctx context.Context) error { return c.doJSON(ctx, http.MethodPost, "/toggle", nil, nil) }
+func (c *Client) Stop(ctx context.Context) error   { return c.doJSON(ctx, http.MethodPost, "/stop", nil, nil) }
+func (c *Client) Next(ctx context.Context) error   { return c.doJSON(ctx, http.MethodPost, "/next", nil, nil) }
+func (c *Client) Prev(ctx context.Context) error   { return c.doJSON(ctx, http.MethodPost, "/prev", nil, nil) }
+
+func (c *Client) Status(ctx context.Context) (Status, error) {
+	var out Status
+	err := c.doJSON(ctx, http.MethodGet, "/status", nil, &out)
+	return out, err
+}
+
+func (c *Client) doJSON(ctx context.Context, method, path string, reqBody any, out any) error {
+	base := c.URL()
+	if base == "" {
+		return fmt.Errorf("music: sodam-svc url is not configured")
+	}
+	var bodyReader io.Reader
+	if reqBody != nil {
+		raw, err := json.Marshal(reqBody)
+		if err != nil {
+			return err
+		}
+		bodyReader = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, base+path, bodyReader)
+	if err != nil {
+		return err
+	}
+	if reqBody != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode >= 300 {
+		var errObj struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(data, &errObj) == nil && errObj.Error != "" {
+			return fmt.Errorf("music: %s", errObj.Error)
+		}
+		return fmt.Errorf("music: HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(data)))
+	}
+	if out != nil && len(data) > 0 {
+		return json.Unmarshal(data, out)
+	}
+	return nil
+}

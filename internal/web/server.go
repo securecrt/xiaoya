@@ -53,6 +53,12 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/bluetooth", s.handleBluetooth)
 	s.mux.HandleFunc("/api/led/demo", s.handleLEDDemo)
 	s.mux.HandleFunc("/api/audio/chime", s.handleChime)
+	s.mux.HandleFunc("/api/music/status", s.handleMusicStatus)
+	s.mux.HandleFunc("/api/music/login/qr", s.handleMusicLoginQR)
+	s.mux.HandleFunc("/api/music/login/status", s.handleMusicLoginStatus)
+	s.mux.HandleFunc("/api/music/search", s.handleMusicSearch)
+	s.mux.HandleFunc("/api/music/play", s.handleMusicPlay)
+	s.mux.HandleFunc("/api/music/control", s.handleMusicControl)
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
@@ -138,6 +144,7 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		c.Audio = incoming.Audio
 		c.LED = incoming.LED
 		c.WakeWord = incoming.WakeWord
+		c.Music.URL = strings.TrimSpace(incoming.Music.URL)
 	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())

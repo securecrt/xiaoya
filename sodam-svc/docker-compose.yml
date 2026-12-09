@@ -14,6 +14,6 @@ services:
     environment:
       # Playback quality intent: auto / best / hires / lossless /
       # dolby / highest / medium / low (see README).
-      SODAM_QUALITY: auto
+      SODAM_QUALITY: medium
       # Audio cache cap: upstream default is 10 GiB, set
       # "audio_cache_limit_mb" in data/config.json to change it.

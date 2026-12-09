@@ -5,6 +5,8 @@ import (
 	"io"
 	"math"
 	"os/exec"
+	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -294,4 +296,35 @@ func clampInt16(v float64) int16 {
 		return -32768
 	}
 	return int16(math.Round(v))
+}
+
+// PlayFile plays a local audio file via PulseAudio (direct paplay for .wav,
+// or ffmpeg -> paplay for compressed formats such as .ogg/.mp3).
+func PlayFile(path string) error {
+	paplayPath := executil.Resolve("paplay")
+	if strings.EqualFold(filepath.Ext(path), ".wav") {
+		return exec.Command(paplayPath, path).Run()
+	}
+	ffmpegPath := executil.Resolve("ffmpeg")
+	ff := exec.Command(ffmpegPath, "-v", "error", "-i", path, "-f", "wav", "-")
+	pa := exec.Command(paplayPath)
+	pipe, err := ff.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	pa.Stdin = pipe
+	if err := pa.Start(); err != nil {
+		return err
+	}
+	if err := ff.Start(); err != nil {
+		_ = pa.Process.Kill()
+		_ = pa.Wait()
+		return err
+	}
+	ffErr := ff.Wait()
+	paErr := pa.Wait()
+	if paErr != nil {
+		return paErr
+	}
+	return ffErr
 }

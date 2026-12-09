@@ -137,6 +137,7 @@
 
   <div class="tabs">
     <button class="tab-btn active" onclick="switchTab('chat', this)">对话</button>
+    <button class="tab-btn" onclick="switchTab('music', this); refreshMusicStatus()">音乐</button>
     <button class="tab-btn" onclick="switchTab('gemini', this)">Gemini 配置</button>
     <button class="tab-btn" onclick="switchTab('hardware', this)">硬件与唤醒</button>
     <button class="tab-btn" onclick="switchTab('system', this)">系统</button>
@@ -302,10 +303,9 @@
         <input id="chimeEnabled" type="checkbox" />
       </div>
       <div class="switch-row">
-        <span>开机问候语 (启动后自动播报)</span>
+        <span>开机音效 (Gemini 联网就绪后播放原厂 startup0.ogg)</span>
         <input id="greetingEnabled" type="checkbox" />
       </div>
-      <div><label>问候语内容</label><input id="greetingText" type="text" /></div>
       <div class="switch-row">
         <span>唤醒应答 (唤醒后先回一句)</span>
         <input id="wakeAckEnabled" type="checkbox" />
@@ -328,6 +328,44 @@
       <div class="kv"><span>最近唤醒</span><span id="wakeLast">暂无</span></div>
     </div>
 
+  </div>
+
+  <div class="tab-panel" id="panel-music">
+    <div class="card">
+      <h2>
+        <span>汽水音乐服务 (sodam-svc)</span>
+        <span id="musicBadge" class="badge" style="font-size:0.75rem;padding:3px 9px;">未检测</span>
+      </h2>
+      <label>音乐服务地址 (保存配置后生效)</label>
+      <input id="musicUrl" type="text" placeholder="http://10.0.0.20:8377" />
+      <div class="btn-row" style="margin-top:10px;">
+        <button class="primary" onclick="startMusicQR()">扫码登录汽水音乐</button>
+        <button onclick="refreshMusicStatus()">刷新状态</button>
+      </div>
+      <div id="musicQrWrap" style="display:none;margin-top:12px;text-align:center;">
+        <img id="musicQrImg" alt="登录二维码" style="max-width:210px;border-radius:10px;background:#fff;padding:8px;" />
+        <div id="musicQrMsg" style="margin-top:6px;font-size:0.84rem;color:var(--muted);">请使用汽水音乐 App 扫码确认</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>播放控制与点歌</h2>
+      <div class="kv"><span>当前曲目</span><span id="musicTrack">暂无播放</span></div>
+      <div class="kv"><span>播放状态</span><span id="musicState">--</span></div>
+      <div class="btn-row" style="margin-top:10px;">
+        <button onclick="musicCtrl('prev')">上一首</button>
+        <button class="primary" onclick="musicCtrl('resume')">播放 / 继续</button>
+        <button onclick="musicCtrl('pause')">暂停</button>
+        <button onclick="musicCtrl('next')">下一首</button>
+        <button onclick="musicCtrl('stop')">停止</button>
+      </div>
+      <form class="speak-bar" style="margin-top:12px;" onsubmit="searchMusic(event)">
+        <input id="musicSearchInput" type="text" placeholder="输入歌名或歌手搜索 / 直接点歌..." />
+        <button class="primary" type="submit">搜索</button>
+        <button type="button" onclick="quickPlayMusic()">直接播放</button>
+      </form>
+      <div id="musicResults" style="margin-top:10px;max-height:240px;overflow-y:auto;"></div>
+    </div>
   </div>
 
   <div class="tab-panel" id="panel-system">
@@ -545,7 +583,6 @@ function populateForm(s) {
   const a = s.config.audio;
   document.getElementById('chimeEnabled').checked = !!a.chime_enabled;
   document.getElementById('greetingEnabled').checked = !!a.greeting_enabled;
-  document.getElementById('greetingText').value = a.greeting_text || '';
   document.getElementById('wakeAckEnabled').checked = !!a.wake_ack_enabled;
   document.getElementById('wakeAckText').value = a.wake_ack_text || '';
 
@@ -562,6 +599,9 @@ function populateForm(s) {
 
   const k = s.config.wake_word || {};
   document.getElementById('wakeEnabled').checked = k.enabled !== false;
+
+  const m = s.config.music || {};
+  document.getElementById('musicUrl').value = m.url || '';
 }
 
 async function saveConfig() {
@@ -585,7 +625,7 @@ async function saveConfig() {
       volume: parseInt(document.getElementById('volSlider').value, 10),
       chime_enabled: document.getElementById('chimeEnabled').checked,
       greeting_enabled: document.getElementById('greetingEnabled').checked,
-      greeting_text: document.getElementById('greetingText').value.trim(),
+      greeting_text: currentSnap ? (currentSnap.config.audio.greeting_text || '') : '',
       wake_ack_enabled: document.getElementById('wakeAckEnabled').checked,
       wake_ack_text: document.getElementById('wakeAckText').value.trim()
     },
@@ -603,6 +643,9 @@ async function saveConfig() {
     },
     wake_word: {
       enabled: document.getElementById('wakeEnabled').checked
+    },
+    music: {
+      url: document.getElementById('musicUrl').value.trim()
     }
   };
   const res = await fetch('/api/config', {
@@ -639,6 +682,106 @@ function startSSE() {
     const d = JSON.parse(e.data);
     toast('语音唤醒: ' + (d.keyword || '小雅小雅'));
   });
+}
+
+let musicQrTimer = null;
+let lastMusicTracks = [];
+
+async function refreshMusicStatus() {
+  const badge = document.getElementById('musicBadge');
+  try {
+    const res = await fetch('/api/music/status');
+    const d = await res.json();
+    if (!d.configured) {
+      badge.textContent = '未配置地址';
+      return;
+    }
+    if (!d.reachable) {
+      badge.textContent = '连接失败';
+      return;
+    }
+    badge.textContent = d.logged_in ? '已登录' : '未登录';
+    badge.style.borderColor = d.logged_in ? '#10d876' : '#f59e0b';
+    const st = d.status || {};
+    document.getElementById('musicState').textContent = st.state || '--';
+    if (st.track && st.track.title) {
+      document.getElementById('musicTrack').textContent = st.track.title + (st.track.artist ? ' - ' + st.track.artist : '');
+    } else {
+      document.getElementById('musicTrack').textContent = '暂无播放';
+    }
+  } catch (e) {
+    badge.textContent = '检测失败';
+  }
+}
+
+async function startMusicQR() {
+  if (musicQrTimer) { clearInterval(musicQrTimer); musicQrTimer = null; }
+  const res = await fetch('/api/music/login/qr', {method: 'POST'});
+  const d = await res.json();
+  if (!res.ok || !d.qr_image) {
+    toast(d.error || '获取二维码失败', true);
+    return;
+  }
+  document.getElementById('musicQrImg').src = d.qr_image;
+  document.getElementById('musicQrMsg').textContent = '请使用手机汽水音乐 App 扫码确认...';
+  document.getElementById('musicQrWrap').style.display = 'block';
+  musicQrTimer = setInterval(async () => {
+    try {
+      const r = await fetch('/api/music/login/status');
+      const s = await r.json();
+      document.getElementById('musicQrMsg').textContent = s.message || s.phase || '等待扫码...';
+      if (s.logged_in || s.phase === 'success') {
+        clearInterval(musicQrTimer); musicQrTimer = null;
+        document.getElementById('musicQrWrap').style.display = 'none';
+        toast('汽水音乐登录成功');
+        refreshMusicStatus();
+      } else if (s.phase === 'expired' || s.phase === 'failed') {
+        clearInterval(musicQrTimer); musicQrTimer = null;
+      }
+    } catch (_) {}
+  }, 3000);
+}
+
+async function musicCtrl(action) {
+  await postJSON('/api/music/control', {action});
+  setTimeout(refreshMusicStatus, 500);
+}
+
+async function quickPlayMusic() {
+  const q = document.getElementById('musicSearchInput').value.trim();
+  if (!q) return;
+  await postJSON('/api/music/play', {query: q});
+  setTimeout(refreshMusicStatus, 1000);
+}
+
+async function searchMusic(e) {
+  e.preventDefault();
+  const q = document.getElementById('musicSearchInput').value.trim();
+  if (!q) return;
+  const box = document.getElementById('musicResults');
+  box.innerHTML = '<div style="color:var(--muted);font-size:0.84rem;">搜索中...</div>';
+  const res = await fetch('/api/music/search?q=' + encodeURIComponent(q));
+  const d = await res.json();
+  if (!res.ok) {
+    box.innerHTML = `<div style="color:#fca5a5;font-size:0.84rem;">${d.error || '搜索失败'}</div>`;
+    return;
+  }
+  lastMusicTracks = d.tracks || [];
+  if (!lastMusicTracks.length) {
+    box.innerHTML = '<div style="color:var(--muted);font-size:0.84rem;">无搜索结果</div>';
+    return;
+  }
+  box.innerHTML = lastMusicTracks.map((t, i) => `
+    <div class="kv" style="align-items:center;gap:8px;">
+      <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${t.title || ''} <small style="color:var(--muted)">${t.artist || ''}</small></span>
+      <button class="sm" onclick="playTrackAt(${i})">播放</button>
+    </div>
+  `).join('');
+}
+
+async function playTrackAt(idx) {
+  await postJSON('/api/music/play', {tracks: lastMusicTracks, index: idx});
+  setTimeout(refreshMusicStatus, 1000);
 }
 
 fetch('/api/status').then(r => r.json()).then(applySnapshot).finally(startSSE);
