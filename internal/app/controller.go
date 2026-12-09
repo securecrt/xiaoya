@@ -119,25 +119,25 @@ type Controller struct {
 	activeToolCalls     int                // in-flight tool calls; defers endSessionPending close until tool reply completes
 	activePersonaPrompt string             // runtime persona override (reset on session end / boot)
 	musicPausedByConv   bool               // music was paused on wake/StartConversation; resume on StopConversation
-	musicStoppedSince   time.Time          // first tick the svc was seen "stopped"; player releases only after it stays stopped
+	musicQueueGen       uint64             // queue generation the local stream player belongs to (claimed by the play action on sodam-svc)
 	alarming            bool               // local alarm ringtone currently sounding
 	alarmTitle          string             // title of currently sounding alarm
 	alarmCancel         context.CancelFunc // cancels active ringtone loop
 	alarmGen            uint64             // generation token so an older alarm's defer never clears a newer alarm
 	taskRestoreVol      int                // >=0 when a scheduled task temporarily boosted volume
 	micHoldUntil        time.Time
-	volume            int
-	session           *gemini.Session
-	resumeHandle      string
-	reconnectAttempts int
-	connectedAt       time.Time
-	lastError         string
-	lastActivityAt    time.Time
-	lastTurnDoneAt    time.Time
-	transcripts       []TranscriptEntry
-	nextTranscriptID  int64
-	activeUserIdx     int
-	activeModelIdx    int
+	volume              int
+	session             *gemini.Session
+	resumeHandle        string
+	reconnectAttempts   int
+	connectedAt         time.Time
+	lastError           string
+	lastActivityAt      time.Time
+	lastTurnDoneAt      time.Time
+	transcripts         []TranscriptEntry
+	nextTranscriptID    int64
+	activeUserIdx       int
+	activeModelIdx      int
 
 	sysMu     sync.RWMutex
 	cachedSys system.Status
@@ -1470,40 +1470,39 @@ func (c *Controller) housekeepLoop() {
 	}
 }
 
-// syncMusicPlaybackEnd stops the local PCM stream player (and returns the LED
-// equalizer ring to idle) once sodam-svc finishes playing a single-track or
-// finite queue and stays "stopped".
+// syncMusicPlaybackEnd stops the local PCM stream player (and returns the
+// LED equalizer ring to idle) once the queue it belongs to has ended.
 //
-// Playback must never be torn down on a single status sample: the service
-// can report a transient state (a slow first-track load once read as
-// "stopped" and killed voice-started music before it made a sound). The
-// remote state has to read "stopped" continuously for musicStopConfirm
-// before the player is released; any other reading — including a failed
-// poll, which proves nothing — restarts the clock.
+// The decision is a generation handshake, never a timing inference: every
+// new queue on sodam-svc claims a generation number, the play action that
+// started this player recorded it, and the player is released only when
+// the service reports that same generation in state "stopped". A snapshot
+// saying "stopped" for any other reason — a fresh queue still loading, a
+// service restart, an unrelated queue — cannot tear down playback. If the
+// service has moved on to a newer generation, the player serves that
+// queue now and adopts its generation.
 func (c *Controller) syncMusicPlaybackEnd() {
-	const musicStopConfirm = 6 * time.Second
 	if c.musicPlayer == nil || !c.musicPlayer.IsActive() || !c.musicClient.Configured() {
-		c.musicStoppedSince = time.Time{}
-		return
-	}
-	if time.Since(c.musicPlayer.StartedAt()) < 8*time.Second {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	st, err := c.musicClient.Status(ctx)
-	if err != nil || st.State != "stopped" {
-		c.musicStoppedSince = time.Time{}
+	if err != nil {
 		return
 	}
-	if c.musicStoppedSince.IsZero() {
-		c.musicStoppedSince = time.Now()
+	c.mu.Lock()
+	if st.QueueGen > c.musicQueueGen {
+		c.musicQueueGen = st.QueueGen
+	}
+	gen := c.musicQueueGen
+	c.mu.Unlock()
+	if gen == 0 || st.QueueGen != gen {
 		return
 	}
-	if time.Since(c.musicStoppedSince) >= musicStopConfirm {
-		log.Printf("music: remote queue ended (stopped); releasing local stream player")
+	if st.State == "stopped" {
+		log.Printf("music: remote queue gen %d ended (stopped); releasing local stream player", gen)
 		c.musicPlayer.Stop()
-		c.musicStoppedSince = time.Time{}
 	}
 }
 

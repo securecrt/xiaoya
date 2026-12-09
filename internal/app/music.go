@@ -15,16 +15,28 @@ func (c *Controller) MusicClient() *music.Client {
 	return c.musicClient
 }
 
+// noteMusicQueueStarted records the queue generation a successful
+// play action claimed on the service. syncMusicPlaybackEnd releases
+// the local stream player only when the service reports THIS
+// generation as stopped — a handshake, not a timing guess.
+func (c *Controller) noteMusicQueueStarted(gen uint64) {
+	c.mu.Lock()
+	c.musicPausedByConv = false
+	if gen != 0 {
+		c.musicQueueGen = gen
+	}
+	c.mu.Unlock()
+}
+
 func (c *Controller) MusicPlayQuery(ctx context.Context, query string) error {
 	if !c.musicClient.Configured() {
 		return fmt.Errorf("未配置音乐服务地址")
 	}
-	if err := c.musicClient.PlayQuery(ctx, query); err != nil {
+	gen, err := c.musicClient.PlayQuery(ctx, query)
+	if err != nil {
 		return err
 	}
-	c.mu.Lock()
-	c.musicPausedByConv = false
-	c.mu.Unlock()
+	c.noteMusicQueueStarted(gen)
 	c.musicPlayer.Start(c.musicClient.URL())
 	return nil
 }
@@ -47,12 +59,11 @@ func (c *Controller) MusicPlayTracks(ctx context.Context, tracks []music.Track, 
 	if !c.musicClient.Configured() {
 		return fmt.Errorf("未配置音乐服务地址")
 	}
-	if err := c.musicClient.PlayTracks(ctx, tracks, index); err != nil {
+	gen, err := c.musicClient.PlayTracks(ctx, tracks, index)
+	if err != nil {
 		return err
 	}
-	c.mu.Lock()
-	c.musicPausedByConv = false
-	c.mu.Unlock()
+	c.noteMusicQueueStarted(gen)
 	c.musicPlayer.Start(c.musicClient.URL())
 	return nil
 }
@@ -148,13 +159,11 @@ func (c *Controller) MusicPlayMode(ctx context.Context, mode string) (string, in
 	if !c.musicClient.Configured() {
 		return "", 0, fmt.Errorf("未配置音乐服务地址")
 	}
-	matched, count, err := c.musicClient.PlayMode(ctx, mode)
+	matched, count, gen, err := c.musicClient.PlayMode(ctx, mode)
 	if err != nil {
 		return "", 0, err
 	}
-	c.mu.Lock()
-	c.musicPausedByConv = false
-	c.mu.Unlock()
+	c.noteMusicQueueStarted(gen)
 	c.musicPlayer.Start(c.musicClient.URL())
 	return matched, count, nil
 }

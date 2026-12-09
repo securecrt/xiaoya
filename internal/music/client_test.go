@@ -39,7 +39,7 @@ func TestClientEndpoints(t *testing.T) {
 	if err != nil || len(tracks) != 1 || tracks[0].Title != "晴天" {
 		t.Fatalf("Search: %+v err=%v", tracks, err)
 	}
-	if err := c.PlayQuery(context.Background(), "周杰伦"); err != nil || lastPath != "POST /play" {
+	if _, err := c.PlayQuery(context.Background(), "周杰伦"); err != nil || lastPath != "POST /play" {
 		t.Fatalf("PlayQuery: lastPath=%q err=%v", lastPath, err)
 	}
 	st, err := c.Status(context.Background())
@@ -50,7 +50,7 @@ func TestClientEndpoints(t *testing.T) {
 	if err != nil || len(modes) != 1 || modes[0].Text != "专注模式" {
 		t.Fatalf("Modes: %+v err=%v", modes, err)
 	}
-	modeName, cnt, err := c.PlayMode(context.Background(), "专注")
+	modeName, cnt, _, err := c.PlayMode(context.Background(), "专注")
 	if err != nil || modeName != "专注模式" || cnt != 15 {
 		t.Fatalf("PlayMode: mode=%q cnt=%d err=%v", modeName, cnt, err)
 	}

@@ -61,6 +61,7 @@ type Status struct {
 	QueueLen        int     `json:"queue_len"`
 	Queue           []Track `json:"queue,omitempty"`
 	ModeName        string  `json:"mode_name,omitempty"`
+	QueueGen        uint64  `json:"queue_gen,omitempty"`
 	Error           string  `json:"error,omitempty"`
 }
 
@@ -126,12 +127,24 @@ func (c *Client) Search(ctx context.Context, query string) ([]Track, error) {
 	return out.Tracks, nil
 }
 
-func (c *Client) PlayQuery(ctx context.Context, query string) error {
-	return c.doJSON(ctx, http.MethodPost, "/play", map[string]any{"query": strings.TrimSpace(query)}, nil)
+// Play responses carry the queue generation the service claimed
+// for the new queue; callers track it so playback teardown can be
+// decided by generation handshake, not by timing.
+type playResponse struct {
+	OK       bool   `json:"ok"`
+	QueueGen uint64 `json:"queue_gen"`
 }
 
-func (c *Client) PlayTracks(ctx context.Context, tracks []Track, index int) error {
-	return c.doJSON(ctx, http.MethodPost, "/play", map[string]any{"tracks": tracks, "index": index}, nil)
+func (c *Client) PlayQuery(ctx context.Context, query string) (uint64, error) {
+	var out playResponse
+	err := c.doJSON(ctx, http.MethodPost, "/play", map[string]any{"query": strings.TrimSpace(query)}, &out)
+	return out.QueueGen, err
+}
+
+func (c *Client) PlayTracks(ctx context.Context, tracks []Track, index int) (uint64, error) {
+	var out playResponse
+	err := c.doJSON(ctx, http.MethodPost, "/play", map[string]any{"tracks": tracks, "index": index}, &out)
+	return out.QueueGen, err
 }
 
 func (c *Client) Pause(ctx context.Context) error {
@@ -176,16 +189,17 @@ func (c *Client) Modes(ctx context.Context) ([]SceneMode, error) {
 	return out.Modes, nil
 }
 
-func (c *Client) PlayMode(ctx context.Context, mode string) (string, int, error) {
+func (c *Client) PlayMode(ctx context.Context, mode string) (string, int, uint64, error) {
 	var out struct {
-		OK    bool   `json:"ok"`
-		Mode  string `json:"mode"`
-		Count int    `json:"count"`
+		OK       bool   `json:"ok"`
+		Mode     string `json:"mode"`
+		Count    int    `json:"count"`
+		QueueGen uint64 `json:"queue_gen"`
 	}
 	if err := c.doJSON(ctx, http.MethodPost, "/play_mode", map[string]any{"mode": strings.TrimSpace(mode)}, &out); err != nil {
-		return "", 0, err
+		return "", 0, 0, err
 	}
-	return out.Mode, out.Count, nil
+	return out.Mode, out.Count, out.QueueGen, nil
 }
 
 func (c *Client) Lyrics(ctx context.Context, trackID string) ([]LyricLine, error) {
