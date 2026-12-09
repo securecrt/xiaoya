@@ -672,7 +672,7 @@ func (c *Controller) connectSession() error {
 	// Tool usage guidance (the tools themselves are declared in the
 	// session setup; see tools.go). Appended here rather than stored
 	// in the editable prompt so it applies to every persona preset.
-	sysPrompt += "\n\n[工具使用：你配备了工具。当用户明确表示要结束对话时（例如说「退下」「下去吧」「没事了」「你可以走了」「结束对话」），请调用 end_conversation 结束会话：先用一句话简短礼貌地告别，并同时调用该工具（只说「好的」而不实际调用工具是错误的），会话会在你说完告别后自动关闭。用户没有结束意图时不要调用它，也不要向用户提及工具的存在。]"
+	sysPrompt += "\n\n[工具使用：你配备了 end_conversation 工具，它是你结束对话的唯一手段。当用户明确表达结束对话的意图（告别、让你退下或离开）时，必须在说一句简短告别的同时调用它——只口头答应而不实际调用是错误的，会话不会自己结束。用户只是在谈话内容中提到相关词语、或没有表达结束意图时，不要调用。具体的调用与不调用条件以工具说明为准。不要向用户提及工具的存在。]"
 
 	dial := func(googleSearch bool) (*gemini.Session, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)

@@ -42,16 +42,30 @@ type toolDef struct {
 }
 
 // registeredTools is the single source of truth for the tool set.
+//
+// Declaration-writing standard (every tool, no exceptions): the
+// model can only act on what the declaration says, so each
+// declaration must state four things explicitly —
+//  1. what the tool does and its observable effect;
+//  2. WHEN to call it, with concrete example utterances;
+//  3. when NOT to call it (mere mentions, quotes, negations);
+//  4. how to call it (what else happens in the same turn).
+//
+// Vague descriptions are the root cause of missed and false tool
+// calls; precision here is the framework's accuracy layer.
 func (c *Controller) registeredTools() []toolDef {
 	return []toolDef{
 		{
 			decl: gemini.FunctionDeclaration{
-				Name:        "end_conversation",
-				Description: "结束当前语音会话并回到待机状态。当用户明确表达结束对话的意图时调用，例如说「退下」「下去吧」「没事了」「你可以走了」「结束对话」。调用后你仍可以把本轮的告别说完，会话随后自动关闭。",
+				Name: "end_conversation",
+				Description: "结束当前语音对话，让音箱回到待机状态（停止聆听、不再回复）。这是你执行「结束对话」的唯一手段：只口头答应而不调用本工具，对话不会结束。\n" +
+					"【何时必须调用】当用户表达了结束本次对话的意图时必须调用，例如用户说：「退下」「退下去」「下去吧」「没事了」「你可以走了」「结束对话」「不聊了」「就这样吧」「先到这里」「再见」——只要结合上下文，用户是在向你告别或让你离开。\n" +
+					"【何时不要调用】用户只是在谈话内容中提到这些词（讲故事、引用别人的话、讨论词语本身）、在向你提问、或明确表示不要结束（如「不要退下」）时，不要调用；用户只是停顿、思考或还没说完时，也不要调用。\n" +
+					"【调用方式】调用本工具的同一回合内，先用一句话简短告别（例如「好的，再见」）。告别与调用必须同时发生，只说告别而不调用是错误的。调用后不要再提问，不要开启新话题。",
 				Parameters: &gemini.Schema{
 					Type: "OBJECT",
 					Properties: map[string]*gemini.Schema{
-						"farewell": {Type: "STRING", Description: "你打算说的告别语（可选，仅作记录）"},
+						"farewell": {Type: "STRING", Description: "你本回合要说的告别语原文（例如「好的，再见」），仅作记录；会话在你说完这句告别后自动关闭"},
 					},
 				},
 			},
