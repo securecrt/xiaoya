@@ -857,19 +857,6 @@ func (c *Controller) onGeminiAudio(pcm24k []byte) {
 
 func (c *Controller) onGeminiInputTranscript(text string, interim bool) {
 	c.appendTranscript("user", text, interim)
-	// Deterministic local fallback for the dismiss command: the
-	// model occasionally answers "好的" without actually calling
-	// end_conversation (and its tool path can trip a server-side
-	// close bug). The finalized transcript is ground truth — an
-	// exact dismiss utterance arms the same pending-close path
-	// the tool uses, so the session ends when the model's reply
-	// finishes.
-	if !interim && matchDismissCommand(text) {
-		if c.requestSessionEnd() {
-			log.Printf("local command: dismiss utterance %q, ending session", text)
-			c.appendToolTranscript("本地命令：退下 · 结束会话")
-		}
-	}
 	c.mu.Lock()
 	c.lastActivityAt = time.Now()
 	if !interim && c.state == StateListening {
@@ -991,12 +978,12 @@ func (c *Controller) onGeminiDisconnect(err error) {
 		}
 		if err != nil {
 			if endRequested {
-				// The session was asked to end (end_conversation
-				// tool or the local dismiss fallback) and the
-				// server closed the socket instead — a known
-				// native-audio + tools quirk (close 1007,
-				// CONTENT_TYPE_AUDIO). Ending IS the requested
-				// outcome, so don't surface it as an error.
+				// The session was asked to end (the model called
+				// end_conversation) and the server closed the
+				// socket instead — a known native-audio + tools
+				// quirk (close 1007, CONTENT_TYPE_AUDIO). Ending
+				// IS the requested outcome, so don't surface it
+				// as an error.
 				log.Printf("gemini disconnect after session end was requested (treated as clean end): %v", err)
 			} else {
 				c.lastError = err.Error()

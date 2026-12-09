@@ -2,9 +2,7 @@ package app
 
 import (
 	"log"
-	"strings"
 	"time"
-	"unicode"
 
 	"xiaoya-ai/internal/gemini"
 )
@@ -106,11 +104,11 @@ func (c *Controller) toolEndConversation(args map[string]any) (string, gemini.To
 	}
 }
 
-// requestSessionEnd arms the end-of-session close shared by the
-// end_conversation tool and the local dismiss-command fallback:
-// the session closes when the current turn completes, or after
-// the failsafe delay. Returns true when this call newly armed the
-// close (a session exists and no close was already pending).
+// requestSessionEnd arms the end-of-session close for the
+// end_conversation tool: the session closes when the current
+// turn completes, or after the failsafe delay. Returns true when
+// this call newly armed the close (a session exists and no close
+// was already pending).
 func (c *Controller) requestSessionEnd() bool {
 	c.mu.Lock()
 	sess := c.session
@@ -126,39 +124,7 @@ func (c *Controller) requestSessionEnd() bool {
 	return true
 }
 
-// dismissPhrases are the exact utterances (after stripping spaces
-// and punctuation) that end the session via the local fallback.
-var dismissPhrases = map[string]bool{
-	"退下": true, "退下吧": true, "退下去": true, "你退下去": true,
-	"你退下吧": true, "下去": true, "下去吧": true, "没事了": true,
-	"你可以走了": true, "结束对话": true, "结束吧": true,
-}
 
-// matchDismissCommand reports whether a finalized user transcript
-// is a dismiss command ("退下" and friends). This is the
-// deterministic local fallback for end_conversation: the native
-// audio model occasionally answers "好的" without actually calling
-// the tool, and its tool path can trip a server-side close bug —
-// the transcript never lies, so an exact dismiss utterance ends
-// the session locally. Matching is deliberately tight (exact
-// phrase, or a short utterance ending in 退下/退下去） so ordinary
-// sentences merely mentioning the words never end a conversation.
-func matchDismissCommand(text string) bool {
-	t := strings.Map(func(r rune) rune {
-		if unicode.IsSpace(r) || unicode.IsPunct(r) {
-			return -1
-		}
-		return r
-	}, text)
-	if dismissPhrases[t] {
-		return true
-	}
-	if strings.Contains(t, "不要") || strings.Contains(t, "别退") {
-		return false
-	}
-	return len([]rune(t)) <= 6 &&
-		(strings.HasPrefix(t, "退下") || strings.HasSuffix(t, "退下去") || strings.HasSuffix(t, "退下"))
-}
 
 // endSessionFailsafe closes the session if the farewell turn does
 // not complete promptly. It only ever closes the exact session the
