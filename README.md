@@ -156,6 +156,7 @@
   - [x] 删除自研 `sherpa-onnx` KWS、`arecord` 裸采集与麦克风分时交接：turenproc 常驻唯一收音路径，「单刀双掷」落为路由策略
 - [ ] **Phase 4 — 工具调用与智能家居联动**
   - [x] 工具路由框架落地（`internal/app/tools.go` 注册表 + 分发），第一个工具 `end_conversation`：「退下」即主动结束会话
+  - [x] 混合决策架构：Live 只对话 + 一个 `delegate_to_agent` 转交工具，后台 3.8 Flash（`internal/decider`，标准 API、强制结构化决策）做全部工具决策并执行，搜索问答也走后台 grounding——Live 模型选择与搜索、工具可靠性脱钩（后台设置在 Gemini 配置页，可切回 direct 模式）
   - 通过 Gemini Function Calling / MCP 接入 Home Assistant、闹钟提醒与局域网设备控制
 - [ ] **Phase 5 — 多助手分流（小雅小雅 / 魔镜魔镜 / 贾维斯）**
   - 三唤醒词分流：本地命令层、Gemini 对话与数字管家、Muse 代理（Gadget SDK），设计见 [`docs/voice-assistants.md`](docs/voice-assistants.md)

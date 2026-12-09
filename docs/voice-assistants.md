@@ -95,6 +95,30 @@ xiaoya-ai 按**触发的唤醒词**分流到三个去向，互不干扰：
   后续工具（音乐控制、日历、委托 Muse、上电视）都按
   同一注册表加一行接入。
 
+### 混合决策架构（已落地，2026-12-08 晚）
+
+- 背景：原生音频 Live 模型工具调用弱且不稳（漏调 +
+  post-tool 音频生成的服务端 1007 关连接），而带搜索的
+  Live 模型（2.5）又比 3.8-live 弱——模型选择、搜索、
+  工具可靠性被绑死在一个模型上。
+- 分工：**Live 只管听说与闲聊**，只声明一个
+  `delegate_to_agent` 转交工具；**后台决策层**
+  （`internal/decider` + `internal/app/delegate.go`）用
+  3.8 Flash 走标准 API，拿用户原话 + 近几轮上下文 +
+  动作工具注册表做决定。决策调用强制
+  `toolConfig.mode=ANY`：必须返回「调用某动作工具 /
+  answer_question / no_action」之一，决定是结构化、
+  可记录、可离线测试的产物，不存在"口头答应不调用"。
+- 搜索问答同路：决策判为需实时信息时，后台再发一条
+  带 Google Search grounding 的生成请求，答案文本回
+  Live 朗读。Live 侧搜索可关，Live 可切 3.8-live。
+- 决策依据是**用户意图**而非字面词（decider 提示词明示：
+  讲故事/引用中提到动作词不等于命令）——这是对"本地
+  文字匹配兜底"的正路替代，本地匹配已被明确否决并删除。
+- 配置：`gemini.agent_mode`（delegate 默认 / direct 回退为
+  Live 直调动作工具）+ `gemini.agent_model`，后台
+  Gemini 配置页可改。每次委托与决策都记入转写。
+
 ## 5. 音乐服务（sodam-svc）
 
 - 第一阶段已完成：NUC Docker 无头服务（扫码登录、搜索、队列、
