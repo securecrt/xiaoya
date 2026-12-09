@@ -210,6 +210,7 @@ impl Shared {
 
 enum PlayerCmd {
     PlayTracks(Vec<TrackItem>, usize),
+    PlayIndex(usize),
     PlayModeTracks(Vec<TrackItem>, String, RecommendationSource),
     AppendModeTracks(RecommendedBatch, u64),
     ModeRefillFailed(u64),
@@ -263,6 +264,25 @@ impl Player {
                 self.queue.replace(tracks, index);
                 self.load_current();
                 self.heartbeat();
+            }
+            PlayerCmd::PlayIndex(index) => {
+                // Jump inside the live queue (a click on a queue row).
+                // Unlike PlayTracks this keeps everything about the
+                // current queue — above all a radio mode and its
+                // refill state — so an endless queue stays endless.
+                if index < self.queue.len() {
+                    self.starved = false;
+                    if index != self.queue.index() {
+                        let pos_ms =
+                            (self.engine.snapshot().position_seconds * 1000.0) as i64;
+                        self.note_departed(pos_ms);
+                        let tracks = self.queue_tracks.clone();
+                        self.queue.replace(tracks, index);
+                    }
+                    self.load_current();
+                    self.maybe_refill();
+                    self.heartbeat();
+                }
             }
             PlayerCmd::PlayModeTracks(tracks, mode_name, source) => {
                 self.failed.clear();
@@ -624,6 +644,11 @@ struct SeekRequest {
 }
 
 #[derive(Deserialize)]
+struct PlayIndexRequest {
+    index: usize,
+}
+
+#[derive(Deserialize)]
 struct PlayModeRequest {
     mode: Option<String>,
 }
@@ -946,6 +971,16 @@ fn handle_request(shared: &Arc<Shared>, mut req: tiny_http::Request) {
         ("POST", "/prev") => {
             let _ = shared.cmd_tx.send(PlayerCmd::Prev);
             json_response(200, serde_json::json!({"ok": true}))
+        }
+        ("POST", "/play_index") => {
+            let body = read_body(&mut req);
+            match serde_json::from_str::<PlayIndexRequest>(&body) {
+                Ok(p) => {
+                    let _ = shared.cmd_tx.send(PlayerCmd::PlayIndex(p.index));
+                    json_response(200, serde_json::json!({"ok": true}))
+                }
+                Err(err) => json_response(400, serde_json::json!({"error": format!("bad json: {err}")})),
+            }
         }
         ("POST", "/seek") => {
             let body = read_body(&mut req);
