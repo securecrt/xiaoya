@@ -62,10 +62,31 @@ type InlineBlob struct {
 }
 
 type Tool struct {
-	GoogleSearch *GoogleSearch `json:"googleSearch,omitempty"`
+	GoogleSearch         *GoogleSearch         `json:"googleSearch,omitempty"`
+	FunctionDeclarations []FunctionDeclaration `json:"functionDeclarations,omitempty"`
 }
 
 type GoogleSearch struct{}
+
+// FunctionDeclaration declares one callable tool in the setup
+// message. The model invokes it by sending a toolCall message; the
+// client answers with a toolResponse (see ToolResponseMessage).
+type FunctionDeclaration struct {
+	Name        string  `json:"name"`
+	Description string  `json:"description,omitempty"`
+	Parameters  *Schema `json:"parameters,omitempty"`
+}
+
+// Schema is the subset of JSON Schema the Live API accepts for
+// function parameters.
+type Schema struct {
+	Type        string             `json:"type"`
+	Description string             `json:"description,omitempty"`
+	Properties  map[string]*Schema `json:"properties,omitempty"`
+	Required    []string           `json:"required,omitempty"`
+	Enum        []string           `json:"enum,omitempty"`
+	Items       *Schema            `json:"items,omitempty"`
+}
 
 type SessionResumptionConfig struct {
 	Handle string `json:"handle,omitempty"`
@@ -89,6 +110,23 @@ type RealtimeInput struct {
 	AudioStreamEnd bool        `json:"audioStreamEnd,omitempty"`
 }
 
+// ToolResponseMessage answers a server toolCall. Every function
+// call must get exactly one response with the same id and name, or
+// the model's turn stalls.
+type ToolResponseMessage struct {
+	ToolResponse ToolResponse `json:"toolResponse"`
+}
+
+type ToolResponse struct {
+	FunctionResponses []FunctionResponse `json:"functionResponses"`
+}
+
+type FunctionResponse struct {
+	ID       string         `json:"id"`
+	Name     string         `json:"name"`
+	Response map[string]any `json:"response"`
+}
+
 // Server messages
 
 type ServerMessage struct {
@@ -96,6 +134,25 @@ type ServerMessage struct {
 	ServerContent           *ServerContent           `json:"serverContent,omitempty"`
 	SessionResumptionUpdate *SessionResumptionUpdate `json:"sessionResumptionUpdate,omitempty"`
 	GoAway                  *GoAway                  `json:"goAway,omitempty"`
+	ToolCall                *ToolCall                `json:"toolCall,omitempty"`
+	ToolCallCancellation    *ToolCallCancellation    `json:"toolCallCancellation,omitempty"`
+}
+
+// ToolCall carries the model's function invocations for this turn.
+type ToolCall struct {
+	FunctionCalls []FunctionCall `json:"functionCalls"`
+}
+
+type FunctionCall struct {
+	ID   string         `json:"id"`
+	Name string         `json:"name"`
+	Args map[string]any `json:"args"`
+}
+
+// ToolCallCancellation withdraws earlier function calls (e.g. the
+// user interrupted before the client answered).
+type ToolCallCancellation struct {
+	IDs []string `json:"ids"`
 }
 
 type ServerContent struct {
@@ -131,6 +188,7 @@ type SetupOptions struct {
 	GoogleSearch  bool
 	ThinkingLevel string
 	ResumeHandle  string
+	Functions     []FunctionDeclaration
 }
 
 // BuildSetupMessage creates the initial WebSocket setup message.
@@ -174,7 +232,10 @@ func BuildSetupMessage(opts SetupOptions) SetupMessage {
 		}
 	}
 	if opts.GoogleSearch {
-		setup.Tools = []Tool{{GoogleSearch: &GoogleSearch{}}}
+		setup.Tools = append(setup.Tools, Tool{GoogleSearch: &GoogleSearch{}})
+	}
+	if len(opts.Functions) > 0 {
+		setup.Tools = append(setup.Tools, Tool{FunctionDeclarations: opts.Functions})
 	}
 
 	return SetupMessage{Setup: setup}

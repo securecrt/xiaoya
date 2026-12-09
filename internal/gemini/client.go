@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -33,6 +34,7 @@ type ClientConfig struct {
 	GoogleSearch  bool
 	ThinkingLevel string
 	ResumeHandle  string
+	Functions     []FunctionDeclaration
 }
 
 type Callbacks struct {
@@ -44,6 +46,14 @@ type Callbacks struct {
 	OnSessionHandle   func(handle string)
 	OnGoAway          func(timeLeft string)
 	OnDisconnect      func(err error)
+	// OnToolCall executes one model function invocation and returns
+	// the response payload sent back to the model. It runs on the
+	// read loop, so it must return quickly; long work belongs in a
+	// goroutine started by the handler, with the response reporting
+	// that the work has begun. A nil callback (or a nil return)
+	// answers the call with an error payload so the model's turn
+	// never stalls waiting for a response.
+	OnToolCall func(id, name string, args map[string]any) map[string]any
 }
 
 type Session struct {
@@ -93,6 +103,7 @@ func Connect(ctx context.Context, cfg ClientConfig, cb Callbacks) (*Session, err
 		GoogleSearch:  cfg.GoogleSearch,
 		ThinkingLevel: cfg.ThinkingLevel,
 		ResumeHandle:  cfg.ResumeHandle,
+		Functions:     cfg.Functions,
 	})
 	if err := s.writeJSON(setupMsg); err != nil {
 		_ = conn.Close()
@@ -244,9 +255,39 @@ func (s *Session) readLoop() {
 				s.cb.OnGoAway(msg.GoAway.TimeLeft)
 			}
 		}
+		if msg.ToolCall != nil {
+			s.handleToolCall(msg.ToolCall)
+		}
+		if msg.ToolCallCancellation != nil {
+			log.Printf("gemini: tool call(s) cancelled by server: %v", msg.ToolCallCancellation.IDs)
+		}
 		if msg.ServerContent != nil {
 			s.handleServerContent(msg.ServerContent)
 		}
+	}
+}
+
+// handleToolCall dispatches every function call in the message to
+// the OnToolCall callback and sends one combined toolResponse.
+// Calls without a handler get an error payload — leaving a call
+// unanswered would stall the model's turn indefinitely.
+func (s *Session) handleToolCall(tc *ToolCall) {
+	responses := make([]FunctionResponse, 0, len(tc.FunctionCalls))
+	for _, fc := range tc.FunctionCalls {
+		var resp map[string]any
+		if s.cb.OnToolCall != nil {
+			resp = s.cb.OnToolCall(fc.ID, fc.Name, fc.Args)
+		}
+		if resp == nil {
+			resp = map[string]any{"error": "tool not handled: " + fc.Name}
+		}
+		responses = append(responses, FunctionResponse{ID: fc.ID, Name: fc.Name, Response: resp})
+	}
+	if len(responses) == 0 {
+		return
+	}
+	if err := s.writeJSON(ToolResponseMessage{ToolResponse: ToolResponse{FunctionResponses: responses}}); err != nil {
+		log.Printf("gemini: send toolResponse failed: %v", err)
 	}
 }
 
