@@ -1044,7 +1044,7 @@ function renderMusicQueue(queue, curIdx, state) {
 
 async function playQueueAt(idx) {
   if (!currentMusicQueue.length) return;
-  await postJSON('/api/music/play', {tracks: currentMusicQueue, index: idx});
+  await postJSON('/api/music/play_index', {index: idx});
   await refreshMusicStatus();
   setTimeout(refreshMusicStatus, 500);
 }

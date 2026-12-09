@@ -152,6 +152,10 @@ func (c *Client) Next(ctx context.Context) error {
 func (c *Client) Prev(ctx context.Context) error {
 	return c.doJSON(ctx, http.MethodPost, "/prev", nil, nil)
 }
+func (c *Client) PlayIndex(ctx context.Context, index int) error {
+	return c.doJSON(ctx, http.MethodPost, "/play_index", map[string]any{"index": index}, nil)
+}
+
 func (c *Client) Seek(ctx context.Context, positionSeconds float64) error {
 	return c.doJSON(ctx, http.MethodPost, "/seek", map[string]any{"position_seconds": positionSeconds}, nil)
 }
