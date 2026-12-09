@@ -196,7 +196,7 @@ func (m *Manager) Delete(idOrQuery string) (int, error) {
 	m.mu.Lock()
 	var kept []Task
 	removed := 0
-	if ql == "all" || q == "全部" || q == "所有" {
+	if ql == "all" {
 		removed = len(m.tasks)
 		kept = nil
 	} else {
@@ -433,11 +433,11 @@ func normalizeRepeat(r string) string {
 	switch r {
 	case "", "none", "once":
 		return ""
-	case "daily", "everyday", "每天":
+	case "daily", "everyday":
 		return "daily"
-	case "weekdays", "工作日":
+	case "weekdays":
 		return "weekdays"
-	case "weekends", "周末":
+	case "weekends":
 		return "weekends"
 	default:
 		return r

@@ -239,7 +239,7 @@ func (c *Controller) toolManageTask(args map[string]any) (string, gemini.ToolRes
 			Payload:      strArg(args, "payload"),
 			DelaySeconds: argInt(args, "delay_seconds", 0),
 			At:           strArg(args, "at"),
-			Repeat:       strArg(args, "repeat"),
+			Repeat:       normalizeTaskRepeatAlias(strArg(args, "repeat")),
 		}
 		t, err := c.taskMgr.Create(in)
 		if err != nil {
@@ -285,7 +285,7 @@ func (c *Controller) toolManageTask(args map[string]any) (string, gemini.ToolRes
 		if target == "" {
 			target = strArg(args, "title")
 		}
-		n, err := c.taskMgr.Delete(target)
+		n, err := c.taskMgr.Delete(normalizeTaskDeleteTarget(target))
 		if err != nil {
 			return "manage_task · 删除失败", gemini.ToolResult{Response: map[string]any{"error": err.Error()}}
 		}
@@ -346,4 +346,26 @@ func (c *Controller) toolManageTask(args map[string]any) (string, gemini.ToolRes
 func strArg(args map[string]any, key string) string {
 	v, _ := args[key].(string)
 	return strings.TrimSpace(v)
+}
+
+func normalizeTaskDeleteTarget(q string) string {
+	switch strings.TrimSpace(q) {
+	case "全部", "所有":
+		return "all"
+	default:
+		return q
+	}
+}
+
+func normalizeTaskRepeatAlias(r string) string {
+	switch strings.TrimSpace(r) {
+	case "每天":
+		return "daily"
+	case "工作日":
+		return "weekdays"
+	case "周末":
+		return "weekends"
+	default:
+		return r
+	}
 }
