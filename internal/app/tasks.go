@@ -26,14 +26,23 @@ const (
 	scheduledMusicMinPct   = 30
 	scheduledMusicMaxPct   = 70
 	scheduledMusicFadeDur  = 60 * time.Second
+	alarmFadeDur           = 30 * time.Second
 	volumeFadeStep         = time.Second
 )
 
-// boostTaskVolume temporarily raises hardware volume to at least taskMinVolumePct
-// (without persisting to config.json) so alarms and spoken reminders are clearly
-// audible even when the speaker was previously turned down.
-func (c *Controller) boostTaskVolume() {
-	target := volumePctToRaw(taskMinVolumePct)
+// boostTaskVolume temporarily raises hardware volume to at least
+// pct percent (a task's own configured volume, or taskMinVolumePct
+// when the task doesn't set one) without persisting to config.json,
+// so alarms and spoken reminders are clearly audible even when the
+// speaker was previously turned down.
+func (c *Controller) boostTaskVolume(pct int) {
+	if pct <= 0 {
+		pct = taskMinVolumePct
+	}
+	if pct > 100 {
+		pct = 100
+	}
+	target := volumePctToRaw(pct)
 	c.mu.Lock()
 	c.volFadeGen++ // a task boost overrides any in-flight fade-in
 	cur := c.volume
@@ -50,7 +59,7 @@ func (c *Controller) boostTaskVolume() {
 	if _, err := audio.SetMasterVolume(target); err != nil {
 		log.Printf("warn: task boost volume %d: %v", target, err)
 	}
-	log.Printf("task: temporarily raised volume %d%% -> %d%%", volumeRawToPct(cur), taskMinVolumePct)
+	log.Printf("task: temporarily raised volume %d%% -> %d%%", volumeRawToPct(cur), pct)
 	c.broadcastStatus()
 }
 
@@ -89,10 +98,10 @@ func (c *Controller) setVolumeRaw(raw int) {
 // fadeVolumeTo ramps the hardware volume up to targetPct over
 // dur. It yields to everything: any other volume change (buttons,
 // web, voice tool, task boost) bumps volFadeGen and the ramp
-// stops at its next step, and it also stops if the music player
-// is no longer running — a fade must never outlive its music or
-// fight the listener for the volume knob.
-func (c *Controller) fadeVolumeTo(targetPct int, dur time.Duration) {
+// stops at its next step, and it also stops when alive reports
+// the sound it belongs to is over — a fade must never outlive
+// its sound or fight the listener for the volume knob.
+func (c *Controller) fadeVolumeTo(targetPct int, dur time.Duration, alive func() bool) {
 	c.mu.Lock()
 	c.volFadeGen++
 	gen := c.volFadeGen
@@ -110,24 +119,60 @@ func (c *Controller) fadeVolumeTo(targetPct int, dur time.Duration) {
 		c.mu.Lock()
 		stale := c.volFadeGen != gen
 		c.mu.Unlock()
-		if stale || c.musicPlayer == nil || !c.musicPlayer.IsActive() {
+		if stale || (alive != nil && !alive()) {
 			return
 		}
 		c.setVolumeRaw(volumePctToRaw(startPct + (targetPct-startPct)*i/steps))
 	}
-	log.Printf("task: music fade-in complete at %d%%", targetPct)
+	log.Printf("task: volume fade-in complete at %d%%", targetPct)
 }
 
-// runScheduledMusic starts scheduled music the humane way: the
-// volume first drops to a gentle floor, playback starts quietly,
-// and the volume then ramps back up to the listener's normal
-// level over the next minute — wake-up music should build, not
-// blast. If playback fails to start, the volume goes straight
-// back to normal.
-func (c *Controller) runScheduledMusic(ctx context.Context, text string) error {
+func (c *Controller) musicAlive() bool {
+	return c.musicPlayer != nil && c.musicPlayer.IsActive()
+}
+
+// fadeFromPct resolves a task's ramp start percent (0 = default).
+func fadeFromPct(v int) int {
+	if v <= 0 {
+		return scheduledMusicStartPct
+	}
+	if v > 100 {
+		return 100
+	}
+	return v
+}
+
+// runScheduledMusic starts scheduled music the humane way. When
+// the task carries its own sound profile, that rules: the music
+// plays at the task's volume, ramping up to it from the task's
+// start percent when fade-in is checked. Without a profile, the
+// default applies: start quietly and ramp back up to the
+// listener's normal level (clamped) over the next minute —
+// wake-up music should build, not blast. If playback fails to
+// start, the volume goes straight back to normal.
+func (c *Controller) runScheduledMusic(ctx context.Context, text string, t tasks.Task) error {
 	c.mu.Lock()
 	normalPct := volumeRawToPct(c.volume)
 	c.mu.Unlock()
+	start := func() error {
+		if err := c.MusicPlayScheduled(ctx, text); err != nil {
+			c.setVolumeRaw(volumePctToRaw(normalPct))
+			return err
+		}
+		return nil
+	}
+	if t.Volume > 0 {
+		if t.FadeIn {
+			c.setVolumeRaw(volumePctToRaw(fadeFromPct(t.FadeFrom)))
+			if err := start(); err != nil {
+				return err
+			}
+			go c.fadeVolumeTo(t.Volume, scheduledMusicFadeDur, c.musicAlive)
+			return nil
+		}
+		c.setVolumeRaw(volumePctToRaw(t.Volume))
+		return start()
+	}
 	targetPct := normalPct
 	if targetPct < scheduledMusicMinPct {
 		targetPct = scheduledMusicMinPct
@@ -136,11 +181,10 @@ func (c *Controller) runScheduledMusic(ctx context.Context, text string) error {
 		targetPct = scheduledMusicMaxPct
 	}
 	c.setVolumeRaw(volumePctToRaw(scheduledMusicStartPct))
-	if err := c.MusicPlayScheduled(ctx, text); err != nil {
-		c.setVolumeRaw(volumePctToRaw(normalPct))
+	if err := start(); err != nil {
 		return err
 	}
-	go c.fadeVolumeTo(targetPct, scheduledMusicFadeDur)
+	go c.fadeVolumeTo(targetPct, scheduledMusicFadeDur, c.musicAlive)
 	return nil
 }
 
@@ -175,7 +219,7 @@ func (c *Controller) executeScheduledTask(t tasks.Task) error {
 
 	switch t.ActionType {
 	case tasks.ActionRing:
-		return c.runAlarmRing(t.Title, 60*time.Second)
+		return c.runAlarmRing(t.Title, 60*time.Second, t)
 
 	case tasks.ActionPlayMusic:
 		query := strings.TrimSpace(t.Payload)
@@ -184,7 +228,7 @@ func (c *Controller) executeScheduledTask(t tasks.Task) error {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
-		return c.runScheduledMusic(ctx, query)
+		return c.runScheduledMusic(ctx, query, t)
 
 	case tasks.ActionStopMusic:
 		// Silent sleep-timer stop: pause music without boosting volume or waking AI speech.
@@ -198,9 +242,9 @@ func (c *Controller) executeScheduledTask(t tasks.Task) error {
 			msg = t.Title
 		}
 		prompt := fmt.Sprintf("定时提醒时间到了，请用自然温暖的简短口语播报以下提醒内容（不要追问、不要开启新话题）：%s", msg)
-		if err := c.runOneShotTaskSpeech(prompt); err != nil {
+		if err := c.runOneShotTaskSpeech(prompt, t.Volume); err != nil {
 			log.Printf("task speak failed (%v), falling back to local ringtone", err)
-			return c.runAlarmRing(t.Title, 30*time.Second)
+			return c.runAlarmRing(t.Title, 30*time.Second, t)
 		}
 		return nil
 
@@ -209,10 +253,10 @@ func (c *Controller) executeScheduledTask(t tasks.Task) error {
 		if raw == "" {
 			raw = t.Title
 		}
-		return c.runAgentTask(raw)
+		return c.runAgentTask(raw, t.Volume)
 
 	default:
-		return c.runAlarmRing(t.Title, 30*time.Second)
+		return c.runAlarmRing(t.Title, 30*time.Second, t)
 	}
 }
 
@@ -230,10 +274,10 @@ func (c *Controller) waitForNoSession() {
 	}
 }
 
-func (c *Controller) runOneShotTaskSpeech(prompt string) error {
+func (c *Controller) runOneShotTaskSpeech(prompt string, volPct int) error {
 	c.StopAlarm()
 	c.waitForNoSession()
-	c.boostTaskVolume()
+	c.boostTaskVolume(volPct)
 	if err := c.SpeakText(prompt); err != nil {
 		c.restoreTaskVolume()
 		return err
@@ -250,7 +294,7 @@ func (c *Controller) runOneShotTaskSpeech(prompt string) error {
 // failsafe closed them, and the instruction died without a trace.
 // The decider must answer with a tool call, an answer, or an
 // explicit no_action, so the outcome is always known here.
-func (c *Controller) runAgentTask(instruction string) error {
+func (c *Controller) runAgentTask(instruction string, volPct int) error {
 	c.StopAlarm()
 	c.waitForNoSession()
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
@@ -258,10 +302,10 @@ func (c *Controller) runAgentTask(instruction string) error {
 	cancel()
 	outcome, failed := agentOutcomeText(res)
 	if failed {
-		_ = c.runOneShotTaskSpeech(fmt.Sprintf("定时任务执行失败，请用简短口语向主人致歉并说明这个任务没能完成：%s", instruction))
+		_ = c.runOneShotTaskSpeech(fmt.Sprintf("定时任务执行失败，请用简短口语向主人致歉并说明这个任务没能完成：%s", instruction), volPct)
 		return fmt.Errorf("agent task failed: %s", outcome)
 	}
-	return c.runOneShotTaskSpeech(fmt.Sprintf("定时任务已执行完毕，请用自然温暖的简短口语向主人播报这个结果（不要追问、不要开启新话题）：%s", outcome))
+	return c.runOneShotTaskSpeech(fmt.Sprintf("定时任务已执行完毕，请用自然温暖的简短口语向主人播报这个结果（不要追问、不要开启新话题）：%s", outcome), volPct)
 }
 
 // agentOutcomeText flattens a decision result into one speakable
@@ -310,9 +354,22 @@ func agentOutcomeText(res gemini.ToolResult) (string, bool) {
 	return "已执行。", false
 }
 
-func (c *Controller) runAlarmRing(title string, maxDur time.Duration) error {
+func (c *Controller) runAlarmRing(title string, maxDur time.Duration, t tasks.Task) error {
 	c.StopAlarm()
-	c.boostTaskVolume()
+	fadeRing := t.FadeIn && t.Volume > 0
+	if fadeRing {
+		// Gentle alarm: start at the task's ramp floor (recording
+		// the pre-alarm volume for the usual restore) and climb.
+		c.mu.Lock()
+		c.volFadeGen++
+		if c.taskRestoreVol < 0 {
+			c.taskRestoreVol = c.volume
+		}
+		c.mu.Unlock()
+		c.setVolumeRaw(volumePctToRaw(fadeFromPct(t.FadeFrom)))
+	} else {
+		c.boostTaskVolume(t.Volume)
+	}
 	// Pause any playing music so the alarm is heard clearly.
 	if c.pauseMusicPlayback() {
 		c.mu.Lock()
@@ -330,6 +387,13 @@ func (c *Controller) runAlarmRing(title string, maxDur time.Duration) error {
 	c.mu.Unlock()
 	c.syncLEDState()
 	c.broadcastStatus()
+	if fadeRing {
+		go c.fadeVolumeTo(t.Volume, alarmFadeDur, func() bool {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			return c.alarming && c.alarmGen == myGen
+		})
+	}
 
 	defer func() {
 		cancel()
@@ -400,6 +464,7 @@ func (c *Controller) toolManageTask(args map[string]any) (string, gemini.ToolRes
 
 	switch action {
 	case "create":
+		fadeIn, _ := args["fade_in"].(bool)
 		in := tasks.CreateInput{
 			Title:        strArg(args, "title"),
 			ActionType:   strArg(args, "action_type"),
@@ -407,6 +472,9 @@ func (c *Controller) toolManageTask(args map[string]any) (string, gemini.ToolRes
 			DelaySeconds: argInt(args, "delay_seconds", 0),
 			At:           strArg(args, "at"),
 			Repeat:       normalizeTaskRepeatAlias(strArg(args, "repeat")),
+			Volume:       argInt(args, "volume", 0),
+			FadeIn:       fadeIn,
+			FadeFrom:     argInt(args, "fade_from", 0),
 		}
 		t, err := c.taskMgr.Create(in)
 		if err != nil {

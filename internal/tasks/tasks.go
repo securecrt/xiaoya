@@ -34,6 +34,9 @@ type Task struct {
 	FireAt     time.Time `json:"fire_at"`
 	TimeOfDay  string    `json:"time_of_day,omitempty"` // "HH:MM" in local time for DST-safe repeats
 	Repeat     string    `json:"repeat,omitempty"`      // "" | daily | weekdays | weekends | mon,wed,fri
+	Volume     int       `json:"volume,omitempty"`      // target volume percent 1..100; 0 = default per action
+	FadeIn     bool      `json:"fade_in,omitempty"`     // ramp the volume up to Volume instead of jumping to it
+	FadeFrom   int       `json:"fade_from,omitempty"`   // ramp start percent; 0 = default 10
 	Enabled    bool      `json:"enabled"`
 	CreatedAt  time.Time `json:"created_at"`
 	LastRunAt  time.Time `json:"last_run_at,omitempty"`
@@ -50,6 +53,9 @@ type CreateInput struct {
 	DelaySeconds int    `json:"delay_seconds"`
 	At           string `json:"at"`     // "YYYY-MM-DD HH:MM", "YYYY-MM-DD HH:MM:SS", "HH:MM", or RFC3339
 	Repeat       string `json:"repeat"` // "" | daily | weekdays | weekends | mon,tue,...
+	Volume       int    `json:"volume"`
+	FadeIn       bool   `json:"fade_in"`
+	FadeFrom     int    `json:"fade_from"`
 }
 
 type Manager struct {
@@ -167,6 +173,15 @@ func (m *Manager) Create(in CreateInput) (Task, error) {
 		return Task{}, fmt.Errorf("tasks: must specify delay_seconds or at")
 	}
 
+	clampPct := func(v int) int {
+		if v < 0 {
+			return 0
+		}
+		if v > 100 {
+			return 100
+		}
+		return v
+	}
 	t := Task{
 		ID:         newID(),
 		Title:      title,
@@ -175,6 +190,9 @@ func (m *Manager) Create(in CreateInput) (Task, error) {
 		FireAt:     fireAt,
 		TimeOfDay:  tod,
 		Repeat:     repeat,
+		Volume:     clampPct(in.Volume),
+		FadeIn:     in.FadeIn,
+		FadeFrom:   clampPct(in.FadeFrom),
 		Enabled:    true,
 		CreatedAt:  now,
 	}

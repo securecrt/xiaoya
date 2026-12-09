@@ -518,6 +518,17 @@
         </div>
         <label>内容 / 歌名 / 听歌模式 / AI 指令 (Payload)</label>
         <input id="taskPayload" type="text" placeholder="提醒内容、点播歌名或要让小雅执行的指令" />
+        <div class="row2">
+          <div>
+            <label>任务音量 <span id="taskVolVal" style="color:#7ce8ff">默认</span></label>
+            <input id="taskVolume" type="range" min="0" max="100" value="0" style="width:100%" oninput="document.getElementById('taskVolVal').textContent = this.value == 0 ? '默认' : this.value + '%'" />
+          </div>
+          <div>
+            <label>爬坡起始 <span id="taskFadeFromVal" style="color:#7ce8ff">10%</span></label>
+            <input id="taskFadeFrom" type="range" min="0" max="90" value="10" style="width:100%" oninput="document.getElementById('taskFadeFromVal').textContent = this.value + '%'" />
+          </div>
+        </div>
+        <label style="display:flex;align-items:center;gap:8px;margin-top:2px;font-weight:400;"><input id="taskFadeIn" type="checkbox" style="width:auto;" /> 音量爬坡（从低到高渐入，不一下子跳到任务音量）</label>
         <div class="btn-row" style="margin-top:10px;">
           <button class="primary" type="submit">创建任务</button>
           <button type="button" onclick="refreshTasks()">刷新列表</button>
@@ -892,6 +903,7 @@ function renderTasks(list) {
     const fire = t.fire_at ? new Date(t.fire_at).toLocaleString('zh-CN', {hour12:false}) : '--';
     const rep = t.repeat ? ` · ${t.repeat}` : '';
     const st = t.last_status ? ` · 上次:${t.last_status}` : '';
+    const snd = t.volume ? ` · 音量:${t.volume}%${t.fade_in ? `(爬坡从${t.fade_from || 10}%)` : ''}` : '';
     return `
       <div class="kv" style="flex-direction:column;align-items:stretch;gap:6px;padding:10px 0;">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
@@ -903,7 +915,7 @@ function renderTasks(list) {
           </div>
         </div>
         <div style="font-size:0.78rem;color:var(--muted);">
-          下次触发: ${fire}${rep}${st}${t.payload && t.payload !== t.title ? ' · ' + t.payload : ''}
+          下次触发: ${fire}${rep}${st}${snd}${t.payload && t.payload !== t.title ? ' · ' + t.payload : ''}
         </div>
       </div>`;
   }).join('');
@@ -934,7 +946,10 @@ async function createTask(e) {
     repeat: document.getElementById('taskRepeat').value,
     at: document.getElementById('taskAt').value.trim(),
     delay_seconds: parseInt(document.getElementById('taskDelay').value, 10) || 0,
-    payload: document.getElementById('taskPayload').value.trim()
+    payload: document.getElementById('taskPayload').value.trim(),
+    volume: parseInt(document.getElementById('taskVolume').value, 10) || 0,
+    fade_in: document.getElementById('taskFadeIn').checked,
+    fade_from: parseInt(document.getElementById('taskFadeFrom').value, 10) || 0
   };
   await postJSON('/api/tasks', payload);
   document.getElementById('taskTitle').value = '';
