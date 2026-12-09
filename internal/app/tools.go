@@ -12,6 +12,7 @@ import (
 	"xiaoya-ai/internal/gemini"
 	"xiaoya-ai/internal/search"
 	"xiaoya-ai/internal/stockquote"
+	"xiaoya-ai/internal/unitconv"
 	"xiaoya-ai/internal/weather"
 )
 
@@ -157,6 +158,25 @@ func (c *Controller) actionTools() []toolDef {
 				},
 			},
 			run: c.toolGetStockQuote,
+		},
+		{
+			decl: gemini.FunctionDeclaration{
+				Name: "convert_units",
+				Description: "精确换算单位：重量、体积、长度、面积、速度、气压、温度，英制与公制、中国常用单位（斤、两）互换。本工具本地精确计算。\n" +
+					"【何时必须调用】当用户问任何单位换算时必须调用，禁止心算——尤其盎司、液盎司、华氏度、psi、平方英尺这类最容易搞错的。\n" +
+					"【何时不要调用】用户只是提到带单位的数值但不需要换算（如复述胎压数值、聊食谱用量）时不要调用。\n" +
+					"【调用方式】value 填数值，from_unit、to_unit 填单位（用户说的原样即可：oz、盎司、fl oz、液盎司、华氏度、摄氏度、psi、bar、平方米、平方英尺、斤、磅、英里、公里都认识）。注意 oz 是重量盎司，fl oz / 液盎司才是液体体积，不要填混。",
+				Parameters: &gemini.Schema{
+					Type: "OBJECT",
+					Properties: map[string]*gemini.Schema{
+						"value":     {Type: "NUMBER", Description: "要换算的数值"},
+						"from_unit": {Type: "STRING", Description: "原单位，如 oz、华氏度、psi"},
+						"to_unit":   {Type: "STRING", Description: "目标单位，如 g、摄氏度、bar"},
+					},
+					Required: []string{"value", "from_unit", "to_unit"},
+				},
+			},
+			run: c.toolConvertUnits,
 		},
 		{
 			decl: gemini.FunctionDeclaration{
@@ -593,6 +613,26 @@ func (c *Controller) toolGetStockQuote(args map[string]any) (string, gemini.Tool
 	}
 	return label, gemini.ToolResult{Response: map[string]any{
 		"quote":   q,
+		"summary": summary,
+	}}
+}
+
+func (c *Controller) toolConvertUnits(args map[string]any) (string, gemini.ToolResult) {
+	value := 1.0
+	if v, ok := args["value"].(float64); ok {
+		value = v
+	}
+	from, _ := args["from_unit"].(string)
+	to, _ := args["to_unit"].(string)
+	result, err := unitconv.Convert(value, from, to)
+	if err != nil {
+		return "convert_units · 换算失败", gemini.ToolResult{Response: map[string]any{
+			"error": err.Error() + "。请向用户说明并请他确认单位。",
+		}}
+	}
+	summary := fmt.Sprintf("%s %s ≈ %s %s", unitconv.Format(value), strings.TrimSpace(from), unitconv.Format(result), strings.TrimSpace(to))
+	return "convert_units · " + summary, gemini.ToolResult{Response: map[string]any{
+		"result":  result,
 		"summary": summary,
 	}}
 }
