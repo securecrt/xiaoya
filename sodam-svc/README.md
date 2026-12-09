@@ -30,6 +30,14 @@
 - 取流是上游的「先下载解密到本地文件、再解码播放」模式，缓存落在
   `/data/cache`（Docker 卷），上限见 `config.json` 的
   `audio_cache_limit_mb`（默认 10 GiB，NUC 上无所谓，可调小）。
+- **模式电台是无尽队列**（对齐官方客户端的 autoLoadMore）：模式启动
+  时只取第一批（约 6 首），播放器保留推荐来源（RecommendationSource）
+  与已播历史；当前曲目身后只剩 ≤2 首时（即第一批的第 4 首），后台
+  用 `recommended_append` 带已播历史（当前曲目打头、倒序、封顶 30 条）
+  抓下一批，去重后追加，并把新歌整批预下载进缓存——切过去是本地
+  文件，无感衔接。队列见底而续批在途时状态停在 loading、落地自动
+  接播；服务端确实没有新歌时才真正结束。搜索与普通队列无此行为，
+  播完即停。离开模式（点播新队列 / 搜索 / 停止）会作废在途的续批。
 - 扫码登录是纯 HTTP 流程：服务生成二维码 → 手机上的汽水音乐 App
   扫码确认 → 服务自己按 6 秒间隔轮询（上游实测：3 秒轮询会触发
   限流 `error_code=7`、丢确认握手）→ Cookie 落盘到
@@ -81,10 +89,15 @@ SODAM_CONFIG_PATH=./data/config.json SODAM_CACHE_DIR=./data/cache ./target/relea
 | `POST /login/qr` | 开始扫码登录，返回 `{qr_image, scan_url, expire_time}` |
 | `GET /login/status` | 登录进度 `{phase, message, need_second_verify, logged_in}`，phase ∈ none/waiting/scanned/success/expired/failed |
 | `GET /search?q=` | 搜索歌曲，返回 `{tracks:[{id,title,artist,album,cover,duration_seconds,vip}]}` |
+| `GET /modes` | 听歌模式列表 `{modes:[{text,...}]}`（熟悉 / 新鲜 / 专注 / 助眠等） |
+| `POST /play_mode` | `{mode:"熟悉模式"}` 按模式开电台（空 mode 或「个性推荐」= 每日推荐），返回 `{ok, mode, count}`；队列会自动续批，见「原理要点」 |
+| `GET /lyrics?id=` | 歌词行数组（id 可省略，默认当前曲目） |
 | `POST /play` | `{tracks:[...], index:n}` 按给定队列播放，或 `{query:"..."}` 搜第一组结果播放 |
+| `POST /play_index` | `{index:n}` 在当前队列内跳播（点队列行用这个，不要用 `/play` 重提整表——那会切断电台模式与续批状态） |
 | `POST /pause` `/resume` `/toggle` `/stop` `/next` `/prev` | 播放控制（stop 清当前曲目、保留队列） |
+| `POST /seek` | `{position_seconds: n}` 跳转到当前曲目内的指定位置 |
 | `POST /volume` | `{value: 0.0~1.0}` 服务端音量（音箱端另有总音量） |
-| `GET /status` | `{state, track, position_seconds, duration_seconds, volume, quality, preview, queue_index, queue_len, error}` |
+| `GET /status` | `{state, track, position_seconds, duration_seconds, volume, quality, preview, queue_index, queue_len, queue, mode_name, error}`（`queue` 为完整队列，`mode_name` 为当前电台模式名、非模式播放时为空） |
 | `GET /stream.pcm` | 实时 PCM 流：48 kHz、立体声、L16 小端，HTTP chunked；暂停/空闲时为静音 |
 
 服务无鉴权，**只应部署在可信局域网内**，不要把端口暴露到公网。
@@ -115,14 +128,15 @@ SODAM_CONFIG_PATH=./data/config.json SODAM_CACHE_DIR=./data/cache ./target/relea
 - 本项目为非官方第三方改造，与汽水音乐官方无关；账号与曲库
   均来自官方服务，请遵守其服务条款。
 
-## 与音箱端的衔接（第二阶段）
+## 与音箱端的衔接
 
-xiaoya-ai 将增加：音乐客户端（调上面的 API + 拉 `/stream.pcm`
-播放）、网页后台的音乐页（登录二维码、正在播放）、Gemini 音乐
-工具（点歌/暂停/停止/下一首），以及对话与音乐之间的仲裁
-（唤醒时自动暂停、对话结束恢复）。 turen 在音乐播放期间继续
-守麦克风（其 AEC 回采的是功放输出，与音源在 NUC 解码不冲突），
-所以播放中语音暂停/停止不受影响。
+已全部落地：xiaoya-ai 内置音乐客户端（调上面的 API + 拉
+`/stream.pcm` 播放）、网页后台音乐页（扫码登录、封面/进度/同步
+歌词、模式直选、队列点歌）、语音工具 `control_music`（点歌/暂停/
+继续/切歌/停止/模式切换），以及对话与音乐之间的仲裁（唤醒时自动
+暂停、对话结束恢复）。 turen 在音乐播放期间继续守麦克风（其 AEC
+回采的是功放输出，与音源在 NUC 解码不冲突），所以播放中语音
+暂停/停止不受影响。
 
 ## 许可
 

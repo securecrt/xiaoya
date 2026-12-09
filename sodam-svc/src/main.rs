@@ -9,10 +9,15 @@
 //!                       Soda servers itself, at the rate-limit-safe
 //!                       cadence the upstream probes established)
 //!   GET  /search?q=     search tracks
+//!   GET  /modes         listening modes (scene radios)
+//!   POST /play_mode     {mode:"..."} start a mode radio (auto-refills)
+//!   GET  /lyrics?id=    lyric lines (default: current track)
 //!   POST /play          {tracks:[...], index:n} or {query:"..."}
+//!   POST /play_index    {index:n} jump inside the live queue
 //!   POST /pause /resume /toggle /stop /next /prev
+//!   POST /seek          {position_seconds:n}
 //!   POST /volume        {value: 0.0..=1.0}
-//!   GET  /status        playback snapshot + queue info
+//!   GET  /status        playback snapshot + queue + mode name
 //!   GET  /stream.pcm    live PCM tap: 48 kHz stereo L16, chunked
 //!
 //! The speaker (xiaoya-ai) is the only intended client; the service
