@@ -155,6 +155,38 @@ func (c *Controller) MusicModes(ctx context.Context) ([]music.SceneMode, error) 
 	return c.musicClient.Modes(ctx)
 }
 
+// musicModeNames returns the current mode names for the decider
+// prompt, cached briefly: the catalog lives on the service and
+// changes rarely, and the decider can only route a scene request
+// ("我在洗澡") to a mode it knows exists. A failed refresh falls
+// back to the last good list.
+func (c *Controller) musicModeNames(ctx context.Context) []string {
+	c.mu.Lock()
+	if len(c.musicModesCache) > 0 && time.Since(c.musicModesCacheAt) < 10*time.Minute {
+		names := c.musicModesCache
+		c.mu.Unlock()
+		return names
+	}
+	c.mu.Unlock()
+	modes, err := c.musicClient.Modes(ctx)
+	if err != nil || len(modes) == 0 {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return c.musicModesCache
+	}
+	names := make([]string, 0, len(modes))
+	for _, m := range modes {
+		if m.Text != "" {
+			names = append(names, m.Text)
+		}
+	}
+	c.mu.Lock()
+	c.musicModesCache = names
+	c.musicModesCacheAt = time.Now()
+	c.mu.Unlock()
+	return names
+}
+
 func (c *Controller) MusicPlayMode(ctx context.Context, mode string) (string, int, error) {
 	if !c.musicClient.Configured() {
 		return "", 0, fmt.Errorf("未配置音乐服务地址")

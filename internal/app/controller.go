@@ -120,6 +120,8 @@ type Controller struct {
 	activePersonaPrompt string             // runtime persona override (reset on session end / boot)
 	musicPausedByConv   bool               // music was paused on wake/StartConversation; resume on StopConversation
 	musicQueueGen       uint64             // queue generation the local stream player belongs to (claimed by the play action on sodam-svc)
+	musicModesCache     []string           // mode names for the decider prompt; the catalog lives on sodam-svc
+	musicModesCacheAt   time.Time          // when musicModesCache was fetched
 	alarming            bool               // local alarm ringtone currently sounding
 	alarmTitle          string             // title of currently sounding alarm
 	alarmCancel         context.CancelFunc // cancels active ringtone loop

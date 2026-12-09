@@ -152,6 +152,11 @@ func (c *Controller) toolDelegate(args map[string]any) (string, gemini.ToolResul
 	if !googleSearch {
 		prompt += "\n当前未启用 Google 内置搜索：请不要将 needs_search 设为 true；查天气请调用 get_weather，需要联网查实时信息、新闻或网页资料请调用 web_search，其余一般常识问答直接把简短、口语化、适合朗读的答案写进 answer。"
 	}
+	if c.musicClient.Configured() {
+		if names := c.musicModeNames(ctx); len(names) > 0 {
+			prompt += "\n当前汽水音乐可用的听歌模式：" + strings.Join(names, "、") + "。用户陈述的活动或场景若与其中某个模式对应，必须用 control_music 的 play_mode 选该模式，不要把场景词当作 query 搜索。"
+		}
+	}
 	dec, err := client.Decide(ctx, prompt, c.deciderHistory(), userText, c.actionDeclarations())
 	if err != nil {
 		log.Printf("delegate: decide failed: %v", err)

@@ -164,8 +164,8 @@ func (c *Controller) actionTools() []toolDef {
 					"【何时必须调用】当用户要求放歌、听音乐、点播指定歌曲或歌手、开启或切换某种听歌模式（如专注、助眠、摸鱼、深夜EMO、DJ、个性推荐等）、查询支持哪些听歌模式，或要求暂停、继续、停止、下一首、上一首时必须调用。\n" +
 					"【何时不要调用】用户只是在聊天中提到歌名或歌手，并没有要求播放或控制音乐时不要调用。\n" +
 					"【调用方式】在 action 中填写动作：\n" +
-					"- play：当用户只说了“播放音乐/放首歌/听歌”而没有指定具体歌名或歌手时，不要填 query（留空即可，音箱会自动播放每日刷新的个性推荐电台）；当用户指定了歌名、歌手或风格时填进 query；若明确要求只播这一首、播完自动停止则将 single 设为 true，否则默认 false 连续播放；\n" +
-					"- play_mode：当用户刻意要求切换或开启某种听歌模式/场景电台时调用，把模式名称写进 mode；\n" +
+					"- play：当用户只说了“播放音乐/放首歌/听歌”而没有指定具体歌名或歌手时，不要填 query（留空即可，音箱会自动播放每日刷新的个性推荐电台）；当用户指定了具体歌名、歌手或曲风点播（如“放点周杰伦的歌”）时填进 query；若明确要求只播这一首、播完自动停止则将 single 设为 true，否则默认 false 连续播放；\n" +
+					"- play_mode：开启或切换听歌模式/场景电台，把模式名称写进 mode。用户不需要说出“模式”二字——当用户陈述自己正在做的事或所处场景（洗澡、跑步、开车、做饭、学习、睡前、通勤等），且可用模式中存在同名或对应的模式时，这就是在选模式，必须用 play_mode，绝不能把场景词（如“洗澡”）当作 query 去搜索同名歌曲；\n" +
 					"- modes：查询当前支持哪些听歌模式；\n" +
 					"- pause / resume / stop / next / prev：暂停、继续、停止、下一首、上一首。",
 				Parameters: &gemini.Schema{
@@ -173,7 +173,7 @@ func (c *Controller) actionTools() []toolDef {
 					Properties: map[string]*gemini.Schema{
 						"action": {Type: "STRING", Description: "音乐控制动作：play、play_mode、modes、pause、resume、stop、next、prev"},
 						"query":  {Type: "STRING", Description: "仅当用户指定了具体歌名、歌手或风格时填写；笼统说“播放音乐/放首歌”请留空"},
-						"mode":   {Type: "STRING", Description: "当 action=play_mode 时要开启的听歌模式名称（如 专注模式、助眠模式、深夜EMO、个性推荐）"},
+						"mode":   {Type: "STRING", Description: "当 action=play_mode 时要开启的听歌模式名称，以系统提示中给出的当前可用模式为准（如 专注模式、助眠模式、深夜EMO、个性推荐）"},
 						"single": {Type: "BOOLEAN", Description: "仅在 action=play 且指定了歌曲时生效：明确只要这一首播完自动停止则设为 true；默认 false 连续播放"},
 					},
 					Required: []string{"action"},
