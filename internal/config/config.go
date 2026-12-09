@@ -38,6 +38,8 @@ type GeminiConfig struct {
 	AgentMode string `json:"agent_mode"`
 	// AgentModel is the backend decision model (standard API).
 	AgentModel string `json:"agent_model"`
+	// SearchURL is an optional SearXNG instance URL (e.g. http://10.0.0.208:8080).
+	SearchURL string `json:"search_url"`
 }
 
 type AudioConfig struct {
@@ -118,9 +120,11 @@ func BuiltInPresets() []Preset {
 	}
 }
 
-// AvailableVoices returns the 30 curated Gemini 3.8 Live studio voices.
+// AvailableVoices returns the native Chinese voices plus the 30 curated
+// Gemini 3.8 Live studio voices.
 func AvailableVoices() []string {
 	return []string{
+		"zh-cn-techagent-1", "zh-cn-concierge-1",
 		"Aoede", "Puck", "Charon", "Kore", "Fenrir", "Zephyr", "Leda", "Orus",
 		"Callirrhoe", "Autonoe", "Enceladus", "Iapetus", "Umbriel", "Algieba",
 		"Despina", "Erinome", "Algenib", "Rasalgethi", "Laomedeia", "Achernar",
@@ -143,7 +147,7 @@ func DefaultConfig() Config {
 			ThinkingLevel:         "low",
 			SessionIdleTimeoutSec: 120,
 			AgentMode:             "delegate",
-			AgentModel:            "gemini-flash-latest",
+			AgentModel:            "gemini-3-flash-preview",
 		},
 		Audio: AudioConfig{
 			Volume:          160,

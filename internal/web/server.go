@@ -133,6 +133,7 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		c.Gemini.SessionIdleTimeoutSec = incoming.Gemini.SessionIdleTimeoutSec
 		c.Gemini.AgentMode = incoming.Gemini.AgentMode
 		c.Gemini.AgentModel = incoming.Gemini.AgentModel
+		c.Gemini.SearchURL = strings.TrimSpace(incoming.Gemini.SearchURL)
 
 		c.Audio = incoming.Audio
 		c.LED = incoming.LED

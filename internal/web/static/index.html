@@ -162,8 +162,8 @@
         <div class="kv" style="margin-top:8px;"><span>扬声器播报电平</span><span id="spkPct">0%</span></div>
         <div class="meter-bar"><div id="spkFill" class="meter-fill" style="background:linear-gradient(90deg,#10d876,#38bdf8)"></div></div>
       </div>
-      <label>硬件主音量 (amixer Master: <span id="volVal">160</span> / 255)</label>
-      <input id="volSlider" type="range" min="0" max="255" value="160" oninput="onVolSlide(this.value)" onchange="sendVol(this.value)" style="width:100%" />
+      <label>硬件主音量 (amixer Master: <span id="volVal">170</span> / 120~220)</label>
+      <input id="volSlider" type="range" min="120" max="220" value="170" onpointerdown="volDragging=true" onpointerup="volDragging=false" onpointercancel="volDragging=false" onblur="volDragging=false" oninput="onVolSlide(this.value)" onchange="volDragging=false;sendVol(this.value)" style="width:100%" />
     </div>
 
     <!-- Live Transcript & Text Speak -->
@@ -185,8 +185,6 @@
     <!-- Gemini Configuration -->
     <div class="card">
       <h2>Gemini Live 配置</h2>
-      <label>人设预设</label>
-      <div id="presetList" class="presets"></div>
 
       <label>Gemini API Key <small id="keyHint" style="color:#7ce8ff"></small></label>
       <input id="apiKey" type="password" placeholder="AIza... (留空或保持掩码则不修改)" />
@@ -218,8 +216,9 @@
         </div>
       </div>
 
-      <label>系统提示词 (人设)</label>
+      <label>系统提示词 (默认人设：小雅管家)</label>
       <textarea id="systemPrompt"></textarea>
+      <div class="hint" style="margin-top:-6px;margin-bottom:10px;font-size:12px;color:var(--muted)">每次开机与新唤醒固定以此默认人设启动；对话中如需临时切换角色，可直接语音路由切换（如“切换成英语外教 / 故事姐姐 / 切换回小雅”）。</div>
 
       <div class="row2">
         <div>
@@ -247,8 +246,18 @@
         <input id="agentDelegate" type="checkbox" />
       </div>
       <div style="margin-top:8px;">
-        <label>后台决策模型 (标准 API)</label>
-        <input id="agentModel" type="text" placeholder="gemini-flash-latest" />
+        <label>后台决策模型 (标准 API，默认 gemini-3-flash-preview)</label>
+        <input id="agentModel" type="text" list="agentModelList" placeholder="gemini-3-flash-preview" />
+        <datalist id="agentModelList">
+          <option value="gemini-3-flash-preview">gemini-3-flash-preview (推荐 ~0.9s)</option>
+          <option value="gemini-flash-lite-latest">gemini-flash-lite-latest (~0.7s)</option>
+          <option value="gemini-flash-latest">gemini-flash-latest</option>
+          <option value="gemini-3.6-flash">gemini-3.6-flash</option>
+        </datalist>
+      </div>
+      <div style="margin-top:8px;">
+        <label>联网搜索服务 (SearXNG 地址，留空则用内置兜底)</label>
+        <input id="searchUrl" type="text" placeholder="http://10.0.0.208:8080" />
       </div>
     </div>
 
@@ -359,6 +368,7 @@ const STATE_MAP = {
 
 let currentSnap = null;
 let formLoaded = false;
+let volDragging = false;
 
 function toast(msg, isErr = false) {
   const el = document.getElementById('toast');
@@ -409,7 +419,7 @@ function sendSpeak(e) {
 function applySnapshot(s) {
   currentSnap = s;
   updateStateUI(s.state, s.gemini_connected, s.muted, s.bluetooth_active, s.last_error);
-  if (document.activeElement !== document.getElementById('volSlider')) {
+  if (!volDragging) {
     document.getElementById('volSlider').value = s.volume;
     document.getElementById('volVal').textContent = s.volume;
   }
@@ -517,23 +527,6 @@ function populateForm(s) {
   const voiceSel = document.getElementById('voice');
   voiceSel.innerHTML = (s.voices || []).map(v => `<option value="${v}">${v}</option>`).join('');
 
-  const pList = document.getElementById('presetList');
-  pList.innerHTML = '';
-  (s.presets || []).forEach(p => {
-    const pill = document.createElement('span');
-    pill.className = 'preset-pill' + (s.config.gemini.preset_id === p.id ? ' selected' : '');
-    pill.textContent = p.name;
-    pill.title = p.description;
-    pill.onclick = () => {
-      document.querySelectorAll('.preset-pill').forEach(el => el.classList.remove('selected'));
-      pill.classList.add('selected');
-      document.getElementById('systemPrompt').value = p.system_prompt;
-      document.getElementById('voice').value = p.voice;
-      currentSnap.config.gemini.preset_id = p.id;
-    };
-    pList.appendChild(pill);
-  });
-
   const g = s.config.gemini;
   document.getElementById('keyHint').textContent = g.api_key ? `(已配置: ${g.api_key})` : '(未配置)';
   document.getElementById('apiKey').value = '';
@@ -546,7 +539,8 @@ function populateForm(s) {
   document.getElementById('thinkingLevel').value = g.thinking_level || 'low';
   document.getElementById('googleSearch').checked = !!g.google_search;
   document.getElementById('agentDelegate').checked = g.agent_mode !== 'direct';
-  document.getElementById('agentModel').value = g.agent_model || 'gemini-flash-latest';
+  document.getElementById('agentModel').value = g.agent_model || 'gemini-3-flash-preview';
+  document.getElementById('searchUrl').value = g.search_url || '';
 
   const a = s.config.audio;
   document.getElementById('chimeEnabled').checked = !!a.chime_enabled;
@@ -583,6 +577,7 @@ async function saveConfig() {
       google_search: document.getElementById('googleSearch').checked,
       agent_mode: document.getElementById('agentDelegate').checked ? 'delegate' : 'direct',
       agent_model: document.getElementById('agentModel').value.trim(),
+      search_url: document.getElementById('searchUrl').value.trim(),
       thinking_level: document.getElementById('thinkingLevel').value,
       session_idle_timeout_sec: parseInt(document.getElementById('idleTimeout').value, 10) || 120
     },
