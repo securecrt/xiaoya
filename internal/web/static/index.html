@@ -238,8 +238,17 @@
       </div>
 
       <div class="switch-row">
-        <span>启用 Google Search 实时联网搜索 <small style="color:var(--muted)">(注: 3.8-live 免费层不含搜索配额，2.5-native-audio 支持)</small></span>
+        <span>启用 Google Search 实时联网搜索 <small style="color:var(--muted)">(Live 会话内搜索；委托模式下搜索由后台模型完成，Live 侧可关)</small></span>
         <input id="googleSearch" type="checkbox" />
+      </div>
+
+      <div class="switch-row">
+        <span>后台委托决策 <small style="color:var(--muted)">(Live 只负责对话，工具决策与搜索交给后台模型；关掉则 Live 模型自己调用工具)</small></span>
+        <input id="agentDelegate" type="checkbox" />
+      </div>
+      <div style="margin-top:8px;">
+        <label>后台决策模型 (标准 API)</label>
+        <input id="agentModel" type="text" placeholder="gemini-3.8-flash" />
       </div>
     </div>
 
@@ -536,6 +545,8 @@ function populateForm(s) {
   document.getElementById('idleTimeout').value = g.session_idle_timeout_sec;
   document.getElementById('thinkingLevel').value = g.thinking_level || 'low';
   document.getElementById('googleSearch').checked = !!g.google_search;
+  document.getElementById('agentDelegate').checked = g.agent_mode !== 'direct';
+  document.getElementById('agentModel').value = g.agent_model || 'gemini-3.8-flash';
 
   const a = s.config.audio;
   document.getElementById('chimeEnabled').checked = !!a.chime_enabled;
@@ -570,6 +581,8 @@ async function saveConfig() {
       system_prompt: document.getElementById('systemPrompt').value,
       preset_id: currentSnap ? currentSnap.config.gemini.preset_id : 'xiaoya',
       google_search: document.getElementById('googleSearch').checked,
+      agent_mode: document.getElementById('agentDelegate').checked ? 'delegate' : 'direct',
+      agent_model: document.getElementById('agentModel').value.trim(),
       thinking_level: document.getElementById('thinkingLevel').value,
       session_idle_timeout_sec: parseInt(document.getElementById('idleTimeout').value, 10) || 120
     },
