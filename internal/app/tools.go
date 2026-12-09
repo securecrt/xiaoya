@@ -188,7 +188,7 @@ func (c *Controller) actionTools() []toolDef {
 					"【何时必须调用】当用户要求设闹钟、设倒计时、定时提醒某件事、定时放音乐、查看已有闹钟/任务、取消/删除任务、贪睡延迟响铃、或关闭正在响的闹钟时必须调用。\n" +
 					"【何时不要调用】用户只是在聊天中提到时间或闹钟，并没有要求创建、查询或管理任务时不要调用。\n" +
 					"【调用方式】action 填 create / list / delete / dismiss / snooze：\n" +
-					"- create：按任务意图选 action_type（ring=闹钟响铃、speak=倒计时/事件语音提醒、play_music=定时播放音乐、stop_music=定时静默关闭/暂停音乐、agent=到点执行复杂AI查询/指令），相对时间优先填 delay_seconds（如10分钟后填600），绝对时间填 at（格式 YYYY-MM-DD HH:MM 或 HH:MM），周期任务填 repeat（daily / weekdays / weekends / mon,wed,fri）；title 写简短标题，payload 写具体提醒内容/歌名/AI指令；\n" +
+					"- create：按任务意图选 action_type（ring=闹钟响铃、speak=倒计时/事件语音提醒、play_music=定时播放音乐、stop_music=定时静默关闭/暂停音乐、agent=到点执行复杂AI查询/指令），相对时间优先填 delay_seconds（如10分钟后填600），绝对时间填 at（格式 YYYY-MM-DD HH:MM 或 HH:MM），周期任务填 repeat（daily / weekdays / weekends / mon,wed,fri）；title 写简短标题，payload 写具体提醒内容/歌名或听歌模式名/AI指令（play_music 时 payload 优先按听歌模式名解析，如“起床”，无此模式才当歌名搜索）；\n" +
 					"- list：列出当前全部任务；\n" +
 					"- delete：在 target 中填任务标题关键词、ID 或 all（删除全部）；\n" +
 					"- dismiss：立即关闭正在响的闹钟；\n" +

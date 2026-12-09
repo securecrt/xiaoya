@@ -98,9 +98,9 @@ func (c *Controller) executeScheduledTask(t tasks.Task) error {
 		if query == "" {
 			query = t.Title
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
-		return c.MusicPlayQuery(ctx, query)
+		return c.MusicPlayScheduled(ctx, query)
 
 	case tasks.ActionStopMusic:
 		// Silent sleep-timer stop: pause music without boosting volume or waking AI speech.

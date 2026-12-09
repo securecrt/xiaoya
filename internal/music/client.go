@@ -127,6 +127,18 @@ func (c *Client) Search(ctx context.Context, query string) ([]Track, error) {
 	return out.Tracks, nil
 }
 
+// HTTPError is a non-2xx response from sodam-svc. Callers that
+// branch on the failure kind (404 = no such mode) use errors.As
+// on the status code instead of matching message text.
+type HTTPError struct {
+	StatusCode int
+	Message    string
+}
+
+func (e *HTTPError) Error() string {
+	return fmt.Sprintf("music: HTTP %d: %s", e.StatusCode, e.Message)
+}
+
 // Play responses carry the queue generation the service claimed
 // for the new queue; callers track it so playback teardown can be
 // decided by generation handshake, not by timing.
@@ -249,10 +261,11 @@ func (c *Client) doJSON(ctx context.Context, method, path string, reqBody any, o
 		var errObj struct {
 			Error string `json:"error"`
 		}
+		msg := strings.TrimSpace(string(data))
 		if json.Unmarshal(data, &errObj) == nil && errObj.Error != "" {
-			return fmt.Errorf("music: %s", errObj.Error)
+			msg = errObj.Error
 		}
-		return fmt.Errorf("music: HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(data)))
+		return &HTTPError{StatusCode: resp.StatusCode, Message: msg}
 	}
 	if out != nil && len(data) > 0 {
 		return json.Unmarshal(data, out)

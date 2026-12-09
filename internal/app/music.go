@@ -2,8 +2,10 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
+	"net/http"
 	"strings"
 	"time"
 
@@ -185,6 +187,27 @@ func (c *Controller) musicModeNames(ctx context.Context) []string {
 	c.musicModesCacheAt = time.Now()
 	c.mu.Unlock()
 	return names
+}
+
+// MusicPlayScheduled plays what a scheduled play_music task asks
+// for. In that context the text names a scene first: if the
+// service has a mode by that name, it plays as an endless radio.
+// Only when the service itself reports no such mode (404) does
+// the text fall back to a keyword search — mode-name resolution
+// belongs to the service; nothing is guessed from the text here.
+func (c *Controller) MusicPlayScheduled(ctx context.Context, text string) error {
+	if !c.musicClient.Configured() {
+		return fmt.Errorf("未配置音乐服务地址")
+	}
+	if _, _, err := c.MusicPlayMode(ctx, text); err != nil {
+		var httpErr *music.HTTPError
+		if !errors.As(err, &httpErr) || httpErr.StatusCode != http.StatusNotFound {
+			return err
+		}
+	} else {
+		return nil
+	}
+	return c.MusicPlayQuery(ctx, text)
 }
 
 func (c *Controller) MusicPlayMode(ctx context.Context, mode string) (string, int, error) {
