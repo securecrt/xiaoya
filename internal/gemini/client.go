@@ -72,8 +72,9 @@ type Session struct {
 	cb        Callbacks
 	// answeredCalls deduplicates function calls by id across the
 	// two delivery paths (toolCall message and functionCall parts
-	// in serverContent); only touched on the read loop. Sessions
-	// are short-lived, so the map is never pruned.
+	// in serverContent); guarded by callsMu. Sessions are
+	// short-lived, so the map is never pruned.
+	callsMu       sync.Mutex
 	answeredCalls map[string]bool
 }
 
@@ -288,7 +289,7 @@ func (s *Session) readLoop() {
 // Calls without a handler get an error payload — leaving a call
 // unanswered would stall the model's turn indefinitely.
 func (s *Session) handleToolCall(tc *ToolCall) {
-	s.answerFunctionCalls(tc.FunctionCalls)
+	go s.answerFunctionCalls(tc.FunctionCalls)
 }
 
 // answerFunctionCalls is the shared dispatch for both function-call
@@ -300,11 +301,16 @@ func (s *Session) answerFunctionCalls(calls []FunctionCall) {
 	responses := make([]FunctionResponse, 0, len(calls))
 	for _, fc := range calls {
 		if fc.ID != "" {
-			if s.answeredCalls[fc.ID] {
+			s.callsMu.Lock()
+			dup := s.answeredCalls[fc.ID]
+			if !dup {
+				s.answeredCalls[fc.ID] = true
+			}
+			s.callsMu.Unlock()
+			if dup {
 				log.Printf("gemini: duplicate function call %s (%s) ignored", fc.ID, fc.Name)
 				continue
 			}
-			s.answeredCalls[fc.ID] = true
 		}
 		var res ToolResult
 		if s.cb.OnToolCall != nil {
@@ -353,7 +359,7 @@ func (s *Session) handleServerContent(sc *ServerContent) {
 			}
 		}
 		if len(fnCalls) > 0 {
-			s.answerFunctionCalls(fnCalls)
+			go s.answerFunctionCalls(fnCalls)
 		}
 	}
 

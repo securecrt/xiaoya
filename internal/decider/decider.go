@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/net/proxy"
@@ -76,10 +77,11 @@ var pseudoTools = []gemini.FunctionDeclaration{
 }
 
 type Client struct {
-	apiKey string
-	model  string
-	base   string
-	http   *http.Client
+	apiKey              string
+	model               string
+	base                string
+	http                *http.Client
+	searchCooldownUntil atomic.Int64
 }
 
 // New builds a decider client. baseURL accepts the same forms as
@@ -90,7 +92,7 @@ func New(apiKey, model, baseURL, proxyURL string) (*Client, error) {
 		return nil, fmt.Errorf("decider: api key is not configured")
 	}
 	if strings.TrimSpace(model) == "" {
-		model = "gemini-flash-latest"
+		model = "gemini-3-flash-preview"
 	}
 	base := strings.TrimSpace(baseURL)
 	if base == "" {
@@ -212,13 +214,48 @@ type genResponse struct {
 	} `json:"error,omitempty"`
 }
 
+// candidateModels mirrors timectl's _gemini_candidate_models fallback order.
+func candidateModels(primary string) []string {
+	models := []string{primary}
+	for _, fb := range []string{"gemini-3-flash-preview", "gemini-flash-lite-latest", "gemini-flash-latest"} {
+		found := false
+		for _, m := range models {
+			if m == fb {
+				found = true
+				break
+			}
+		}
+		if !found {
+			models = append(models, fb)
+		}
+	}
+	return models
+}
+
 func (c *Client) generate(ctx context.Context, req genRequest) (*genResponse, error) {
 	body, err := json.Marshal(req)
 	if err != nil {
 		return nil, err
 	}
+	var lastErr error
+	for _, model := range candidateModels(c.model) {
+		attemptCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		out, err := c.generateOnce(attemptCtx, model, body)
+		cancel()
+		if err == nil {
+			return out, nil
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			return nil, lastErr
+		}
+	}
+	return nil, lastErr
+}
+
+func (c *Client) generateOnce(ctx context.Context, model string, body []byte) (*genResponse, error) {
 	endpoint := fmt.Sprintf("%s/v1beta/models/%s:generateContent?key=%s",
-		c.base, url.PathEscape(c.model), url.QueryEscape(c.apiKey))
+		c.base, url.PathEscape(model), url.QueryEscape(c.apiKey))
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
@@ -333,14 +370,34 @@ func (c *Client) Decide(ctx context.Context, systemPrompt string, history []Mess
 func (c *Client) AnswerWithSearch(ctx context.Context, systemPrompt, query string) (string, error) {
 	req := genRequest{
 		Contents: []genContent{{Role: "user", Parts: []genPart{{Text: query}}}},
-		Tools:    []genTool{{GoogleSearch: &struct{}{}}},
 	}
 	if strings.TrimSpace(systemPrompt) != "" {
 		req.SystemInstruction = &genContent{Parts: []genPart{{Text: systemPrompt}}}
 	}
-	resp, err := c.generate(ctx, req)
-	if err != nil {
-		return "", err
+
+	var resp *genResponse
+	var err error
+	if time.Now().UnixNano() >= c.searchCooldownUntil.Load() {
+		searchReq := req
+		searchReq.Tools = []genTool{{GoogleSearch: &struct{}{}}}
+		if body, mErr := json.Marshal(searchReq); mErr == nil {
+			attemptCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			resp, err = c.generateOnce(attemptCtx, c.model, body)
+			cancel()
+			if err != nil {
+				// Free-tier keys reject googleSearch grounding (HTTP 429);
+				// pause search grounding attempts for 5 minutes so we don't
+				// waste round-trips on every question.
+				c.searchCooldownUntil.Store(time.Now().Add(5 * time.Minute).UnixNano())
+				resp = nil
+			}
+		}
+	}
+	if resp == nil {
+		resp, err = c.generate(ctx, req)
+		if err != nil {
+			return "", err
+		}
 	}
 	if len(resp.Candidates) == 0 {
 		return "", fmt.Errorf("decider: search returned no candidates")

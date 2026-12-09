@@ -12,7 +12,7 @@ fi
 
 echo "[1/4] Stopping existing xiaoya-ai & Rokid services on $HOST..."
 ssh "$HOST" "killall xiaoya-ai 2>/dev/null || true; sleep 1; killall -9 xiaoya-ai arecord pacat 2>/dev/null || true; \
-  for svc in light.service lumenflinger.service turenproc.service activation.service zygote.service \
+  for svc in light.service lumenflinger.service activation.service zygote.service \
              cmccmqtt.service mqtt.service homebase.service voiceip.service track.service \
              pivotdb.service servicemanager.service ota.timer; do \
     systemctl stop \"\$svc\" 2>/dev/null || true; \

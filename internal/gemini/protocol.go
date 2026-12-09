@@ -22,6 +22,18 @@ type BidiSetup struct {
 	ContextWindowCompression *ContextWindowCompression `json:"contextWindowCompression,omitempty"`
 	InputAudioTranscription  *AudioTranscriptionConfig `json:"inputAudioTranscription,omitempty"`
 	OutputAudioTranscription *AudioTranscriptionConfig `json:"outputAudioTranscription,omitempty"`
+	RealtimeInputConfig      *RealtimeInputConfig      `json:"realtimeInputConfig,omitempty"`
+}
+
+type RealtimeInputConfig struct {
+	AutomaticActivityDetection *AutomaticActivityDetection `json:"automaticActivityDetection,omitempty"`
+}
+
+type AutomaticActivityDetection struct {
+	StartOfSpeechSensitivity string `json:"startOfSpeechSensitivity,omitempty"`
+	PrefixPaddingMs          int    `json:"prefixPaddingMs,omitempty"`
+	EndOfSpeechSensitivity   string `json:"endOfSpeechSensitivity,omitempty"`
+	SilenceDurationMs        int    `json:"silenceDurationMs,omitempty"`
 }
 
 type GenerationConfig struct {
@@ -229,6 +241,12 @@ func BuildSetupMessage(opts SetupOptions) SetupMessage {
 		GenerationConfig:         genCfg,
 		InputAudioTranscription:  &AudioTranscriptionConfig{},
 		OutputAudioTranscription: &AudioTranscriptionConfig{},
+		RealtimeInputConfig: &RealtimeInputConfig{
+			AutomaticActivityDetection: &AutomaticActivityDetection{
+				EndOfSpeechSensitivity: "END_SENSITIVITY_LOW",
+				SilenceDurationMs:      1200,
+			},
+		},
 		ContextWindowCompression: &ContextWindowCompression{SlidingWindow: &SlidingWindow{}},
 		SessionResumption:        &SessionResumptionConfig{Handle: opts.ResumeHandle},
 	}
