@@ -11,10 +11,12 @@ import (
 	"sync"
 	"time"
 
+	"xiaoya-ai/internal/airquality"
 	"xiaoya-ai/internal/audio"
 	"xiaoya-ai/internal/bluetooth"
 	"xiaoya-ai/internal/config"
 	"xiaoya-ai/internal/decider"
+	"xiaoya-ai/internal/forex"
 	"xiaoya-ai/internal/gemini"
 	"xiaoya-ai/internal/input"
 	"xiaoya-ai/internal/led"
@@ -152,6 +154,8 @@ type Controller struct {
 	searchClient  *search.Client
 	deciderClient *decider.Client
 	stockClient   *stockquote.Client
+	forexClient   *forex.Client
+	aqClient      *airquality.Client
 
 	subMu       sync.Mutex
 	subscribers map[chan SSEEvent]struct{}

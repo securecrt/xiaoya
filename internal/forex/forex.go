@@ -89,9 +89,9 @@ func (c *Client) fetchFrankfurter(ctx context.Context, from, to string) (Rate, e
 func (c *Client) fetchErAPI(ctx context.Context, from, to string) (Rate, error) {
 	endpoint := fmt.Sprintf("%s/v6/latest/%s", strings.TrimRight(c.erAPIBase, "/"), from)
 	var raw struct {
-		Result string             `json:"result"`
-		Rates  map[string]float64 `json:"rates"`
-		Updated string            `json:"time_last_update_utc"`
+		Result  string             `json:"result"`
+		Rates   map[string]float64 `json:"rates"`
+		Updated string             `json:"time_last_update_utc"`
 	}
 	if err := c.getJSON(ctx, endpoint, &raw); err != nil {
 		return Rate{}, err

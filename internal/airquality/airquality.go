@@ -21,11 +21,11 @@ import (
 )
 
 const (
-	defaultAQBase       = "https://air-quality-api.open-meteo.com"
-	defaultGeocodeBase  = "https://geocoding-api.open-meteo.com"
-	defaultLocation     = "Folsom"
-	defaultLat          = 38.6779591
-	defaultLon          = -121.1760583
+	defaultAQBase      = "https://air-quality-api.open-meteo.com"
+	defaultGeocodeBase = "https://geocoding-api.open-meteo.com"
+	defaultLocation    = "Folsom"
+	defaultLat         = 38.6779591
+	defaultLon         = -121.1760583
 )
 
 type Report struct {

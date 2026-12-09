@@ -8,7 +8,9 @@ import (
 	"strings"
 	"time"
 
+	"xiaoya-ai/internal/airquality"
 	"xiaoya-ai/internal/config"
+	"xiaoya-ai/internal/forex"
 	"xiaoya-ai/internal/gemini"
 	"xiaoya-ai/internal/search"
 	"xiaoya-ai/internal/stockquote"
@@ -177,6 +179,40 @@ func (c *Controller) actionTools() []toolDef {
 				},
 			},
 			run: c.toolConvertUnits,
+		},
+		{
+			decl: gemini.FunctionDeclaration{
+				Name: "get_exchange_rate",
+				Description: "查询两种货币之间的汇率，并可换算具体金额。数据来自欧洲央行参考汇率等双源，是当天参考汇率。\n" +
+					"【何时必须调用】当用户问汇率、换汇、某个金额折合另一种货币是多少时必须调用。汇率每天变化，禁止凭记忆回答。\n" +
+					"【何时不要调用】用户只是提到价格或金额、没有要查汇率或换算货币时不要调用。\n" +
+					"【调用方式】from_currency、to_currency 填三字母代码：美元 USD、人民币 CNY、日元 JPY、欧元 EUR、英镑 GBP、港币 HKD、新台币 TWD、加元 CAD、澳元 AUD、韩元 KRW。amount 填要换算的金额，用户没提金额就不填（按 1 算）；用户没说哪两种货币时默认 from=USD、to=CNY。",
+				Parameters: &gemini.Schema{
+					Type: "OBJECT",
+					Properties: map[string]*gemini.Schema{
+						"from_currency": {Type: "STRING", Description: "源币种三字母代码，如 USD"},
+						"to_currency":   {Type: "STRING", Description: "目标币种三字母代码，如 CNY"},
+						"amount":        {Type: "NUMBER", Description: "要换算的金额，可选，默认 1"},
+					},
+				},
+			},
+			run: c.toolGetExchangeRate,
+		},
+		{
+			decl: gemini.FunctionDeclaration{
+				Name: "get_air_quality",
+				Description: "查询某地当前空气质量：美国 AQI 指数、等级与 PM2.5 / PM10。\n" +
+					"【何时必须调用】当用户问空气质量、AQI、PM2.5、雾霾，或问能不能开窗、能不能户外跑步运动（与空气相关时）必须调用。\n" +
+					"【何时不要调用】用户问的是温度、下雨等天气本身时用 get_weather；只是闲聊提到空气时不要调用。\n" +
+					"【调用方式】location 只填写纯城市名（不要加国家、州省前缀）；用户未指定城市时留空，自动使用默认所在地。",
+				Parameters: &gemini.Schema{
+					Type: "OBJECT",
+					Properties: map[string]*gemini.Schema{
+						"location": {Type: "STRING", Description: "纯城市名，如 Folsom 或北京；留空则查询默认所在地"},
+					},
+				},
+			},
+			run: c.toolGetAirQuality,
 		},
 		{
 			decl: gemini.FunctionDeclaration{
@@ -546,7 +582,105 @@ func (c *Controller) resetOutboundClients() {
 	c.searchClient = nil
 	c.deciderClient = nil
 	c.stockClient = nil
+	c.forexClient = nil
+	c.aqClient = nil
 	c.clientsMu.Unlock()
+}
+
+func (c *Controller) getForexClient() (*forex.Client, error) {
+	c.clientsMu.Lock()
+	defer c.clientsMu.Unlock()
+	if c.forexClient != nil {
+		return c.forexClient, nil
+	}
+	cl, err := forex.NewClient(c.cfgMgr.Get().Gemini.ProxyURL)
+	if err != nil {
+		return nil, err
+	}
+	c.forexClient = cl
+	return cl, nil
+}
+
+func (c *Controller) getAQClient() (*airquality.Client, error) {
+	c.clientsMu.Lock()
+	defer c.clientsMu.Unlock()
+	if c.aqClient != nil {
+		return c.aqClient, nil
+	}
+	cl, err := airquality.NewClient(c.cfgMgr.Get().Gemini.ProxyURL)
+	if err != nil {
+		return nil, err
+	}
+	c.aqClient = cl
+	return cl, nil
+}
+
+func (c *Controller) toolGetExchangeRate(args map[string]any) (string, gemini.ToolResult) {
+	from := strings.ToUpper(strings.TrimSpace(strArg(args, "from_currency")))
+	to := strings.ToUpper(strings.TrimSpace(strArg(args, "to_currency")))
+	if from == "" {
+		from = "USD"
+	}
+	if to == "" {
+		to = "CNY"
+	}
+	amount := 1.0
+	if v, ok := args["amount"].(float64); ok && v > 0 {
+		amount = v
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	client, err := c.getForexClient()
+	if err != nil {
+		log.Printf("tool get_exchange_rate client init failed: %v", err)
+		return "get_exchange_rate · 配置错误", gemini.ToolResult{Response: map[string]any{
+			"error": "网络代理配置无效，请检查后台设置。",
+		}}
+	}
+	r, err := client.Fetch(ctx, from, to)
+	if err != nil {
+		log.Printf("tool get_exchange_rate(%s->%s) failed: %v", from, to, err)
+		return "get_exchange_rate · 查询失败", gemini.ToolResult{Response: map[string]any{
+			"error": "暂时查不到汇率，请向用户致歉。",
+		}}
+	}
+	summary := fmt.Sprintf("汇率：1 %s = %s %s", from, unitconv.Format(r.Rate), to)
+	if amount != 1 {
+		summary += fmt.Sprintf("；%s %s = %s %s", unitconv.Format(amount), from, unitconv.Format(amount*r.Rate), to)
+	}
+	if r.Date != "" {
+		summary += fmt.Sprintf("（%s，来源 %s）", r.Date, r.Source)
+	}
+	return fmt.Sprintf("get_exchange_rate · %s→%s %s", from, to, unitconv.Format(r.Rate)), gemini.ToolResult{Response: map[string]any{
+		"rate":    r,
+		"summary": summary,
+	}}
+}
+
+func (c *Controller) toolGetAirQuality(args map[string]any) (string, gemini.ToolResult) {
+	loc, _ := args["location"].(string)
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	client, err := c.getAQClient()
+	if err != nil {
+		log.Printf("tool get_air_quality client init failed: %v", err)
+		return "get_air_quality · 配置错误", gemini.ToolResult{Response: map[string]any{
+			"error": "网络代理配置无效，请检查后台设置。",
+		}}
+	}
+	rep, err := client.Fetch(ctx, loc)
+	if err != nil {
+		log.Printf("tool get_air_quality(%q) failed: %v", loc, err)
+		return "get_air_quality · 查询失败", gemini.ToolResult{Response: map[string]any{
+			"error": "暂时查不到空气质量，请向用户致歉。",
+		}}
+	}
+	summary := fmt.Sprintf("%s 当前空气质量 AQI %d（%s），PM2.5 %.0f 微克每立方米，PM10 %.0f。（来源 %s）",
+		rep.Location, rep.USAQI, rep.Category, rep.PM25, rep.PM10, rep.Source)
+	return fmt.Sprintf("get_air_quality · %s AQI %d %s", rep.Location, rep.USAQI, rep.Category), gemini.ToolResult{Response: map[string]any{
+		"report":  rep,
+		"summary": summary,
+	}}
 }
 
 func (c *Controller) getStockClient() (*stockquote.Client, error) {
