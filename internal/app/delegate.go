@@ -67,8 +67,12 @@ func (c *Controller) newDecider() (*decider.Client, error) {
 	if c.deciderClient != nil {
 		return c.deciderClient, nil
 	}
-	cfg := c.cfgMgr.Get()
-	cl, err := decider.New(cfg.Gemini.APIKey, cfg.Gemini.AgentModel, cfg.Gemini.APIBaseURL, cfg.Gemini.ProxyURL)
+	cfg := c.cfgMgr.Get().Gemini
+	opts := decider.Options{
+		FallbackModels: cfg.AgentFallbackModels,
+		SearchCooldown: time.Duration(cfg.SearchCooldownSec) * time.Second,
+	}
+	cl, err := decider.NewWithOptions(cfg.APIKey, cfg.AgentModel, cfg.APIBaseURL, cfg.ProxyURL, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -206,29 +210,40 @@ func (c *Controller) toolDelegate(args map[string]any) (string, gemini.ToolResul
 	case "answer":
 		answer := dec.Answer
 		via := "后台回答"
+		grounded := true
 		if shouldRunGoogleSearch(dec, googleSearch) {
 			q := dec.SearchQuery
 			if q == "" {
 				q = request
 			}
-			ans, err := client.AnswerWithSearch(ctx, agentSearchPrompt, q)
+			res, err := client.AnswerWithSearch(ctx, agentSearchPrompt, q)
 			if err != nil {
 				log.Printf("delegate: search failed: %v", err)
 				return "delegate_to_agent · 后台搜索失败", gemini.ToolResult{Response: map[string]any{
 					"error": "查询失败，请向用户致歉并建议稍后再问。",
 				}}
 			}
-			answer = ans
-			via = "后台联网搜索回答"
+			answer = res.Answer
+			grounded = res.Grounded
+			if grounded {
+				via = "后台联网搜索回答"
+			} else {
+				via = "后台常识降级回答（未联网）"
+			}
 		}
 		if strings.TrimSpace(answer) == "" {
 			return "delegate_to_agent · 后台无答案", gemini.ToolResult{Response: map[string]any{
 				"error": "后台没有得到答案，请向用户致歉。",
 			}}
 		}
+		instruction := "请把 answer 的内容用自然口语告诉用户，不要增删关键信息，不要提及后台或工具。"
+		if !grounded {
+			instruction = "注意：实时联网搜索暂不可用，以下 answer 仅基于模型已有知识。请先简短说明当前暂时无法联网核实，再转述 answer，不要伪装成最新实时结果。"
+		}
 		return "delegate_to_agent · " + via, gemini.ToolResult{Response: map[string]any{
 			"answer":      answer,
-			"instruction": "请把 answer 的内容用自然口语告诉用户，不要增删关键信息，不要提及后台或工具。",
+			"grounded":    grounded,
+			"instruction": instruction,
 		}}
 
 	default: // no_action

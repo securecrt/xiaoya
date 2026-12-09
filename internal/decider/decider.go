@@ -21,7 +21,6 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"xiaoya-ai/internal/gemini"
@@ -79,18 +78,45 @@ var pseudoTools = []gemini.FunctionDeclaration{
 	},
 }
 
-type Client struct {
-	apiKey              string
-	model               string
-	base                string
-	http                *http.Client
-	searchCooldownUntil atomic.Int64
+// DefaultFallbackModels is the default ordered fallback chain used when no
+// custom fallback models are configured.
+var DefaultFallbackModels = []string{
+	"gemini-3-flash-preview",
+	"gemini-flash-lite-latest",
+	"gemini-flash-latest",
 }
 
-// New builds a decider client. baseURL accepts the same forms as
-// the Live config (wss://, ws://, https://, http://, with or
-// without the Live path); only scheme and host are used.
+// Options configures optional decider resilience settings.
+type Options struct {
+	FallbackModels []string
+	SearchCooldown time.Duration
+}
+
+// SearchAnswer is the result of AnswerWithSearch, explicitly indicating
+// whether the answer came from live search grounding or an ungrounded fallback.
+type SearchAnswer struct {
+	Answer   string
+	Grounded bool
+}
+
+type Client struct {
+	apiKey         string
+	model          string
+	fallbackModels []string
+	base           string
+	http           *http.Client
+	searchCircuit  *CircuitBreaker
+}
+
+// New builds a decider client with default fallback models and search circuit
+// breaker cooldown.
 func New(apiKey, model, baseURL, proxyURL string) (*Client, error) {
+	return NewWithOptions(apiKey, model, baseURL, proxyURL, Options{})
+}
+
+// NewWithOptions builds a decider client with configurable fallback models and
+// search circuit breaker cooldown.
+func NewWithOptions(apiKey, model, baseURL, proxyURL string, opts Options) (*Client, error) {
 	if strings.TrimSpace(apiKey) == "" {
 		return nil, fmt.Errorf("decider: api key is not configured")
 	}
@@ -118,11 +144,24 @@ func New(apiKey, model, baseURL, proxyURL string) (*Client, error) {
 		return nil, fmt.Errorf("decider: %w", err)
 	}
 
+	fallbacks := opts.FallbackModels
+	if len(fallbacks) == 0 {
+		fallbacks = DefaultFallbackModels
+	}
+	fbCopy := make([]string, 0, len(fallbacks))
+	for _, m := range fallbacks {
+		if s := strings.TrimSpace(m); s != "" {
+			fbCopy = append(fbCopy, s)
+		}
+	}
+
 	return &Client{
-		apiKey: apiKey,
-		model:  model,
-		base:   base,
-		http:   httpClient,
+		apiKey:         apiKey,
+		model:          model,
+		fallbackModels: fbCopy,
+		base:           base,
+		http:           httpClient,
+		searchCircuit:  NewCircuitBreaker(opts.SearchCooldown),
 	}, nil
 }
 
@@ -176,10 +215,9 @@ type genResponse struct {
 	} `json:"error,omitempty"`
 }
 
-// candidateModels mirrors timectl's _gemini_candidate_models fallback order.
-func candidateModels(primary string) []string {
-	models := []string{primary}
-	for _, fb := range []string{"gemini-3-flash-preview", "gemini-flash-lite-latest", "gemini-flash-latest"} {
+func (c *Client) candidateModels() []string {
+	models := []string{c.model}
+	for _, fb := range c.fallbackModels {
 		found := false
 		for _, m := range models {
 			if m == fb {
@@ -194,14 +232,42 @@ func candidateModels(primary string) []string {
 	return models
 }
 
+// attemptTimeout divides the remaining ctx deadline proportionally across the
+// remaining model attempts so a single slow model cannot starve fallbacks.
+func attemptTimeout(ctx context.Context, remainingAttempts int) time.Duration {
+	const defaultAttempt = 10 * time.Second
+	const minAttempt = 3 * time.Second
+	if remainingAttempts < 1 {
+		remainingAttempts = 1
+	}
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return defaultAttempt
+	}
+	rem := time.Until(deadline)
+	if rem <= 0 {
+		return minAttempt
+	}
+	share := rem / time.Duration(remainingAttempts)
+	if share < minAttempt {
+		if rem < minAttempt {
+			return rem
+		}
+		return minAttempt
+	}
+	return share
+}
+
 func (c *Client) generate(ctx context.Context, req genRequest) (*genResponse, error) {
 	body, err := json.Marshal(req)
 	if err != nil {
 		return nil, err
 	}
+	models := c.candidateModels()
 	var lastErr error
-	for _, model := range candidateModels(c.model) {
-		attemptCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	for i, model := range models {
+		budget := attemptTimeout(ctx, len(models)-i)
+		attemptCtx, cancel := context.WithTimeout(ctx, budget)
 		out, err := c.generateOnce(attemptCtx, model, body)
 		cancel()
 		if err == nil {
@@ -344,10 +410,11 @@ func (c *Client) Decide(ctx context.Context, systemPrompt string, history []Mess
 	return Decision{}, fmt.Errorf("decider: empty response (finish: %s)", resp.Candidates[0].FinishReason)
 }
 
-// AnswerWithSearch answers a question with Google Search
-// grounding and returns the answer text, phrased per the given
-// system prompt (the caller asks for short, speakable answers).
-func (c *Client) AnswerWithSearch(ctx context.Context, systemPrompt, query string) (string, error) {
+// AnswerWithSearch answers a question with Google Search grounding when the
+// search circuit breaker allows it. If grounding fails or is cooling down, it
+// falls back to an ungrounded answer and explicitly sets Grounded=false so
+// callers never silently present ungrounded knowledge as live search results.
+func (c *Client) AnswerWithSearch(ctx context.Context, systemPrompt, query string) (SearchAnswer, error) {
 	req := genRequest{
 		Contents: []genContent{{Role: "user", Parts: []genPart{{Text: query}}}},
 	}
@@ -357,18 +424,19 @@ func (c *Client) AnswerWithSearch(ctx context.Context, systemPrompt, query strin
 
 	var resp *genResponse
 	var err error
-	if time.Now().UnixNano() >= c.searchCooldownUntil.Load() {
+	grounded := false
+	if c.searchCircuit.Allow() {
 		searchReq := req
 		searchReq.Tools = []genTool{{GoogleSearch: &struct{}{}}}
 		if body, mErr := json.Marshal(searchReq); mErr == nil {
-			attemptCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			attemptCtx, cancel := context.WithTimeout(ctx, attemptTimeout(ctx, 2))
 			resp, err = c.generateOnce(attemptCtx, c.model, body)
 			cancel()
-			if err != nil {
-				// Free-tier keys reject googleSearch grounding (HTTP 429);
-				// pause search grounding attempts for 5 minutes so we don't
-				// waste round-trips on every question.
-				c.searchCooldownUntil.Store(time.Now().Add(5 * time.Minute).UnixNano())
+			if err == nil {
+				c.searchCircuit.RecordSuccess()
+				grounded = true
+			} else {
+				c.searchCircuit.RecordFailure()
 				resp = nil
 			}
 		}
@@ -376,11 +444,11 @@ func (c *Client) AnswerWithSearch(ctx context.Context, systemPrompt, query strin
 	if resp == nil {
 		resp, err = c.generate(ctx, req)
 		if err != nil {
-			return "", err
+			return SearchAnswer{}, err
 		}
 	}
 	if len(resp.Candidates) == 0 {
-		return "", fmt.Errorf("decider: search returned no candidates")
+		return SearchAnswer{}, fmt.Errorf("decider: search returned no candidates")
 	}
 	var text strings.Builder
 	for _, part := range resp.Candidates[0].Content.Parts {
@@ -388,7 +456,7 @@ func (c *Client) AnswerWithSearch(ctx context.Context, systemPrompt, query strin
 	}
 	answer := strings.TrimSpace(text.String())
 	if answer == "" {
-		return "", fmt.Errorf("decider: search returned an empty answer")
+		return SearchAnswer{}, fmt.Errorf("decider: search returned an empty answer")
 	}
-	return answer, nil
+	return SearchAnswer{Answer: answer, Grounded: grounded}, nil
 }

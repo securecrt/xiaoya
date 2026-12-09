@@ -92,12 +92,43 @@ func TestAnswerWithSearch(t *testing.T) {
 		}
 		respondJSON(w, `{"candidates":[{"content":{"parts":[{"text":"明天晴天，最高 58 华氏度。"}]}}]}`)
 	})
-	ans, err := c.AnswerWithSearch(context.Background(), "sys", "福尔松明天天气")
+	res, err := c.AnswerWithSearch(context.Background(), "sys", "福尔松明天天气")
 	if err != nil {
 		t.Fatalf("AnswerWithSearch: %v", err)
 	}
-	if ans != "明天晴天，最高 58 华氏度。" {
-		t.Fatalf("unexpected answer: %q", ans)
+	if res.Answer != "明天晴天，最高 58 华氏度。" || !res.Grounded {
+		t.Fatalf("unexpected answer: %+v", res)
+	}
+}
+
+func TestAnswerWithSearchDegradesExplicitlyOnCircuitOpen(t *testing.T) {
+	calls := 0
+	c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if _, hasTools := req["tools"]; hasTools {
+			w.WriteHeader(http.StatusTooManyRequests)
+			respondJSON(w, `{"error":{"message":"quota exceeded","status":"RESOURCE_EXHAUSTED"}}`)
+			return
+		}
+		respondJSON(w, `{"candidates":[{"content":{"parts":[{"text":"一般常识回答"}]}}]}`)
+	})
+	res, err := c.AnswerWithSearch(context.Background(), "sys", "今天新闻")
+	if err != nil {
+		t.Fatalf("AnswerWithSearch: %v", err)
+	}
+	if res.Grounded || res.Answer != "一般常识回答" {
+		t.Fatalf("expected ungrounded fallback, got %+v", res)
+	}
+	// Second call while circuit is open must skip the failing grounded attempt.
+	callsBefore := calls
+	res2, err := c.AnswerWithSearch(context.Background(), "sys", "今天新闻2")
+	if err != nil {
+		t.Fatalf("AnswerWithSearch 2: %v", err)
+	}
+	if res2.Grounded || calls != callsBefore+1 {
+		t.Fatalf("expected circuit breaker to skip grounded attempt: res=%+v callsDelta=%d", res2, calls-callsBefore)
 	}
 }
 

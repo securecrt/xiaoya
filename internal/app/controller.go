@@ -627,7 +627,9 @@ func (c *Controller) ApplyConfig(oldCfg, newCfg config.Config) {
 		oldCfg.Gemini.SearchURL != newCfg.Gemini.SearchURL ||
 		oldCfg.Gemini.APIKey != newCfg.Gemini.APIKey ||
 		oldCfg.Gemini.APIBaseURL != newCfg.Gemini.APIBaseURL ||
-		oldCfg.Gemini.AgentModel != newCfg.Gemini.AgentModel {
+		oldCfg.Gemini.AgentModel != newCfg.Gemini.AgentModel ||
+		oldCfg.Gemini.SearchCooldownSec != newCfg.Gemini.SearchCooldownSec ||
+		strings.Join(oldCfg.Gemini.AgentFallbackModels, ",") != strings.Join(newCfg.Gemini.AgentFallbackModels, ",") {
 		c.resetOutboundClients()
 	}
 	// The wake enable toggle needs no live action: both turen

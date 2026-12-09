@@ -38,6 +38,12 @@ type GeminiConfig struct {
 	AgentMode string `json:"agent_mode"`
 	// AgentModel is the backend decision model (standard API).
 	AgentModel string `json:"agent_model"`
+	// AgentFallbackModels optionally overrides the ordered fallback models
+	// tried when AgentModel fails or times out.
+	AgentFallbackModels []string `json:"agent_fallback_models,omitempty"`
+	// SearchCooldownSec optionally overrides the circuit-breaker cooldown (in
+	// seconds) after a Google Search grounding failure (default 300).
+	SearchCooldownSec int `json:"search_cooldown_sec,omitempty"`
 	// SearchURL is an optional SearXNG instance URL (e.g. http://10.0.0.208:8080).
 	SearchURL string `json:"search_url"`
 }
