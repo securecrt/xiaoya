@@ -49,8 +49,24 @@
     .tab-panel { display: none; }
     .tab-panel.active { display: grid; grid-template-columns: repeat(auto-fit, minmax(330px, 1fr)); gap: 14px; }
     #panel-chat.active { grid-template-columns: minmax(300px, 1fr) 2fr; }
-    #panel-music.active { grid-template-columns: minmax(280px, 1fr) minmax(360px, 1.6fr); }
+    #panel-music.active { grid-template-columns: 1fr 1fr; }
     @media (max-width: 760px) { #panel-chat.active, #panel-music.active { grid-template-columns: 1fr; } }
+    .player-stage { display: flex; flex-direction: column; align-items: center; text-align: center; justify-content: center; min-height: 340px; }
+    .player-cover {
+      width: 184px; height: 184px; border-radius: 16px; object-fit: cover;
+      box-shadow: 0 14px 36px rgba(0,0,0,0.45); border: 1px solid rgba(255,255,255,0.1);
+      background: linear-gradient(135deg, #17233b, #0f172a);
+    }
+    .player-cover-empty {
+      width: 184px; height: 184px; border-radius: 16px;
+      display: flex; align-items: center; justify-content: center; font-size: 3rem; color: var(--muted);
+      background: linear-gradient(135deg, #17233b, #0f172a); border: 1px solid var(--border);
+    }
+    .lyrics-stage {
+      height: 340px; overflow-y: auto; text-align: center; line-height: 2.1;
+      padding: 24px 12px; scroll-behavior: smooth;
+      mask-image: linear-gradient(to bottom, transparent, #000 12%, #000 88%, transparent);
+    }
     .card {
       background: var(--card); border: 1px solid var(--border); border-radius: 14px;
       padding: 16px; box-shadow: 0 8px 24px rgba(0,0,0,0.22);
@@ -378,87 +394,86 @@
   </div>
 
   <div class="tab-panel" id="panel-music">
-    <div class="card">
-      <h2>
-        <span>汽水音乐服务 (sodam-svc)</span>
-        <span id="musicBadge" class="badge" style="font-size:0.75rem;padding:3px 9px;">未检测</span>
-      </h2>
-      <label>音乐服务地址 (保存配置后生效)</label>
-      <input id="musicUrl" type="text" placeholder="http://10.0.0.20:8377" />
-      <div class="btn-row" style="margin-top:10px;">
-        <button class="primary" onclick="startMusicQR()">扫码登录汽水音乐</button>
-        <button onclick="refreshMusicStatus()">刷新状态</button>
+    <div class="card full" style="padding:12px 16px;">
+      <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;">
+        <div style="display:flex;align-items:center;gap:10px;">
+          <strong style="font-size:0.95rem;color:#cfe0ff;">汽水音乐服务</strong>
+          <span id="musicBadge" class="badge" style="font-size:0.74rem;padding:3px 9px;">未检测</span>
+          <span id="musicMeta" style="font-size:0.78rem;color:var(--muted);"></span>
+        </div>
+        <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;flex:1;max-width:560px;justify-content:flex-end;">
+          <input id="musicUrl" type="text" placeholder="http://10.0.0.20:8377" style="flex:1;min-width:190px;padding:6px 10px;font-size:0.84rem;" />
+          <button class="sm primary" onclick="startMusicQR()">扫码登录</button>
+          <button class="sm" onclick="refreshMusicStatus()">刷新</button>
+        </div>
       </div>
       <div id="musicQrWrap" style="display:none;margin-top:12px;text-align:center;">
-        <img id="musicQrImg" alt="登录二维码" style="max-width:210px;border-radius:10px;background:#fff;padding:8px;" />
+        <img id="musicQrImg" alt="登录二维码" style="max-width:200px;border-radius:10px;background:#fff;padding:8px;" />
         <div id="musicQrMsg" style="margin-top:6px;font-size:0.84rem;color:var(--muted);">请使用汽水音乐 App 扫码确认</div>
       </div>
     </div>
 
     <div class="card">
-      <h2>
-        <span>播放控制与点歌</span>
-        <span id="musicMeta" style="font-size:0.78rem;color:var(--muted);font-weight:400;"></span>
-      </h2>
-      <div style="display:flex;gap:12px;align-items:center;margin-bottom:10px;">
-        <img id="musicCover" alt="" style="display:none;width:58px;height:58px;border-radius:10px;object-fit:cover;flex-shrink:0;border:1px solid var(--border);" />
-        <div style="min-width:0;flex:1;">
-          <div id="musicTrack" style="font-weight:600;font-size:0.98rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">暂无播放</div>
-          <div id="musicSub" style="font-size:0.8rem;color:var(--muted);margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">--</div>
-        </div>
-        <span id="musicState" class="badge" style="font-size:0.74rem;padding:3px 9px;">--</span>
-      </div>
-      <div style="margin:8px 0 12px;">
-        <div class="meter-bar" style="height:6px;border-radius:999px;overflow:hidden;">
-          <div id="musicProgFill" style="height:100%;width:0%;background:linear-gradient(90deg,#0ea5e9,#a855f7);transition:width 0.3s linear;"></div>
-        </div>
-        <div style="display:flex;justify-content:space-between;font-size:0.76rem;color:var(--muted);margin-top:4px;font-family:monospace;">
-          <span id="musicPos">00:00</span>
-          <span id="musicDur">00:00</span>
-        </div>
-      </div>
-      <div class="btn-row">
-        <button onclick="musicCtrl('prev')">上一首</button>
-        <button class="primary" onclick="musicCtrl('resume')">播放 / 继续</button>
-        <button onclick="musicCtrl('pause')">暂停</button>
-        <button onclick="musicCtrl('next')">下一首</button>
-        <button onclick="musicCtrl('stop')">停止</button>
-      </div>
-      <form class="speak-bar" style="margin-top:12px;" onsubmit="searchMusic(event)">
-        <input id="musicSearchInput" type="text" placeholder="输入歌名或歌手搜索 / 直接点歌..." />
-        <button class="primary" type="submit">搜索</button>
-        <button type="button" onclick="quickPlayMusic()">直接播放</button>
-      </form>
-      <div id="musicResults" style="margin-top:10px;max-height:220px;overflow-y:auto;"></div>
-    </div>
+      <div class="player-stage">
+        <img id="musicCover" class="player-cover" alt="" style="display:none;" />
+        <div id="musicCoverEmpty" class="player-cover-empty">♪</div>
+        <div id="musicTrack" style="font-weight:700;font-size:1.12rem;margin-top:14px;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">暂无播放</div>
+        <div id="musicSub" style="font-size:0.84rem;color:var(--muted);margin-top:4px;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">--</div>
+        <span id="musicState" class="badge" style="font-size:0.72rem;padding:2px 10px;margin-top:8px;">--</span>
 
-    <div class="card full">
-      <h2>
-        <span>听歌模式</span>
-        <button class="sm" onclick="refreshMusicModes()">刷新模式</button>
-      </h2>
-      <div id="musicModesBox" class="btn-row">
-        <button class="sm" onclick="playMusicMode('个性推荐')">个性推荐</button>
+        <div style="width:100%;max-width:380px;margin:14px 0 12px;">
+          <div class="meter-bar" style="height:6px;border-radius:999px;overflow:hidden;">
+            <div id="musicProgFill" style="height:100%;width:0%;background:linear-gradient(90deg,#0ea5e9,#a855f7);transition:width 0.3s linear;"></div>
+          </div>
+          <div style="display:flex;justify-content:space-between;font-size:0.76rem;color:var(--muted);margin-top:5px;font-family:monospace;">
+            <span id="musicPos">00:00</span>
+            <span id="musicDur">00:00</span>
+          </div>
+        </div>
+
+        <div class="btn-row" style="justify-content:center;">
+          <button onclick="musicCtrl('prev')" title="上一首">⏮ 上一首</button>
+          <button class="primary" onclick="musicCtrl('resume')">▶ 播放</button>
+          <button onclick="musicCtrl('pause')">⏸ 暂停</button>
+          <button onclick="musicCtrl('next')" title="下一首">⏭ 下一首</button>
+          <button onclick="musicCtrl('stop')">⏹ 停止</button>
+        </div>
       </div>
     </div>
 
-    <div class="card full">
-      <h2>
-        <span>当前播放列表</span>
-        <span id="musicQueueCount" style="font-size:0.78rem;color:var(--muted);font-weight:400;"></span>
-      </h2>
-      <div id="musicQueueList" style="max-height:240px;overflow-y:auto;">
-        <div style="color:var(--muted);font-size:0.84rem;">暂无播放队列</div>
-      </div>
-    </div>
-
-    <div class="card full">
+    <div class="card">
       <h2>
         <span>实时歌词</span>
         <span id="musicLyricTitle" style="font-size:0.78rem;color:var(--muted);font-weight:400;"></span>
       </h2>
-      <div id="musicLyricsBox" style="max-height:240px;overflow-y:auto;text-align:center;line-height:1.9;padding:6px 0;">
-        <div style="color:var(--muted);font-size:0.84rem;">暂无歌词</div>
+      <div id="musicLyricsBox" class="lyrics-stage">
+        <div style="color:var(--muted);font-size:0.86rem;margin-top:120px;">播放歌曲后将自动显示同步歌词</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>
+        <span>听歌模式 &amp; 搜歌</span>
+        <button class="sm" onclick="refreshMusicModes()">刷新模式</button>
+      </h2>
+      <div id="musicModesBox" class="btn-row" style="margin-bottom:12px;">
+        <button class="sm primary" onclick="playMusicMode('个性推荐')">个性推荐</button>
+      </div>
+      <form class="speak-bar" onsubmit="searchMusic(event)">
+        <input id="musicSearchInput" type="text" placeholder="输入歌名、歌手或风格..." />
+        <button class="primary" type="submit">搜索</button>
+        <button type="button" onclick="quickPlayMusic()">直接播</button>
+      </form>
+      <div id="musicResults" style="margin-top:10px;max-height:220px;overflow-y:auto;"></div>
+    </div>
+
+    <div class="card">
+      <h2>
+        <span>当前播放列表</span>
+        <span id="musicQueueCount" style="font-size:0.78rem;color:var(--muted);font-weight:400;"></span>
+      </h2>
+      <div id="musicQueueList" style="max-height:310px;overflow-y:auto;">
+        <div style="color:var(--muted);font-size:0.84rem;">暂无播放队列</div>
       </div>
     </div>
   </div>
@@ -1076,6 +1091,7 @@ async function refreshMusicStatus() {
     const stateLabel = {playing: '播放中', paused: '已暂停', loading: '加载中', stopped: '已停止'}[st.state] || st.state || '--';
     document.getElementById('musicState').textContent = stateLabel;
     const cover = document.getElementById('musicCover');
+    const coverEmpty = document.getElementById('musicCoverEmpty');
     if (st.track && st.track.title) {
       document.getElementById('musicTrack').textContent = st.track.title;
       const subParts = [st.track.artist, st.track.album].filter(Boolean);
@@ -1083,13 +1099,16 @@ async function refreshMusicStatus() {
       if (st.track.cover) {
         cover.src = st.track.cover;
         cover.style.display = 'block';
+        if (coverEmpty) coverEmpty.style.display = 'none';
       } else {
         cover.style.display = 'none';
+        if (coverEmpty) coverEmpty.style.display = 'flex';
       }
     } else {
       document.getElementById('musicTrack').textContent = '暂无播放';
       document.getElementById('musicSub').textContent = '--';
       cover.style.display = 'none';
+      if (coverEmpty) coverEmpty.style.display = 'flex';
     }
     const metaParts = [];
     if (st.quality) metaParts.push(st.quality);
