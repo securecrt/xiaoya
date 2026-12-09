@@ -92,13 +92,6 @@
     .meter-wrap { margin-top: 10px; }
     .meter-bar { height: 8px; background: #0a0f1c; border-radius: 99px; overflow: hidden; border: 1px solid var(--border); }
     .meter-fill { height: 100%; width: 0%; background: linear-gradient(90deg, var(--accent), var(--green)); transition: width 0.12s; }
-    .ch-grid { display: grid; grid-template-columns: repeat(8, 1fr); gap: 6px; margin-top: 10px; align-items: end; height: 76px; }
-    .ch-col { display: flex; flex-direction: column; align-items: center; height: 100%; justify-content: flex-end; }
-    .ch-bar-bg { width: 100%; height: 48px; background: #0a0f1c; border: 1px solid var(--border); border-radius: 5px; display: flex; align-items: flex-end; overflow: hidden; }
-    .ch-bar { width: 100%; background: var(--accent); height: 0%; transition: height 0.18s; }
-    .ch-bar.dead { background: #475569; }
-    .ch-bar.loop { background: var(--purple); }
-    .ch-lbl { font-size: 0.68rem; color: var(--muted); margin-top: 3px; }
     .chat-box {
       height: 250px; overflow-y: auto; background: #0b1120; border: 1px solid var(--border);
       border-radius: 10px; padding: 10px; display: flex; flex-direction: column; gap: 8px;
@@ -252,37 +245,9 @@
   </div>
 
   <div class="tab-panel" id="panel-hardware">
-    <!-- Audio & LED Config -->
+    <!-- LED & Chime Config -->
     <div class="card">
-      <h2>音频阵列 & RGB 灯环</h2>
-      <div class="row3">
-        <div>
-          <label>麦克风通道</label>
-          <select id="micChannel">
-            <option value="avg4">4麦均值 (CH0..3)</option>
-            <option value="ch0">仅 CH0</option>
-            <option value="ch1">仅 CH1</option>
-            <option value="ch2">仅 CH2</option>
-            <option value="ch3">仅 CH3</option>
-          </select>
-        </div>
-        <div>
-          <label>麦增益 (1~16x)</label>
-          <input id="micGain" type="number" step="0.5" min="1" max="16" />
-        </div>
-        <div>
-          <label>回声处理模式</label>
-          <select id="echoMode">
-            <option value="guard">硬件回采防啸叫 (推荐)</option>
-            <option value="aec">NLMS 自适应消回声</option>
-            <option value="none">关闭 (调试用)</option>
-          </select>
-        </div>
-      </div>
-
-      <label>8 通道实时电平 (hw:0,3: CH0-3 硅麦 · CH4-5 悬空 · CH6-7 回采)</label>
-      <div id="chGrid" class="ch-grid"></div>
-
+      <h2>RGB 灯环与提示音</h2>
       <div class="row2" style="margin-top:8px;">
         <div>
           <label>灯环亮度 (0~255)</label>
@@ -329,42 +294,19 @@
       <div><label>唤醒应答内容</label><input id="wakeAckText" type="text" /></div>
     </div>
 
-    <!-- Offline Wake Word -->
+    <!-- Stock Wake Word -->
     <div class="card">
       <h2>
         <span>离线语音唤醒 (小雅小雅)</span>
-        <span id="kwsBadge" class="badge" style="font-size:0.75rem;padding:3px 9px;">检测中</span>
+        <span id="wakeBadge" class="badge" style="font-size:0.75rem;padding:3px 9px;">检测中</span>
       </h2>
       <div class="switch-row">
-        <span>启用本地离线唤醒 (待机时监听)</span>
-        <input id="kwsEnabled" type="checkbox" />
+        <span>启用语音唤醒 (待机时监听)</span>
+        <input id="wakeEnabled" type="checkbox" />
       </div>
-      <label>唤醒引擎</label>
-      <select id="kwsSource" onchange="applyWakeSourceUI()">
-        <option value="turen">原厂 turen (推荐, 低占用)</option>
-        <option value="kws">内置 KWS (sherpa-onnx, 以下参数仅此模式生效)</option>
-      </select>
-      <label>唤醒词拼音配置 (每行一条: 声母 韵母 @显示名)</label>
-      <div class="presets" id="kwsPresets" style="margin-top:4px;">
-        <span class="preset-pill" onclick="setKwsPreset('x iǎo y ǎ x iǎo y ǎ @小雅小雅\nx iáo y ǎ x iáo y ǎ @小雅小雅')">小雅小雅</span>
-        <span class="preset-pill" onclick="setKwsPreset('x iǎo y ǎ x iǎo y ǎ @小雅小雅\nx iáo y ǎ x iáo y ǎ @小雅小雅\nn ǐ h ǎo x iǎo y ǎ @你好小雅')">小雅小雅 + 你好小雅</span>
-      </div>
-      <textarea id="kwsKeywords" style="min-height:62px;font-family:monospace;font-size:0.82rem;"></textarea>
-      <div class="row3">
-        <div>
-          <label>触发阈值 (0.05~0.95)</label>
-          <input id="kwsThreshold" type="number" step="0.05" min="0.05" max="0.95" />
-        </div>
-        <div>
-          <label>奖励分 (Score)</label>
-          <input id="kwsScore" type="number" step="0.1" min="0.1" max="5.0" />
-        </div>
-        <div>
-          <label>CPU 线程 (1~4)</label>
-          <input id="kwsThreads" type="number" min="1" max="4" />
-        </div>
-      </div>
-      <div class="kv" style="margin-top:8px;"><span>最近唤醒</span><span id="kwsLastWake">暂无</span></div>
+      <div class="kv" style="margin-top:8px;"><span>唤醒引擎</span><span>原厂 turen (turenproc 常驻)</span></div>
+      <div class="kv"><span>收音链路</span><span>原厂波束 + AEC + 降噪 (30003 截获)</span></div>
+      <div class="kv"><span>最近唤醒</span><span id="wakeLast">暂无</span></div>
     </div>
 
   </div>
@@ -378,6 +320,17 @@
         <div class="kv"><span>Wi-Fi 状态</span><span id="sysWifi">--</span></div>
         <div class="kv"><span>运行时间 / 负载 / 蓝牙</span><span id="sysMisc">--</span></div>
       </div>
+    </div>
+
+    <!-- Audio pipeline debug -->
+    <div class="card full">
+      <h2>收音管线调试 (原厂 turen)</h2>
+      <div class="kv"><span>处理后音频截获 (30003)</span><span id="dbgTapConn">--</span></div>
+      <div class="kv"><span>截获流速率</span><span id="dbgTapRate">--</span></div>
+      <div class="kv"><span>截获累计块数</span><span id="dbgTapTotal">--</span></div>
+      <div class="kv"><span>当前电平 RMS / 峰值 (s16)</span><span id="dbgTapLevel">--</span></div>
+      <div class="kv"><span>唤醒事件通道 (30200)</span><span id="dbgEvents">--</span></div>
+      <div class="kv"><span>音频路由</span><span id="dbgRoute">--</span></div>
     </div>
   </div>
 </div>
@@ -396,15 +349,6 @@ const STATE_MAP = {
 
 let currentSnap = null;
 let formLoaded = false;
-
-function initChannels() {
-  const g = document.getElementById('chGrid');
-  g.innerHTML = '';
-  for (let i = 0; i < 8; i++) {
-    const cls = (i === 4 || i === 5) ? 'ch-bar dead' : (i >= 6 ? 'ch-bar loop' : 'ch-bar');
-    g.innerHTML += `<div class="ch-col"><div class="ch-bar-bg"><div id="chBar${i}" class="${cls}"></div></div><div class="ch-lbl">CH${i}</div></div>`;
-  }
-}
 
 function toast(msg, isErr = false) {
   const el = document.getElementById('toast');
@@ -459,8 +403,8 @@ function applySnapshot(s) {
     document.getElementById('volSlider').value = s.volume;
     document.getElementById('volVal').textContent = s.volume;
   }
-  updateMeters(s.mic_level, s.speaker_level, s.channel_rms);
-  updateSystem(s.system, s.bluetooth, s.wake_word);
+  updateMeters(s.mic_level, s.speaker_level);
+  updateSystem(s.system, s.bluetooth, s.wake_word, s.debug);
   renderTranscripts(s.transcripts || []);
 
   if (!formLoaded && s.config) {
@@ -492,23 +436,16 @@ function updateStateUI(st, connected, muted, bt, lastErr) {
   }
 }
 
-function updateMeters(mic, spk, ch) {
+function updateMeters(mic, spk) {
   const mp = Math.round((mic || 0) * 100);
   const sp = Math.round((spk || 0) * 100);
   document.getElementById('micPct').textContent = mp + '%';
   document.getElementById('micFill').style.width = mp + '%';
   document.getElementById('spkPct').textContent = sp + '%';
   document.getElementById('spkFill').style.width = sp + '%';
-  if (ch && ch.length === 8) {
-    for (let i = 0; i < 8; i++) {
-      const h = Math.min(100, Math.round(Math.log10(Math.max(1, ch[i])) / 4.2 * 100));
-      const bar = document.getElementById('chBar' + i);
-      if (bar) bar.style.height = h + '%';
-    }
-  }
 }
 
-function updateSystem(sys, bt, kws) {
+function updateSystem(sys, bt, wake, dbg) {
   if (sys) {
     document.getElementById('sysMem').textContent = `${sys.mem_used_mb} / ${sys.mem_total_mb} MB (可用 ${sys.mem_avail_mb} MB)`;
     document.getElementById('sysDisk').textContent = `剩余 ${sys.disk_free_mb} / ${sys.disk_total_mb} MB`;
@@ -516,47 +453,35 @@ function updateSystem(sys, bt, kws) {
     const btTxt = bt && bt.a2dp_active ? 'A2DP 开启' : (bt && bt.server_running ? '待机' : '关闭');
     document.getElementById('sysMisc').textContent = `${Math.floor((sys.uptime_sec||0)/60)} 分钟 · 负载 ${sys.load_avg || '-'} · 蓝牙 ${btTxt}`;
   }
-  if (kws) {
-    const kb = document.getElementById('kwsBadge');
-    if (!kws.available) {
-      kb.textContent = '未安装模型';
-      kb.style.borderColor = '#f59e0b';
-    } else if (!kws.enabled) {
+  if (wake) {
+    const kb = document.getElementById('wakeBadge');
+    if (!wake.enabled) {
       kb.textContent = '已关闭';
       kb.style.borderColor = '#64748b';
-    } else if (kws.ready) {
+    } else if (wake.ready) {
       kb.textContent = '监听中';
       kb.style.borderColor = '#10d876';
     } else {
-      kb.textContent = kws.running ? '加载中...' : '异常';
+      kb.textContent = '异常';
       kb.style.borderColor = '#ef4444';
     }
-    document.getElementById('kwsLastWake').textContent = kws.last_keyword
-      ? `${kws.last_keyword} (${kws.last_triggered_at || ''})`
-      : (kws.last_error ? kws.last_error : '暂无');
+    document.getElementById('wakeLast').textContent = wake.last_keyword
+      ? `${wake.last_keyword} (${wake.last_triggered_at || ''})`
+      : '暂无';
+  }
+  if (dbg) {
+    document.getElementById('dbgTapConn').textContent = dbg.tap_connected ? '已连接' : '未连接';
+    document.getElementById('dbgTapRate').textContent = `${dbg.tap_blocks_per_sec || 0} 块/秒 (正常约 100)`;
+    document.getElementById('dbgTapTotal').textContent = `${dbg.tap_total_blocks || 0}`;
+    document.getElementById('dbgTapLevel').textContent = `${Math.round(dbg.tap_rms || 0)} / ${Math.round(dbg.tap_peak || 0)}`;
+    document.getElementById('dbgEvents').textContent = dbg.turen_events_connected ? '已连接' : '未连接';
+    document.getElementById('dbgRoute').textContent = dbg.route === 'session' ? '会话中 (流送 Gemini)' : '待机 (流不送出)';
   }
 }
 
 function switchTab(name, btn) {
   document.querySelectorAll('.tab-panel').forEach(p => p.classList.toggle('active', p.id === 'panel-' + name));
   document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b === btn));
-}
-
-function setKwsPreset(val) {
-  document.getElementById('kwsKeywords').value = val;
-}
-
-// The keyword/threshold/score/thread settings only apply to the
-// built-in KWS engine; the stock turen engine has its own fixed
-// wake word (晓雅晓雅) and tuning, so grey those fields out.
-function applyWakeSourceUI() {
-  const turen = document.getElementById('kwsSource').value !== 'kws';
-  for (const id of ['kwsKeywords', 'kwsThreshold', 'kwsScore', 'kwsThreads']) {
-    document.getElementById(id).disabled = turen;
-  }
-  const p = document.getElementById('kwsPresets');
-  p.style.opacity = turen ? '0.4' : '';
-  p.style.pointerEvents = turen ? 'none' : '';
 }
 
 function renderTranscripts(list) {
@@ -612,9 +537,6 @@ function populateForm(s) {
   document.getElementById('googleSearch').checked = !!g.google_search;
 
   const a = s.config.audio;
-  document.getElementById('micChannel').value = a.mic_channel;
-  document.getElementById('micGain').value = a.mic_gain;
-  document.getElementById('echoMode').value = a.echo_mode;
   document.getElementById('chimeEnabled').checked = !!a.chime_enabled;
   document.getElementById('greetingEnabled').checked = !!a.greeting_enabled;
   document.getElementById('greetingText').value = a.greeting_text || '';
@@ -633,13 +555,7 @@ function populateForm(s) {
   document.getElementById('nightModeEnabled').checked = !!l.night_mode_enabled;
 
   const k = s.config.wake_word || {};
-  document.getElementById('kwsEnabled').checked = k.enabled !== false;
-  document.getElementById('kwsSource').value = k.source || 'turen';
-  applyWakeSourceUI();
-  document.getElementById('kwsKeywords').value = k.keywords || 'x iǎo y ǎ x iǎo y ǎ @小雅小雅\nx iáo y ǎ x iáo y ǎ @小雅小雅';
-  document.getElementById('kwsThreshold').value = k.threshold || 0.25;
-  document.getElementById('kwsScore').value = k.score || 1.5;
-  document.getElementById('kwsThreads').value = k.threads || 2;
+  document.getElementById('wakeEnabled').checked = k.enabled !== false;
 }
 
 async function saveConfig() {
@@ -658,9 +574,6 @@ async function saveConfig() {
     },
     audio: {
       volume: parseInt(document.getElementById('volSlider').value, 10),
-      mic_channel: document.getElementById('micChannel').value,
-      mic_gain: parseFloat(document.getElementById('micGain').value) || 4.0,
-      echo_mode: document.getElementById('echoMode').value,
       chime_enabled: document.getElementById('chimeEnabled').checked,
       greeting_enabled: document.getElementById('greetingEnabled').checked,
       greeting_text: document.getElementById('greetingText').value.trim(),
@@ -680,12 +593,7 @@ async function saveConfig() {
       night_brightness: parseInt(document.getElementById('nightBrightness').value, 10) || 0
     },
     wake_word: {
-      source: document.getElementById('kwsSource').value,
-      enabled: document.getElementById('kwsEnabled').checked,
-      keywords: document.getElementById('kwsKeywords').value.trim(),
-      threshold: parseFloat(document.getElementById('kwsThreshold').value) || 0.25,
-      score: parseFloat(document.getElementById('kwsScore').value) || 1.5,
-      threads: parseInt(document.getElementById('kwsThreads').value, 10) || 2
+      enabled: document.getElementById('wakeEnabled').checked
     }
   };
   const res = await fetch('/api/config', {
@@ -709,14 +617,14 @@ function startSSE() {
   es.addEventListener('transcripts', e => renderTranscripts(JSON.parse(e.data)));
   es.addEventListener('meters', e => {
     const m = JSON.parse(e.data);
-    updateMeters(m.mic_level, m.speaker_level, m.channel_rms);
+    updateMeters(m.mic_level, m.speaker_level);
     if (currentSnap) {
       updateStateUI(m.state, currentSnap.gemini_connected, currentSnap.muted, currentSnap.bluetooth_active, currentSnap.last_error);
     }
   });
   es.addEventListener('system', e => {
     const d = JSON.parse(e.data);
-    updateSystem(d.system, d.bluetooth, d.wake_word);
+    updateSystem(d.system, d.bluetooth, d.wake_word, d.debug);
   });
   es.addEventListener('wake', e => {
     const d = JSON.parse(e.data);
@@ -724,7 +632,6 @@ function startSSE() {
   });
 }
 
-initChannels();
 fetch('/api/status').then(r => r.json()).then(applySnapshot).finally(startSSE);
 </script>
 </body>
