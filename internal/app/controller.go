@@ -112,13 +112,15 @@ type Controller struct {
 	muted               bool
 	greetingActive      bool
 	wakeAckActive       bool
-	endSessionPending   bool               // end_conversation tool called; close at turn end (see tools.go)
+	endSessionPending   bool               // end_conversation / one-shot task; close at turn end (see tools.go)
+	activeToolCalls     int                // in-flight tool calls; defers endSessionPending close until tool reply completes
 	activePersonaPrompt string             // runtime persona override (reset on session end / boot)
 	musicPausedByConv   bool               // music was paused on wake/StartConversation; resume on StopConversation
 	alarming            bool               // local alarm ringtone currently sounding
 	alarmTitle          string             // title of currently sounding alarm
 	alarmCancel         context.CancelFunc // cancels active ringtone loop
-	micHoldUntil      time.Time
+	taskRestoreVol      int                // >=0 when a scheduled task temporarily boosted volume
+	micHoldUntil        time.Time
 	volume            int
 	session           *gemini.Session
 	resumeHandle      string
@@ -198,6 +200,7 @@ func NewController(cfgMgr *config.Manager, hardwareEnabled bool) *Controller {
 		musicPlayer:    music.NewStreamPlayer(hardwareEnabled),
 		state:          StateIdle,
 		volume:         vol,
+		taskRestoreVol: -1,
 		activeUserIdx:  -1,
 		activeModelIdx: -1,
 		subscribers:    make(map[chan SSEEvent]struct{}),
@@ -250,7 +253,6 @@ func (c *Controller) Start() {
 		c.buttons.Start()
 	}
 	c.syncLEDState()
-	c.taskMgr.Start()
 	go c.housekeepLoop()
 	go c.playStartupGreeting()
 }
@@ -419,10 +421,8 @@ func (c *Controller) StartConversation() error {
 func (c *Controller) StopConversation() {
 	c.playback.Flush()
 	c.StopAlarm()
-	if c.taskMgr != nil {
-		c.taskMgr.Stop()
-	}
 	c.closeSession()
+	c.restoreTaskVolume()
 
 	c.mu.Lock()
 	if c.muted {
@@ -506,10 +506,8 @@ func (c *Controller) SetMute(muted bool) {
 	if muted {
 		c.playback.Flush()
 		c.StopAlarm()
-	if c.taskMgr != nil {
-		c.taskMgr.Stop()
-	}
-	c.closeSession()
+		c.closeSession()
+		c.restoreTaskVolume()
 	}
 	c.mu.Lock()
 	c.muted = muted
@@ -548,6 +546,7 @@ func (c *Controller) SetVolume(vol int, persist bool) (int, error) {
 	}
 	c.mu.Lock()
 	c.volume = vol
+	c.taskRestoreVol = -1 // user explicitly changed volume; don't revert it after task
 	c.mu.Unlock()
 
 	c.ledCtrl.ShowVolumeOverlay((volumeRawToPct(vol)*255 + 50) / 100)
@@ -565,10 +564,8 @@ func (c *Controller) SetBluetooth(enabled bool) error {
 	if enabled {
 		c.playback.Flush()
 		c.StopAlarm()
-	if c.taskMgr != nil {
-		c.taskMgr.Stop()
-	}
-	c.closeSession()
+		c.closeSession()
+		c.restoreTaskVolume()
 		if c.cfgMgr.Get().Audio.ChimeEnabled {
 			c.playback.PlayChime(audio.ChimeBTOn)
 			time.Sleep(280 * time.Millisecond)
@@ -638,11 +635,7 @@ func (c *Controller) ApplyConfig(oldCfg, newCfg config.Config) {
 		wasActive := c.session != nil
 		c.mu.Unlock()
 		if wasActive {
-			c.StopAlarm()
-	if c.taskMgr != nil {
-		c.taskMgr.Stop()
-	}
-	c.closeSession()
+			c.closeSession()
 			go func() {
 				_ = c.StartConversation()
 			}()
@@ -682,6 +675,13 @@ func (c *Controller) PlayTestChime() {
 const stockStartupSound = "/etc/activation/custom/res/startup0.ogg"
 
 func (c *Controller) playStartupGreeting() {
+	defer func() {
+		select {
+		case <-c.stopCh:
+		default:
+			c.taskMgr.Start()
+		}
+	}()
 	cfg := c.cfgMgr.Get()
 	if !cfg.Audio.GreetingEnabled {
 		return
@@ -732,10 +732,6 @@ func (c *Controller) tryStartupSound() bool {
 	if err := c.connectSession(); err != nil {
 		log.Printf("startup gemini connectivity check failed: %v", err)
 		return false
-	}
-	c.StopAlarm()
-	if c.taskMgr != nil {
-		c.taskMgr.Stop()
 	}
 	c.closeSession()
 
@@ -851,6 +847,7 @@ func (c *Controller) closeSession() {
 	c.greetingActive = false
 	c.wakeAckActive = false
 	c.endSessionPending = false
+	c.activeToolCalls = 0
 	c.micHoldUntil = time.Time{}
 	c.mu.Unlock()
 	if sess != nil {
@@ -922,6 +919,20 @@ func (c *Controller) onButtonEvent(ev input.EventType) {
 		if c.StopAlarm() {
 			return
 		}
+		if c.musicPlayer != nil && c.musicPlayer.IsActive() {
+			c.musicPlayer.Stop()
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				defer cancel()
+				_ = c.musicClient.Pause(ctx)
+			}()
+			c.mu.Lock()
+			c.musicPausedByConv = false
+			c.mu.Unlock()
+			c.syncLEDState()
+			c.broadcastStatus()
+			return
+		}
 		c.mu.Lock()
 		st := c.state
 		c.mu.Unlock()
@@ -931,14 +942,6 @@ func (c *Controller) onButtonEvent(ev input.EventType) {
 			_ = c.StartConversation()
 		case StateIdle, StateMuted:
 			_ = c.StartConversation()
-		case StateSpeaking:
-			c.playback.Flush()
-			c.mu.Lock()
-			c.state = StateListening
-			c.lastActivityAt = time.Now()
-			c.mu.Unlock()
-			c.syncLEDState()
-			c.broadcastStatus()
 		default:
 			c.StopConversation()
 		}
@@ -1033,7 +1036,7 @@ func (c *Controller) onGeminiTurnComplete(interactionStatus string) {
 		c.wakeAckActive = false
 		c.micHoldUntil = time.Time{}
 	}
-	endPending := c.endSessionPending
+	endPending := c.endSessionPending && c.activeToolCalls == 0
 	if endPending {
 		c.endSessionPending = false
 	}
@@ -1096,11 +1099,7 @@ func (c *Controller) onGeminiGoAway(timeLeft string) {
 	}
 	log.Printf("gemini GoAway imminent (%s), reconnecting with session resumption...", timeLeft)
 	go func() {
-		c.StopAlarm()
-	if c.taskMgr != nil {
-		c.taskMgr.Stop()
-	}
-	c.closeSession()
+		c.closeSession()
 		_ = c.connectSession()
 		c.broadcastStatus()
 	}()

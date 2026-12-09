@@ -12,7 +12,53 @@ import (
 	"xiaoya-ai/internal/tasks"
 )
 
-const stockAlarmRingtone = "/usr/lua/applications/activation/res/alarm_default_ringtone.mp3"
+const (
+	stockAlarmRingtone = "/usr/lua/applications/activation/res/alarm_default_ringtone.mp3"
+	taskMinVolumePct   = 75
+)
+
+// boostTaskVolume temporarily raises hardware volume to at least taskMinVolumePct
+// (without persisting to config.json) so alarms and spoken reminders are clearly
+// audible even when the speaker was previously turned down.
+func (c *Controller) boostTaskVolume() {
+	target := volumePctToRaw(taskMinVolumePct)
+	c.mu.Lock()
+	cur := c.volume
+	if cur >= target {
+		c.mu.Unlock()
+		return
+	}
+	if c.taskRestoreVol < 0 {
+		c.taskRestoreVol = cur
+	}
+	c.volume = target
+	c.mu.Unlock()
+
+	if _, err := audio.SetMasterVolume(target); err != nil {
+		log.Printf("warn: task boost volume %d: %v", target, err)
+	}
+	log.Printf("task: temporarily raised volume %d%% -> %d%%", volumeRawToPct(cur), taskMinVolumePct)
+	c.broadcastStatus()
+}
+
+// restoreTaskVolume restores the volume saved by boostTaskVolume, if any.
+func (c *Controller) restoreTaskVolume() {
+	c.mu.Lock()
+	orig := c.taskRestoreVol
+	if orig < 0 {
+		c.mu.Unlock()
+		return
+	}
+	c.taskRestoreVol = -1
+	c.volume = orig
+	c.mu.Unlock()
+
+	if _, err := audio.SetMasterVolume(orig); err != nil {
+		log.Printf("warn: task restore volume %d: %v", orig, err)
+	}
+	log.Printf("task: restored volume -> %d%%", volumeRawToPct(orig))
+	c.broadcastStatus()
+}
 
 func (c *Controller) TaskManager() *tasks.Manager {
 	return c.taskMgr
@@ -67,10 +113,11 @@ func (c *Controller) executeScheduledTask(t tasks.Task) error {
 		return nil
 
 	case tasks.ActionAgent:
-		prompt := strings.TrimSpace(t.Payload)
-		if prompt == "" {
-			prompt = t.Title
+		raw := strings.TrimSpace(t.Payload)
+		if raw == "" {
+			raw = t.Title
 		}
+		prompt := fmt.Sprintf("这是一条已经到点的定时任务，请直接执行并用自然温暖的简短口语向主人播报结果（不要再创建新的定时任务或提醒，不要追问）：%s", raw)
 		return c.runOneShotTaskSpeech(prompt)
 
 	default:
@@ -90,15 +137,19 @@ func (c *Controller) runOneShotTaskSpeech(prompt string) error {
 		}
 		time.Sleep(2 * time.Second)
 	}
+	c.boostTaskVolume()
 	if err := c.SpeakText(prompt); err != nil {
+		c.restoreTaskVolume()
 		return err
 	}
-	c.requestSessionEnd()
+	c.requestTaskSessionEnd()
 	return nil
 }
 
 func (c *Controller) runAlarmRing(title string, maxDur time.Duration) error {
 	c.StopAlarm()
+	c.boostTaskVolume()
+	defer c.restoreTaskVolume()
 	// Pause any playing music so the alarm is heard clearly.
 	if c.musicPlayer != nil && c.musicPlayer.IsActive() {
 		c.musicPlayer.Stop()

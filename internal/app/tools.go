@@ -240,6 +240,17 @@ func (c *Controller) actionDeclarations() []gemini.FunctionDeclaration {
 
 // dispatchToolCall is the gemini client's OnToolCall callback.
 func (c *Controller) dispatchToolCall(id, name string, args map[string]any) gemini.ToolResult {
+	c.mu.Lock()
+	c.activeToolCalls++
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		if c.activeToolCalls > 0 {
+			c.activeToolCalls--
+		}
+		c.mu.Unlock()
+	}()
+
 	for _, d := range c.liveTools() {
 		if d.decl.Name == name {
 			display, res := d.run(args)
@@ -278,6 +289,17 @@ func (c *Controller) toolEndConversation(args map[string]any) (string, gemini.To
 // this call newly armed the close (a session exists and no close
 // was already pending).
 func (c *Controller) requestSessionEnd() bool {
+	return c.armSessionEnd(1*time.Second, 8*time.Second)
+}
+
+// requestTaskSessionEnd arms end-of-session close for a one-shot scheduled task
+// (speak/agent), giving enough headroom for Gemini to think, run any delegated
+// tool calls, and speak the final result before closing.
+func (c *Controller) requestTaskSessionEnd() bool {
+	return c.armSessionEnd(25*time.Second, 25*time.Second)
+}
+
+func (c *Controller) armSessionEnd(minIdle, maxWait time.Duration) bool {
 	c.mu.Lock()
 	sess := c.session
 	already := c.endSessionPending
@@ -288,14 +310,14 @@ func (c *Controller) requestSessionEnd() bool {
 	if sess == nil || already {
 		return false
 	}
-	go c.endSessionFailsafe(sess)
+	go c.endSessionFailsafe(sess, minIdle, maxWait)
 	return true
 }
 
-// endSessionFailsafe closes the session if the farewell turn does
+// endSessionFailsafe closes the session if the farewell/task turn does
 // not complete promptly. It only ever closes the exact session the
-// tool was called in.
-func (c *Controller) endSessionFailsafe(sess *gemini.Session) {
+// close was armed in.
+func (c *Controller) endSessionFailsafe(sess *gemini.Session, minIdle, maxWait time.Duration) {
 	armedAt := time.Now()
 	ticker := time.NewTicker(200 * time.Millisecond)
 	defer ticker.Stop()
@@ -304,12 +326,13 @@ func (c *Controller) endSessionFailsafe(sess *gemini.Session) {
 		cur := c.session
 		pending := c.endSessionPending
 		st := c.state
+		activeTools := c.activeToolCalls
 		c.mu.Unlock()
 		if !pending || sess == nil || cur != sess {
 			return
 		}
 		elapsed := time.Since(armedAt)
-		if elapsed >= 8*time.Second || (elapsed >= 1*time.Second && st != StateSpeaking && !c.playback.IsPlaying()) {
+		if elapsed >= maxWait || (activeTools == 0 && elapsed >= minIdle && st != StateSpeaking && !c.playback.IsPlaying()) {
 			log.Printf("tool end_conversation: closing session (elapsed=%v)", elapsed.Round(time.Millisecond))
 			c.StopConversation()
 			return

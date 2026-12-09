@@ -57,6 +57,7 @@ type Manager struct {
 	mu      sync.Mutex
 	tasks   []Task
 	synced  bool
+	started bool
 	stopCh  chan struct{}
 	doneCh  chan struct{}
 	once    sync.Once
@@ -76,6 +77,13 @@ func NewManager(path string, onTrigger func(Task) error, onChange func()) *Manag
 }
 
 func (m *Manager) Start() {
+	m.mu.Lock()
+	if m.started {
+		m.mu.Unlock()
+		return
+	}
+	m.started = true
+	m.mu.Unlock()
 	go m.loop()
 }
 
@@ -83,7 +91,12 @@ func (m *Manager) Stop() {
 	m.once.Do(func() {
 		close(m.stopCh)
 	})
-	<-m.doneCh
+	m.mu.Lock()
+	started := m.started
+	m.mu.Unlock()
+	if started {
+		<-m.doneCh
+	}
 }
 
 func (m *Manager) List() []Task {
