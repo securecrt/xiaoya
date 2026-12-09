@@ -128,11 +128,11 @@ func (c *Controller) actionTools() []toolDef {
 				Description: "查询指定城市或设备当前所在地的实时天气与未来三天天气预报。\n" +
 					"【何时必须调用】当用户询问天气、气温、降水、穿衣建议或未来几天天气预报时必须调用。\n" +
 					"【何时不要调用】用户只是在闲聊或故事中提及天气词语，而非查询天气时不要调用。\n" +
-					"【调用方式】在 location 中填写标准城市名（用户未指定城市时留空，自动使用默认所在地）；在 day 中填 today、tomorrow 或 forecast。",
+					"【调用方式】在 location 中只填写纯城市名（例如 Folsom、北京、Tokyo），不要附加国家、州、省等限定词——不要写成“美国加州 Folsom”这类短语；用户未指定城市时必须留空，自动使用默认所在地；在 day 中填 today、tomorrow 或 forecast。",
 				Parameters: &gemini.Schema{
 					Type: "OBJECT",
 					Properties: map[string]*gemini.Schema{
-						"location": {Type: "STRING", Description: "目标城市名（留空则查询默认所在地）"},
+						"location": {Type: "STRING", Description: "纯城市名，如 Folsom 或北京；不要带国家/州省前缀；留空则查询默认所在地"},
 						"day":      {Type: "STRING", Description: "查询时段：today（今天）、tomorrow（明天）或 forecast（未来三天）"},
 					},
 				},
