@@ -2,7 +2,9 @@ package app
 
 import (
 	"log"
+	"strings"
 	"time"
+	"unicode"
 
 	"xiaoya-ai/internal/gemini"
 )
@@ -34,7 +36,7 @@ import (
 // registeredTools(). Music control, calendar/butler queries, Muse
 // delegation and TV display all plug in here.
 
-type toolHandler func(args map[string]any) (display string, response map[string]any)
+type toolHandler func(args map[string]any) (display string, result gemini.ToolResult)
 
 type toolDef struct {
 	decl gemini.FunctionDeclaration
@@ -72,18 +74,18 @@ func (c *Controller) toolDeclarations() []gemini.FunctionDeclaration {
 }
 
 // dispatchToolCall is the gemini client's OnToolCall callback.
-func (c *Controller) dispatchToolCall(id, name string, args map[string]any) map[string]any {
+func (c *Controller) dispatchToolCall(id, name string, args map[string]any) gemini.ToolResult {
 	for _, d := range c.registeredTools() {
 		if d.decl.Name == name {
-			display, resp := d.run(args)
+			display, res := d.run(args)
 			log.Printf("tool call: %s args=%v -> %s", name, args, display)
 			c.appendToolTranscript(display)
-			return resp
+			return res
 		}
 	}
 	log.Printf("tool call: unknown tool %q args=%v", name, args)
 	c.appendToolTranscript("未知工具：" + name)
-	return map[string]any{"error": "unknown tool: " + name}
+	return gemini.ToolResult{Response: map[string]any{"error": "unknown tool: " + name}}
 }
 
 // toolEndConversation implements the "退下" tool: the user dismisses
@@ -91,18 +93,71 @@ func (c *Controller) dispatchToolCall(id, name string, args map[string]any) map[
 // after two minutes. The actual close waits for the model's current
 // turn to complete so its farewell is fully spoken
 // (onGeminiTurnComplete); a failsafe closes the session anyway if
-// the turn never completes.
-func (c *Controller) toolEndConversation(args map[string]any) (string, map[string]any) {
+// the turn never completes. The result is scheduled SILENT: the
+// farewell precedes the call in the same turn, and the model must
+// not generate a post-tool reply (on native-audio models that
+// extra audio generation is also what trips the server's
+// CONTENT_TYPE_AUDIO close-1007 quirk).
+func (c *Controller) toolEndConversation(args map[string]any) (string, gemini.ToolResult) {
+	c.requestSessionEnd()
+	return "end_conversation · 结束会话", gemini.ToolResult{
+		Response:   map[string]any{"result": "会话已结束。"},
+		Scheduling: "SILENT",
+	}
+}
+
+// requestSessionEnd arms the end-of-session close shared by the
+// end_conversation tool and the local dismiss-command fallback:
+// the session closes when the current turn completes, or after
+// the failsafe delay. Returns true when this call newly armed the
+// close (a session exists and no close was already pending).
+func (c *Controller) requestSessionEnd() bool {
 	c.mu.Lock()
 	sess := c.session
-	c.endSessionPending = true
-	c.mu.Unlock()
+	already := c.endSessionPending
 	if sess != nil {
-		go c.endSessionFailsafe(sess)
+		c.endSessionPending = true
 	}
-	return "end_conversation · 结束会话", map[string]any{
-		"result": "会话将在你说完这句话后立即结束。请用一句话简短告别，不要再提问，也不要开启新话题。",
+	c.mu.Unlock()
+	if sess == nil || already {
+		return false
 	}
+	go c.endSessionFailsafe(sess)
+	return true
+}
+
+// dismissPhrases are the exact utterances (after stripping spaces
+// and punctuation) that end the session via the local fallback.
+var dismissPhrases = map[string]bool{
+	"退下": true, "退下吧": true, "退下去": true, "你退下去": true,
+	"你退下吧": true, "下去": true, "下去吧": true, "没事了": true,
+	"你可以走了": true, "结束对话": true, "结束吧": true,
+}
+
+// matchDismissCommand reports whether a finalized user transcript
+// is a dismiss command ("退下" and friends). This is the
+// deterministic local fallback for end_conversation: the native
+// audio model occasionally answers "好的" without actually calling
+// the tool, and its tool path can trip a server-side close bug —
+// the transcript never lies, so an exact dismiss utterance ends
+// the session locally. Matching is deliberately tight (exact
+// phrase, or a short utterance ending in 退下/退下去） so ordinary
+// sentences merely mentioning the words never end a conversation.
+func matchDismissCommand(text string) bool {
+	t := strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) || unicode.IsPunct(r) {
+			return -1
+		}
+		return r
+	}, text)
+	if dismissPhrases[t] {
+		return true
+	}
+	if strings.Contains(t, "不要") || strings.Contains(t, "别退") {
+		return false
+	}
+	return len([]rune(t)) <= 6 &&
+		(strings.HasPrefix(t, "退下") || strings.HasSuffix(t, "退下去") || strings.HasSuffix(t, "退下"))
 }
 
 // endSessionFailsafe closes the session if the farewell turn does

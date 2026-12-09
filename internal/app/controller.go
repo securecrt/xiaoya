@@ -672,7 +672,7 @@ func (c *Controller) connectSession() error {
 	// Tool usage guidance (the tools themselves are declared in the
 	// session setup; see tools.go). Appended here rather than stored
 	// in the editable prompt so it applies to every persona preset.
-	sysPrompt += "\n\n[工具使用：你配备了工具。当用户明确表示要结束对话时（例如说「退下」「下去吧」「没事了」「你可以走了」「结束对话」），请调用 end_conversation 结束会话：先用一句话简短礼貌地告别，并同时调用该工具，会话会在你说完告别后自动关闭。用户没有结束意图时不要调用它，也不要向用户提及工具的存在。]"
+	sysPrompt += "\n\n[工具使用：你配备了工具。当用户明确表示要结束对话时（例如说「退下」「下去吧」「没事了」「你可以走了」「结束对话」），请调用 end_conversation 结束会话：先用一句话简短礼貌地告别，并同时调用该工具（只说「好的」而不实际调用工具是错误的），会话会在你说完告别后自动关闭。用户没有结束意图时不要调用它，也不要向用户提及工具的存在。]"
 
 	dial := func(googleSearch bool) (*gemini.Session, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -857,6 +857,19 @@ func (c *Controller) onGeminiAudio(pcm24k []byte) {
 
 func (c *Controller) onGeminiInputTranscript(text string, interim bool) {
 	c.appendTranscript("user", text, interim)
+	// Deterministic local fallback for the dismiss command: the
+	// model occasionally answers "好的" without actually calling
+	// end_conversation (and its tool path can trip a server-side
+	// close bug). The finalized transcript is ground truth — an
+	// exact dismiss utterance arms the same pending-close path
+	// the tool uses, so the session ends when the model's reply
+	// finishes.
+	if !interim && matchDismissCommand(text) {
+		if c.requestSessionEnd() {
+			log.Printf("local command: dismiss utterance %q, ending session", text)
+			c.appendToolTranscript("本地命令：退下 · 结束会话")
+		}
+	}
 	c.mu.Lock()
 	c.lastActivityAt = time.Now()
 	if !interim && c.state == StateListening {
@@ -957,8 +970,10 @@ func (c *Controller) onGeminiDisconnect(err error) {
 	c.mu.Lock()
 	hadSession := c.session != nil
 	c.session = nil
+	endRequested := c.endSessionPending
+	c.endSessionPending = false
 	if hadSession {
-		if err != nil && !c.muted && !c.btMgr.IsActive() && isTransientNetErr(err) {
+		if err != nil && !endRequested && !c.muted && !c.btMgr.IsActive() && isTransientNetErr(err) {
 			if time.Since(c.connectedAt) > 10*time.Second {
 				c.reconnectAttempts = 0
 			}
@@ -975,7 +990,17 @@ func (c *Controller) onGeminiDisconnect(err error) {
 			}
 		}
 		if err != nil {
-			c.lastError = err.Error()
+			if endRequested {
+				// The session was asked to end (end_conversation
+				// tool or the local dismiss fallback) and the
+				// server closed the socket instead — a known
+				// native-audio + tools quirk (close 1007,
+				// CONTENT_TYPE_AUDIO). Ending IS the requested
+				// outcome, so don't surface it as an error.
+				log.Printf("gemini disconnect after session end was requested (treated as clean end): %v", err)
+			} else {
+				c.lastError = err.Error()
+			}
 		}
 		if c.muted {
 			c.state = StateMuted
