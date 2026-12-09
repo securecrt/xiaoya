@@ -826,7 +826,7 @@ function renderTasks(list) {
           <strong>${t.title || t.id} <small style="color:#7ce8ff">[${typeLabel[t.action_type] || t.action_type}]</small></strong>
           <div style="display:flex;gap:6px;align-items:center;">
             <input type="checkbox" ${t.enabled ? 'checked' : ''} onchange="toggleTask('${t.id}', this.checked)" />
-            <button class="sm" onclick="runTaskNow('${t.id}')">立即执行</button>
+            <button class="sm" ${t.running ? 'disabled style="opacity:0.45;cursor:not-allowed;"' : ''} onclick="runTaskNow('${t.id}')">${t.running ? '执行中...' : '立即执行'}</button>
             <button class="sm" onclick="deleteTask('${t.id}')">删除</button>
           </div>
         </div>

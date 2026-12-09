@@ -88,3 +88,37 @@ func TestRepeatWeekdaysAndMissedOneShot(t *testing.T) {
 		t.Fatalf("expected missed & disabled, got %+v", list[0])
 	}
 }
+
+func TestRunNowPreventsDuplicateConcurrentExecution(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	m := NewManager("", func(task Task) error {
+		close(started)
+		<-release
+		return nil
+	}, nil)
+	task, err := m.Create(CreateInput{Title: "闹钟", ActionType: ActionRing, DelaySeconds: 600})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.RunNow(task.ID); err != nil {
+		t.Fatalf("first RunNow failed: %v", err)
+	}
+	<-started
+	if list := m.List(); len(list) != 1 || !list[0].Running {
+		t.Fatalf("expected task.Running=true while executing, got %+v", list)
+	}
+	if err := m.RunNow(task.ID); err == nil {
+		t.Fatal("expected second concurrent RunNow to be rejected")
+	}
+	close(release)
+	// Wait briefly for execute() cleanup.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if list := m.List(); !list[0].Running {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("expected task.Running=false after execution completed")
+}

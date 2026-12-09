@@ -122,6 +122,7 @@ type Controller struct {
 	alarming            bool               // local alarm ringtone currently sounding
 	alarmTitle          string             // title of currently sounding alarm
 	alarmCancel         context.CancelFunc // cancels active ringtone loop
+	alarmGen            uint64             // generation token so an older alarm's defer never clears a newer alarm
 	taskRestoreVol      int                // >=0 when a scheduled task temporarily boosted volume
 	micHoldUntil        time.Time
 	volume            int

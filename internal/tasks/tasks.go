@@ -40,6 +40,7 @@ type Task struct {
 	LastStatus string    `json:"last_status,omitempty"` // ok | error | missed
 	LastError  string    `json:"last_error,omitempty"`
 	RunCount   int       `json:"run_count"`
+	Running    bool      `json:"running,omitempty"`
 }
 
 type CreateInput struct {
@@ -59,6 +60,7 @@ type Manager struct {
 
 	mu      sync.Mutex
 	tasks   []Task
+	running map[string]bool
 	synced  bool
 	started bool
 	stopCh  chan struct{}
@@ -72,6 +74,7 @@ func NewManager(path string, onTrigger func(Task) error, onChange func()) *Manag
 		onTrigger: onTrigger,
 		onChange:  onChange,
 		nowFunc:   time.Now,
+		running:   make(map[string]bool),
 		stopCh:    make(chan struct{}),
 		doneCh:    make(chan struct{}),
 	}
@@ -107,6 +110,9 @@ func (m *Manager) List() []Task {
 	defer m.mu.Unlock()
 	out := make([]Task, len(m.tasks))
 	copy(out, m.tasks)
+	for i := range out {
+		out[i].Running = m.running[out[i].ID]
+	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Enabled != out[j].Enabled {
 			return out[i].Enabled
@@ -253,6 +259,10 @@ func (m *Manager) SetEnabled(id string, enabled bool) (Task, error) {
 
 func (m *Manager) RunNow(id string) error {
 	m.mu.Lock()
+	if m.running[id] {
+		m.mu.Unlock()
+		return fmt.Errorf("tasks: task %q is already running", id)
+	}
 	var target *Task
 	for i := range m.tasks {
 		if m.tasks[i].ID == id {
@@ -261,10 +271,13 @@ func (m *Manager) RunNow(id string) error {
 			break
 		}
 	}
-	m.mu.Unlock()
 	if target == nil {
+		m.mu.Unlock()
 		return fmt.Errorf("tasks: task %q not found", id)
 	}
+	m.running[id] = true
+	m.mu.Unlock()
+	m.notifyChange()
 	go m.execute(*target)
 	return nil
 }
@@ -343,17 +356,34 @@ func (m *Manager) tick() {
 	if changed {
 		m.notifyChange()
 	}
+	startedAny := false
 	for _, t := range due {
+		m.mu.Lock()
+		if m.running[t.ID] {
+			m.mu.Unlock()
+			continue
+		}
+		m.running[t.ID] = true
+		startedAny = true
+		m.mu.Unlock()
 		go m.execute(t)
+	}
+	if startedAny {
+		m.notifyChange()
 	}
 }
 
 func (m *Manager) execute(t Task) {
 	if m.onTrigger == nil {
+		m.mu.Lock()
+		delete(m.running, t.ID)
+		m.mu.Unlock()
+		m.notifyChange()
 		return
 	}
 	err := m.onTrigger(t)
 	m.mu.Lock()
+	delete(m.running, t.ID)
 	for i := range m.tasks {
 		if m.tasks[i].ID == t.ID {
 			if err != nil {

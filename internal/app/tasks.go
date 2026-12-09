@@ -70,6 +70,7 @@ func (c *Controller) StopAlarm() bool {
 	c.mu.Lock()
 	wasAlarming := c.alarming
 	cancel := c.alarmCancel
+	c.alarmGen++
 	c.alarming = false
 	c.alarmTitle = ""
 	c.alarmCancel = nil
@@ -78,6 +79,7 @@ func (c *Controller) StopAlarm() bool {
 		cancel()
 	}
 	if wasAlarming {
+		c.restoreTaskVolume()
 		c.syncLEDState()
 		c.broadcastStatus()
 	}
@@ -155,7 +157,6 @@ func (c *Controller) runOneShotTaskSpeech(prompt string) error {
 func (c *Controller) runAlarmRing(title string, maxDur time.Duration) error {
 	c.StopAlarm()
 	c.boostTaskVolume()
-	defer c.restoreTaskVolume()
 	// Pause any playing music so the alarm is heard clearly.
 	if c.pauseMusicPlayback() {
 		c.mu.Lock()
@@ -165,6 +166,8 @@ func (c *Controller) runAlarmRing(title string, maxDur time.Duration) error {
 
 	ctx, cancel := context.WithTimeout(context.Background(), maxDur)
 	c.mu.Lock()
+	c.alarmGen++
+	myGen := c.alarmGen
 	c.alarming = true
 	c.alarmTitle = title
 	c.alarmCancel = cancel
@@ -175,14 +178,18 @@ func (c *Controller) runAlarmRing(title string, maxDur time.Duration) error {
 	defer func() {
 		cancel()
 		c.mu.Lock()
-		if c.alarmCancel != nil {
+		stillMine := c.alarmGen == myGen
+		if stillMine {
 			c.alarming = false
 			c.alarmTitle = ""
 			c.alarmCancel = nil
 		}
 		c.mu.Unlock()
-		c.syncLEDState()
-		c.broadcastStatus()
+		if stillMine {
+			c.restoreTaskVolume()
+			c.syncLEDState()
+			c.broadcastStatus()
+		}
 	}()
 
 	soundPath := strings.TrimSpace(c.cfgMgr.Get().Audio.AlarmSound)
