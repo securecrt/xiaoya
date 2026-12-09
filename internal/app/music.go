@@ -43,6 +43,22 @@ func (c *Controller) MusicPlayTracks(ctx context.Context, tracks []music.Track, 
 	return nil
 }
 
+// pauseMusicPlayback stops the local PCM stream and asynchronously asks
+// sodam-svc to pause. Callers own musicPausedByConv because only the caller
+// knows whether playback should auto-resume afterwards.
+func (c *Controller) pauseMusicPlayback() bool {
+	if c.musicPlayer == nil || !c.musicPlayer.IsActive() {
+		return false
+	}
+	c.musicPlayer.Stop()
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = c.musicClient.Pause(ctx)
+	}()
+	return true
+}
+
 func (c *Controller) MusicPause(ctx context.Context) error {
 	c.mu.Lock()
 	c.musicPausedByConv = false

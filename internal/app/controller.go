@@ -390,9 +390,15 @@ func (c *Controller) StartConversation() error {
 	c.state = StateConnecting
 	c.reconnectAttempts = 0
 	c.lastError = ""
+	pauseMusic := c.musicPlayer != nil && c.musicPlayer.IsActive()
+	if pauseMusic {
+		c.musicPausedByConv = true
+	}
 	c.mu.Unlock()
 
-	c.pauseMusicLocal(true)
+	if pauseMusic {
+		c.pauseMusicPlayback()
+	}
 
 	c.syncLEDState()
 	c.broadcastStatus()
@@ -710,14 +716,11 @@ func (c *Controller) playStartupGreeting() {
 	}
 
 	// Wait for NTP to pull the clock out of its 2019 factory default.
-	// Durations use the monotonic clock, so the wrong wall clock does
-	// not break the timeout; only the year check reads wall time.
-	for i := 0; i < 18 && !system.ClockTrusted(time.Now()); i++ {
-		select {
-		case <-c.stopCh:
-			return
-		case <-time.After(5 * time.Second):
-		}
+	system.WaitClockTrusted(c.stopCh, 5*time.Second, 90*time.Second)
+	select {
+	case <-c.stopCh:
+		return
+	default:
 	}
 
 	for attempt := 0; attempt < 3; attempt++ {
@@ -934,7 +937,10 @@ func (c *Controller) onButtonEvent(ev input.EventType) {
 		if c.StopAlarm() {
 			return
 		}
-		if c.pauseMusicLocal(false) {
+		if c.pauseMusicPlayback() {
+			c.mu.Lock()
+			c.musicPausedByConv = false
+			c.mu.Unlock()
 			c.syncLEDState()
 			c.broadcastStatus()
 			return
@@ -1200,24 +1206,6 @@ func (c *Controller) autoReconnect(attempt int) {
 	c.mu.Unlock()
 	c.syncLEDState()
 	c.broadcastStatus()
-}
-
-// pauseMusicLocal stops the local PCM music stream and asynchronously notifies
-// sodam-svc to pause. Returns true if music was actively playing.
-func (c *Controller) pauseMusicLocal(markPausedByConv bool) bool {
-	if c.musicPlayer == nil || !c.musicPlayer.IsActive() {
-		return false
-	}
-	c.mu.Lock()
-	c.musicPausedByConv = markPausedByConv
-	c.mu.Unlock()
-	c.musicPlayer.Stop()
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		_ = c.musicClient.Pause(ctx)
-	}()
-	return true
 }
 
 // trimTranscriptsLocked caps the transcript ring buffer at 100 entries and

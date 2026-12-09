@@ -13,3 +13,10 @@ func TestClockTrusted(t *testing.T) {
 		t.Fatal("2026 clock should be trusted")
 	}
 }
+
+func TestWaitClockTrustedReturnsImmediatelyOnTrustedClock(t *testing.T) {
+	stop := make(chan struct{})
+	if !WaitClockTrusted(stop, 10*time.Millisecond, 50*time.Millisecond) {
+		t.Fatal("expected WaitClockTrusted to succeed on host clock")
+	}
+}
