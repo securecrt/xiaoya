@@ -139,8 +139,8 @@
 * **灯效与调试**：灯环亮度/配色/夜间关灯时段、按键与对话提示音开关；「系统」页带收音管线调试面板（30003 截获连接状态、块速率、当前电平 RMS/峰值、30200 事件通道、音频路由）；
 * **实时转写与文字播报**：通过 SSE 实时展示语音识别与 AI 回复文字，并支持网页直接输入文字触发语音播报。
 
-### 局域网 SearXNG 搜索服务（可选，零费用、无限次）
-在局域网主机或 NUC 上通过 Docker 启动 [`searxng/`](searxng/docker-compose.yml)（已开启 JSON 输出并关闭限流），再在音箱 Web 后台填写 `http://<主机IP>:8080` 即可供 `web_search` 工具调用（留空则自动退回内置 Bing RSS 兜底）：
+### 局域网 SearXNG 搜索服务（零费用、无限次）
+在局域网主机或 NUC 上通过 Docker 启动 [`searxng/`](searxng/docker-compose.yml)（已开启 JSON 输出并关闭限流），再在音箱 Web 后台填写 `http://<主机IP>:8080` 即可供 `web_search` 工具调用：
 
 ```sh
 cd searxng && docker compose up -d
