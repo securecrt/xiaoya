@@ -301,6 +301,7 @@ impl Player {
             self.engine.stop_and_forget();
             return;
         };
+        let next_track = self.queue.peek_next().cloned();
         let gen = self.load_gen.fetch_add(1, Ordering::SeqCst) + 1;
         self.loading = true;
         let settings = self.shared.settings_snapshot();
@@ -316,6 +317,21 @@ impl Player {
                     // while the download was in flight: drop it.
                     if load_gen.load(Ordering::SeqCst) == gen {
                         engine.load(track, cached);
+                    }
+                    // Prefetch the next track into cache while the current one plays
+                    // so "next track" switches locally with near-zero latency.
+                    if let Some(next_track) = next_track {
+                        if load_gen.load(Ordering::SeqCst) == gen {
+                            match session.download_to_cache(&next_track, vip) {
+                                Ok(_) => eprintln!(
+                                    "[svc] prefetched next: {} - {}",
+                                    next_track.title, next_track.artist
+                                ),
+                                Err(err) => {
+                                    eprintln!("[svc] prefetch {} failed: {err}", next_track.id)
+                                }
+                            }
+                        }
                     }
                 }
                 Err(err) => {
