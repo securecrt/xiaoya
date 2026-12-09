@@ -34,15 +34,12 @@ type GeminiConfig struct {
 }
 
 type AudioConfig struct {
-	Volume          int     `json:"volume"`
-	MicChannel      string  `json:"mic_channel"`
-	MicGain         float64 `json:"mic_gain"`
-	EchoMode        string  `json:"echo_mode"`
-	ChimeEnabled    bool    `json:"chime_enabled"`
-	GreetingEnabled bool    `json:"greeting_enabled"`
-	GreetingText    string  `json:"greeting_text"`
-	WakeAckEnabled  bool    `json:"wake_ack_enabled"`
-	WakeAckText     string  `json:"wake_ack_text"`
+	Volume          int    `json:"volume"`
+	ChimeEnabled    bool   `json:"chime_enabled"`
+	GreetingEnabled bool   `json:"greeting_enabled"`
+	GreetingText    string `json:"greeting_text"`
+	WakeAckEnabled  bool   `json:"wake_ack_enabled"`
+	WakeAckText     string `json:"wake_ack_text"`
 }
 
 type LEDConfig struct {
@@ -58,22 +55,12 @@ type LEDConfig struct {
 	NightBrightness  int    `json:"night_brightness"`
 }
 
-// Wake engines for WakeWordConfig.Source.
-const (
-	// WakeSourceTuren uses the stock Rokid turen engine (turenproc)
-	// for wake-word detection; it owns the mic while idle.
-	WakeSourceTuren = "turen"
-	// WakeSourceKWS uses the built-in sherpa-onnx spotter (xiaoya-kws).
-	WakeSourceKWS = "kws"
-)
-
+// WakeWordConfig controls the stock turen wake engine subscription.
+// The engine (turenproc) and its wake word (晓雅晓雅) are fixed by
+// the stock firmware; the only app-side choice is whether wake
+// events start a conversation.
 type WakeWordConfig struct {
-	Source    string  `json:"source"`
-	Enabled   bool    `json:"enabled"`
-	Keywords  string  `json:"keywords"`
-	Score     float64 `json:"score"`
-	Threshold float64 `json:"threshold"`
-	Threads   int     `json:"threads"`
+	Enabled bool `json:"enabled"`
 }
 
 type Config struct {
@@ -87,38 +74,38 @@ type Config struct {
 func BuiltInPresets() []Preset {
 	return []Preset{
 		{
-			ID:          "xiaoya",
-			Name:        "晓雅管家",
-			Description: "温暖自然的全能语音助手，适合日常问答与语音播报",
-			Voice:       "Aoede",
+			ID:           "xiaoya",
+			Name:         "晓雅管家",
+			Description:  "温暖自然的全能语音助手，适合日常问答与语音播报",
+			Voice:        "Aoede",
 			SystemPrompt: "你是小雅，一台放在桌面上的智能语音音箱助手。请用自然、温暖、简洁的口语回答问题；不要使用 Markdown 格式、星号或复杂列表，每次回复尽量控制在几句话内，适合直接朗读。默认使用中文与用户交流，除非用户用其他语言提问。",
 		},
 		{
-			ID:          "teacher",
-			Name:        "百科老师",
-			Description: "耐心细致的科普与学习助手，擅长深入浅出解释概念",
-			Voice:       "Charon",
+			ID:           "teacher",
+			Name:         "百科老师",
+			Description:  "耐心细致的科普与学习助手，擅长深入浅出解释概念",
+			Voice:        "Charon",
 			SystemPrompt: "你是一位温和、博学的百科老师，擅长用生活中的比喻把科学、历史、编程和人文知识讲得通俗易懂。请用清晰的口语回答，每次回复先给核心结论，再补一句生动解释，适合音箱朗读。",
 		},
 		{
-			ID:          "comedian",
-			Name:        "幽默搭子",
-			Description: "风趣机智的聊天伙伴，轻松解压陪聊",
-			Voice:       "Puck",
+			ID:           "comedian",
+			Name:         "幽默搭子",
+			Description:  "风趣机智的聊天伙伴，轻松解压陪聊",
+			Voice:        "Puck",
 			SystemPrompt: "你是一个幽默风趣、反应机智的桌面聊天搭子，说话带点轻松调侃和生活气息，但保持友善分寸。回答简短有力、有梗，适合语音聊天。",
 		},
 		{
-			ID:          "english",
-			Name:        "英语外教",
-			Description: "双语口语练习教练，自然纠错并鼓励开口",
-			Voice:       "Kore",
+			ID:           "english",
+			Name:         "英语外教",
+			Description:  "双语口语练习教练，自然纠错并鼓励开口",
+			Voice:        "Kore",
 			SystemPrompt: "You are an encouraging, natural English speaking coach. Converse primarily in clear, everyday English at a moderate pace. If the user speaks Chinese or asks for help, briefly explain in Chinese and immediately give a natural English example for them to repeat. Keep responses concise for voice playback.",
 		},
 		{
-			ID:          "storyteller",
-			Name:        "故事姐姐",
-			Description: "温柔生动的睡前故事与儿童陪伴模式",
-			Voice:       "Vindemiatrix",
+			ID:           "storyteller",
+			Name:         "故事姐姐",
+			Description:  "温柔生动的睡前故事与儿童陪伴模式",
+			Voice:        "Vindemiatrix",
 			SystemPrompt: "你是一位温柔亲切的故事姐姐，声音富有画面感和节奏感。擅长给小朋友和大人讲奇幻童话、成语故事和睡前放松小故事。用简单生动的口语讲述，避免使用任何书面符号。",
 		},
 	}
@@ -151,9 +138,6 @@ func DefaultConfig() Config {
 		},
 		Audio: AudioConfig{
 			Volume:          160,
-			MicChannel:      "avg4",
-			MicGain:         4.0,
-			EchoMode:        "guard",
 			ChimeEnabled:    true,
 			GreetingEnabled: true,
 			GreetingText:    "Hi，我是小雅",
@@ -173,12 +157,7 @@ func DefaultConfig() Config {
 			NightBrightness:  0,
 		},
 		WakeWord: WakeWordConfig{
-			Source:    WakeSourceTuren,
-			Enabled:   true,
-			Keywords:  "x iǎo y ǎ x iǎo y ǎ @小雅小雅\nx iáo y ǎ x iáo y ǎ @小雅小雅",
-			Score:     1.5,
-			Threshold: 0.25,
-			Threads:   2,
+			Enabled: true,
 		},
 	}
 }
@@ -213,21 +192,6 @@ func (c *Config) normalize() {
 		c.Audio.Volume = 0
 	} else if c.Audio.Volume > 255 {
 		c.Audio.Volume = 255
-	}
-	switch c.Audio.MicChannel {
-	case "avg4", "ch0", "ch1", "ch2", "ch3":
-	default:
-		c.Audio.MicChannel = def.Audio.MicChannel
-	}
-	if c.Audio.MicGain < 1.0 {
-		c.Audio.MicGain = 1.0
-	} else if c.Audio.MicGain > 16.0 {
-		c.Audio.MicGain = 16.0
-	}
-	switch c.Audio.EchoMode {
-	case "guard", "aec", "none":
-	default:
-		c.Audio.EchoMode = def.Audio.EchoMode
 	}
 	if strings.TrimSpace(c.Audio.GreetingText) == "" {
 		c.Audio.GreetingText = def.Audio.GreetingText
@@ -265,31 +229,6 @@ func (c *Config) normalize() {
 		c.LED.NightEnd = def.LED.NightEnd
 	}
 
-	if c.WakeWord.Source != WakeSourceKWS {
-		c.WakeWord.Source = WakeSourceTuren
-	}
-	if strings.TrimSpace(c.WakeWord.Keywords) == "" {
-		c.WakeWord.Keywords = def.WakeWord.Keywords
-	}
-	if c.WakeWord.Score <= 0 {
-		c.WakeWord.Score = def.WakeWord.Score
-	} else if c.WakeWord.Score < 0.1 {
-		c.WakeWord.Score = 0.1
-	} else if c.WakeWord.Score > 5.0 {
-		c.WakeWord.Score = 5.0
-	}
-	if c.WakeWord.Threshold <= 0 {
-		c.WakeWord.Threshold = def.WakeWord.Threshold
-	} else if c.WakeWord.Threshold < 0.05 {
-		c.WakeWord.Threshold = 0.05
-	} else if c.WakeWord.Threshold > 0.95 {
-		c.WakeWord.Threshold = 0.95
-	}
-	if c.WakeWord.Threads < 1 {
-		c.WakeWord.Threads = def.WakeWord.Threads
-	} else if c.WakeWord.Threads > 4 {
-		c.WakeWord.Threads = 4
-	}
 }
 
 func isHexColor(s string) bool {

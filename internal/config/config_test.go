@@ -16,14 +16,16 @@ func TestDefaultsAndPersistence(t *testing.T) {
 	if cfg.Gemini.Model != "gemini-3.8-live" {
 		t.Fatalf("unexpected default model: %s", cfg.Gemini.Model)
 	}
-	if cfg.Audio.Volume != 160 || cfg.Audio.MicChannel != "avg4" || cfg.Audio.EchoMode != "guard" {
+	if cfg.Audio.Volume != 160 {
 		t.Fatalf("unexpected audio defaults: %+v", cfg.Audio)
+	}
+	if !cfg.WakeWord.Enabled {
+		t.Fatalf("wake word should default to enabled")
 	}
 
 	updated, err := m.Update(func(c *Config) {
 		c.Gemini.APIKey = "AIzaSyTestKey1234567890"
 		c.Audio.Volume = 999 // clamped to 255
-		c.Audio.MicGain = 0.2 // clamped to 1.0
 	})
 	if err != nil {
 		t.Fatalf("Update failed: %v", err)
@@ -31,10 +33,6 @@ func TestDefaultsAndPersistence(t *testing.T) {
 	if updated.Audio.Volume != 255 {
 		t.Fatalf("expected clamped volume 255, got %d", updated.Audio.Volume)
 	}
-	if updated.Audio.MicGain != 1.0 {
-		t.Fatalf("expected clamped mic gain 1.0, got %v", updated.Audio.MicGain)
-	}
-
 	masked := updated.Masked()
 	if strings.Contains(masked.Gemini.APIKey, "TestKey") {
 		t.Fatalf("API key should be masked, got %s", masked.Gemini.APIKey)
