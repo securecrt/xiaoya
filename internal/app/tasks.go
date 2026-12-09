@@ -15,6 +15,16 @@ import (
 const (
 	stockAlarmRingtone = "/usr/lua/applications/activation/res/alarm_default_ringtone.mp3"
 	taskMinVolumePct   = 75
+
+	// Scheduled music fades in like a humane alarm clock: it
+	// starts at scheduledMusicStartPct and ramps back up to the
+	// listener's normal level (floored at scheduledMusicMinPct —
+	// wake-up music left near-silent is pointless) over
+	// scheduledMusicFadeDur.
+	scheduledMusicStartPct = 10
+	scheduledMusicMinPct   = 30
+	scheduledMusicFadeDur  = 60 * time.Second
+	volumeFadeStep         = time.Second
 )
 
 // boostTaskVolume temporarily raises hardware volume to at least taskMinVolumePct
@@ -23,6 +33,7 @@ const (
 func (c *Controller) boostTaskVolume() {
 	target := volumePctToRaw(taskMinVolumePct)
 	c.mu.Lock()
+	c.volFadeGen++ // a task boost overrides any in-flight fade-in
 	cur := c.volume
 	if cur >= target {
 		c.mu.Unlock()
@@ -58,6 +69,74 @@ func (c *Controller) restoreTaskVolume() {
 	}
 	log.Printf("task: restored volume -> %d%%", volumeRawToPct(orig))
 	c.broadcastStatus()
+}
+
+// setVolumeRaw sets the hardware volume without persisting it and
+// without disturbing task-restore state; the task volume machinery
+// (boost, fade-in) manages levels itself.
+func (c *Controller) setVolumeRaw(raw int) {
+	if _, err := audio.SetMasterVolume(raw); err != nil {
+		log.Printf("warn: amixer set Master %d: %v", raw, err)
+	}
+	c.mu.Lock()
+	c.volume = raw
+	c.mu.Unlock()
+	c.broadcastStatus()
+}
+
+// fadeVolumeTo ramps the hardware volume up to targetPct over
+// dur. It yields to everything: any other volume change (buttons,
+// web, voice tool, task boost) bumps volFadeGen and the ramp
+// stops at its next step, and it also stops if the music player
+// is no longer running — a fade must never outlive its music or
+// fight the listener for the volume knob.
+func (c *Controller) fadeVolumeTo(targetPct int, dur time.Duration) {
+	c.mu.Lock()
+	c.volFadeGen++
+	gen := c.volFadeGen
+	startPct := volumeRawToPct(c.volume)
+	c.mu.Unlock()
+	if targetPct <= startPct {
+		return
+	}
+	steps := int(dur / volumeFadeStep)
+	if steps < 1 {
+		steps = 1
+	}
+	for i := 1; i <= steps; i++ {
+		time.Sleep(volumeFadeStep)
+		c.mu.Lock()
+		stale := c.volFadeGen != gen
+		c.mu.Unlock()
+		if stale || c.musicPlayer == nil || !c.musicPlayer.IsActive() {
+			return
+		}
+		c.setVolumeRaw(volumePctToRaw(startPct + (targetPct-startPct)*i/steps))
+	}
+	log.Printf("task: music fade-in complete at %d%%", targetPct)
+}
+
+// runScheduledMusic starts scheduled music the humane way: the
+// volume first drops to a gentle floor, playback starts quietly,
+// and the volume then ramps back up to the listener's normal
+// level over the next minute — wake-up music should build, not
+// blast. If playback fails to start, the volume goes straight
+// back to normal.
+func (c *Controller) runScheduledMusic(ctx context.Context, text string) error {
+	c.mu.Lock()
+	normalPct := volumeRawToPct(c.volume)
+	c.mu.Unlock()
+	targetPct := normalPct
+	if targetPct < scheduledMusicMinPct {
+		targetPct = scheduledMusicMinPct
+	}
+	c.setVolumeRaw(volumePctToRaw(scheduledMusicStartPct))
+	if err := c.MusicPlayScheduled(ctx, text); err != nil {
+		c.setVolumeRaw(volumePctToRaw(normalPct))
+		return err
+	}
+	go c.fadeVolumeTo(targetPct, scheduledMusicFadeDur)
+	return nil
 }
 
 func (c *Controller) TaskManager() *tasks.Manager {
@@ -100,7 +179,7 @@ func (c *Controller) executeScheduledTask(t tasks.Task) error {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
-		return c.MusicPlayScheduled(ctx, query)
+		return c.runScheduledMusic(ctx, query)
 
 	case tasks.ActionStopMusic:
 		// Silent sleep-timer stop: pause music without boosting volume or waking AI speech.

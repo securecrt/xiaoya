@@ -127,6 +127,7 @@ type Controller struct {
 	alarmCancel         context.CancelFunc // cancels active ringtone loop
 	alarmGen            uint64             // generation token so an older alarm's defer never clears a newer alarm
 	taskRestoreVol      int                // >=0 when a scheduled task temporarily boosted volume
+	volFadeGen          uint64             // bumped by every volume change outside the fader; cancels any in-flight fade
 	micHoldUntil        time.Time
 	volume              int
 	session             *gemini.Session
@@ -563,6 +564,7 @@ func (c *Controller) SetVolume(vol int, persist bool) (int, error) {
 	c.mu.Lock()
 	c.volume = vol
 	c.taskRestoreVol = -1 // user explicitly changed volume; don't revert it after task
+	c.volFadeGen++        // an explicit volume change cancels any in-flight fade-in
 	c.mu.Unlock()
 
 	c.ledCtrl.ShowVolumeOverlay((volumeRawToPct(vol)*255 + 50) / 100)
