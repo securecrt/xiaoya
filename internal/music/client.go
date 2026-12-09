@@ -60,6 +60,7 @@ type Status struct {
 	QueueIndex      int     `json:"queue_index"`
 	QueueLen        int     `json:"queue_len"`
 	Queue           []Track `json:"queue,omitempty"`
+	ModeName        string  `json:"mode_name,omitempty"`
 	Error           string  `json:"error,omitempty"`
 }
 
@@ -133,12 +134,27 @@ func (c *Client) PlayTracks(ctx context.Context, tracks []Track, index int) erro
 	return c.doJSON(ctx, http.MethodPost, "/play", map[string]any{"tracks": tracks, "index": index}, nil)
 }
 
-func (c *Client) Pause(ctx context.Context) error  { return c.doJSON(ctx, http.MethodPost, "/pause", nil, nil) }
-func (c *Client) Resume(ctx context.Context) error { return c.doJSON(ctx, http.MethodPost, "/resume", nil, nil) }
-func (c *Client) Toggle(ctx context.Context) error { return c.doJSON(ctx, http.MethodPost, "/toggle", nil, nil) }
-func (c *Client) Stop(ctx context.Context) error   { return c.doJSON(ctx, http.MethodPost, "/stop", nil, nil) }
-func (c *Client) Next(ctx context.Context) error   { return c.doJSON(ctx, http.MethodPost, "/next", nil, nil) }
-func (c *Client) Prev(ctx context.Context) error   { return c.doJSON(ctx, http.MethodPost, "/prev", nil, nil) }
+func (c *Client) Pause(ctx context.Context) error {
+	return c.doJSON(ctx, http.MethodPost, "/pause", nil, nil)
+}
+func (c *Client) Resume(ctx context.Context) error {
+	return c.doJSON(ctx, http.MethodPost, "/resume", nil, nil)
+}
+func (c *Client) Toggle(ctx context.Context) error {
+	return c.doJSON(ctx, http.MethodPost, "/toggle", nil, nil)
+}
+func (c *Client) Stop(ctx context.Context) error {
+	return c.doJSON(ctx, http.MethodPost, "/stop", nil, nil)
+}
+func (c *Client) Next(ctx context.Context) error {
+	return c.doJSON(ctx, http.MethodPost, "/next", nil, nil)
+}
+func (c *Client) Prev(ctx context.Context) error {
+	return c.doJSON(ctx, http.MethodPost, "/prev", nil, nil)
+}
+func (c *Client) Seek(ctx context.Context, positionSeconds float64) error {
+	return c.doJSON(ctx, http.MethodPost, "/seek", map[string]any{"position_seconds": positionSeconds}, nil)
+}
 
 func (c *Client) Status(ctx context.Context) (Status, error) {
 	var out Status

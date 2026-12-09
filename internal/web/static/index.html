@@ -422,10 +422,8 @@
         <span id="musicState" class="badge" style="font-size:0.72rem;padding:2px 10px;margin-top:8px;">--</span>
 
         <div style="width:100%;max-width:380px;margin:14px 0 12px;">
-          <div class="meter-bar" style="height:6px;border-radius:999px;overflow:hidden;">
-            <div id="musicProgFill" style="height:100%;width:0%;background:linear-gradient(90deg,#0ea5e9,#a855f7);transition:width 0.3s linear;"></div>
-          </div>
-          <div style="display:flex;justify-content:space-between;font-size:0.76rem;color:var(--muted);margin-top:5px;font-family:monospace;">
+          <input id="musicProgRange" type="range" min="0" max="100" step="0.5" value="0" style="width:100%;cursor:pointer;" oninput="onMusicSeekInput(this.value)" onchange="commitMusicSeek(this.value)" />
+          <div style="display:flex;justify-content:space-between;font-size:0.76rem;color:var(--muted);margin-top:4px;font-family:monospace;">
             <span id="musicPos">00:00</span>
             <span id="musicDur">00:00</span>
           </div>
@@ -1006,6 +1004,10 @@ let lastMusicTracks = [];
 let currentMusicQueue = [];
 let currentLyricTrackId = '';
 let currentLyricLines = [];
+let activeMusicMode = '';
+let cachedMusicModes = [];
+let musicProgDragging = false;
+let currentMusicDur = 0;
 
 function fmtSec(sec) {
   const s = Math.max(0, Math.floor(sec || 0));
@@ -1043,33 +1045,55 @@ function renderMusicQueue(queue, curIdx, state) {
 async function playQueueAt(idx) {
   if (!currentMusicQueue.length) return;
   await postJSON('/api/music/play', {tracks: currentMusicQueue, index: idx});
-  setTimeout(refreshMusicStatus, 600);
+  await refreshMusicStatus();
+  setTimeout(refreshMusicStatus, 500);
+}
+
+function renderMusicModes() {
+  const box = document.getElementById('musicModesBox');
+  if (!box) return;
+  const all = ['个性推荐', ...cachedMusicModes];
+  box.innerHTML = all.map(name => {
+    const active = activeMusicMode === name;
+    const safe = name.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+    return `<button class="sm ${active ? 'primary' : ''}" onclick="playMusicMode('${safe}')">${name}</button>`;
+  }).join('');
 }
 
 async function refreshMusicModes() {
-  const box = document.getElementById('musicModesBox');
-  if (!box) return;
   try {
     const res = await fetch('/api/music/modes');
     if (!res.ok) return;
     const d = await res.json();
-    const modes = d.modes || [];
-    const btns = [`<button class="sm primary" onclick="playMusicMode('个性推荐')">个性推荐</button>`];
-    for (const m of modes) {
-      if (!m.text) continue;
-      const safe = m.text.replace(/'/g, "\\'");
-      btns.push(`<button class="sm" onclick="playMusicMode('${safe}')">${m.text}</button>`);
-    }
-    box.innerHTML = btns.join('');
+    cachedMusicModes = (d.modes || []).map(m => m.text).filter(Boolean);
+    renderMusicModes();
   } catch (_) {}
 }
 
 async function playMusicMode(mode) {
+  activeMusicMode = mode;
+  renderMusicModes();
   const res = await postJSON('/api/music/play_mode', {mode});
   if (res && res.ok) {
-    toast('已开启模式: ' + (res.mode || mode));
-    setTimeout(refreshMusicStatus, 600);
+    activeMusicMode = res.mode || mode;
+    renderMusicModes();
+    toast('已开启模式: ' + activeMusicMode);
+    await refreshMusicStatus();
+    setTimeout(refreshMusicStatus, 500);
   }
+}
+
+function onMusicSeekInput(val) {
+  musicProgDragging = true;
+  const sec = parseFloat(val) || 0;
+  document.getElementById('musicPos').textContent = fmtSec(sec);
+}
+
+async function commitMusicSeek(val) {
+  const sec = parseFloat(val) || 0;
+  musicProgDragging = false;
+  await postJSON('/api/music/seek', {position_seconds: sec});
+  await refreshMusicStatus();
 }
 
 async function refreshMusicStatus() {
@@ -1117,10 +1141,20 @@ async function refreshMusicStatus() {
 
     const pos = st.position_seconds || 0;
     const dur = st.duration_seconds || (st.track ? st.track.duration_seconds : 0) || 0;
-    const pct = dur > 0 ? Math.min(100, Math.max(0, (pos / dur) * 100)) : 0;
-    document.getElementById('musicProgFill').style.width = pct.toFixed(1) + '%';
-    document.getElementById('musicPos').textContent = fmtSec(pos);
+    currentMusicDur = dur;
+    const range = document.getElementById('musicProgRange');
+    if (range && !musicProgDragging) {
+      range.max = dur > 0 ? dur : 100;
+      range.value = dur > 0 ? Math.min(dur, Math.max(0, pos)) : 0;
+    }
+    if (!musicProgDragging) {
+      document.getElementById('musicPos').textContent = fmtSec(pos);
+    }
     document.getElementById('musicDur').textContent = fmtSec(dur);
+    if (typeof st.mode_name === 'string' && st.mode_name !== activeMusicMode) {
+      activeMusicMode = st.mode_name;
+      renderMusicModes();
+    }
     renderMusicQueue(st.queue || [], st.queue_index || 0, st.state || 'stopped');
     const tid = st.track && st.track.id ? st.track.id : '';
     if (tid !== currentLyricTrackId) {

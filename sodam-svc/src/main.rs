@@ -180,6 +180,7 @@ struct ServiceStatus {
     queue_index: usize,
     queue_len: usize,
     queue: Vec<TrackItem>,
+    mode_name: String,
     error: String,
 }
 
@@ -208,6 +209,7 @@ impl Shared {
 
 enum PlayerCmd {
     PlayTracks(Vec<TrackItem>, usize),
+    PlayModeTracks(Vec<TrackItem>, String),
     PlayQuery(String),
     Next,
     Prev,
@@ -215,6 +217,7 @@ enum PlayerCmd {
     Resume,
     Toggle,
     StopPlayback,
+    Seek(f64),
     SetVolume(f32),
     LoadFailed(String),
 }
@@ -224,6 +227,7 @@ struct Player {
     engine: Arc<PlaybackEngine>,
     queue: Queue,
     queue_tracks: Vec<TrackItem>,
+    mode_name: String,
     failed: HashSet<String>,
     load_gen: Arc<AtomicU64>,
     last_finished_seq: u64,
@@ -246,11 +250,22 @@ impl Player {
         match cmd {
             PlayerCmd::PlayTracks(tracks, index) => {
                 self.failed.clear();
+                self.mode_name.clear();
                 self.queue_tracks = tracks.clone();
                 self.queue.replace(tracks, index);
                 self.load_current();
+                self.heartbeat();
+            }
+            PlayerCmd::PlayModeTracks(tracks, mode_name) => {
+                self.failed.clear();
+                self.mode_name = mode_name;
+                self.queue_tracks = tracks.clone();
+                self.queue.replace(tracks, 0);
+                self.load_current();
+                self.heartbeat();
             }
             PlayerCmd::PlayQuery(query) => {
+                self.mode_name.clear();
                 let settings = self.shared.settings_snapshot();
                 let tx = self.shared.cmd_tx.clone();
                 std::thread::spawn(move || {
@@ -292,7 +307,12 @@ impl Player {
             PlayerCmd::StopPlayback => {
                 self.load_gen.fetch_add(1, Ordering::SeqCst);
                 self.loading = false;
+                self.mode_name.clear();
                 self.engine.stop_and_forget();
+            }
+            PlayerCmd::Seek(seconds) => {
+                self.engine.seek(seconds.max(0.0));
+                self.heartbeat();
             }
             PlayerCmd::SetVolume(v) => self.engine.set_volume(v.clamp(0.0, 1.0)),
             PlayerCmd::LoadFailed(track_id) => {
@@ -393,6 +413,7 @@ impl Player {
         status.queue_index = self.queue.index();
         status.queue_len = self.queue.len();
         status.queue = self.queue_tracks.clone();
+        status.mode_name = self.mode_name.clone();
         status.error = snap.error.clone();
     }
 }
@@ -400,6 +421,11 @@ impl Player {
 // ---------------------------------------------------------------------------
 // HTTP layer
 // ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct SeekRequest {
+    position_seconds: f64,
+}
 
 #[derive(Deserialize)]
 struct PlayModeRequest {
@@ -640,7 +666,7 @@ fn handle_request(shared: &Arc<Shared>, mut req: tiny_http::Request) {
                 match library::recommended_start(&session, &[]) {
                     Ok(rec) => {
                         let count = rec.tracks.len();
-                        let _ = shared.cmd_tx.send(PlayerCmd::PlayTracks(rec.tracks, 0));
+                        let _ = shared.cmd_tx.send(PlayerCmd::PlayModeTracks(rec.tracks, "个性推荐".to_string()));
                         json_response(200, serde_json::json!({"ok": true, "mode": "个性推荐", "count": count}))
                     }
                     Err(err) => json_response(502, serde_json::json!({"error": format!("加载推荐失败: {err}")})),
@@ -665,7 +691,7 @@ fn handle_request(shared: &Arc<Shared>, mut req: tiny_http::Request) {
                                 match library::recommended_scene_start(&session, scene, &[]) {
                                     Ok(rec) => {
                                         let count = rec.tracks.len();
-                                        let _ = shared.cmd_tx.send(PlayerCmd::PlayTracks(rec.tracks, 0));
+                                        let _ = shared.cmd_tx.send(PlayerCmd::PlayModeTracks(rec.tracks, name.clone()));
                                         json_response(200, serde_json::json!({"ok": true, "mode": name, "count": count}))
                                     }
                                     Err(err) => json_response(502, serde_json::json!({"error": format!("启动模式失败: {err}")})),
@@ -724,6 +750,16 @@ fn handle_request(shared: &Arc<Shared>, mut req: tiny_http::Request) {
         ("POST", "/prev") => {
             let _ = shared.cmd_tx.send(PlayerCmd::Prev);
             json_response(200, serde_json::json!({"ok": true}))
+        }
+        ("POST", "/seek") => {
+            let body = read_body(&mut req);
+            match serde_json::from_str::<SeekRequest>(&body) {
+                Ok(s) => {
+                    let _ = shared.cmd_tx.send(PlayerCmd::Seek(s.position_seconds));
+                    json_response(200, serde_json::json!({"ok": true}))
+                }
+                Err(err) => json_response(400, serde_json::json!({"error": format!("bad json: {err}")})),
+            }
         }
         ("POST", "/volume") => {
             let body = read_body(&mut req);
@@ -836,6 +872,7 @@ fn main() {
             engine: engine.clone(),
             queue: Queue::new(vec![]),
             queue_tracks: Vec::new(),
+            mode_name: String::new(),
             failed: HashSet::new(),
             load_gen: Arc::new(AtomicU64::new(0)),
             last_finished_seq: 0,

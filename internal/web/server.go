@@ -63,6 +63,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/music/modes", s.handleMusicModes)
 	s.mux.HandleFunc("/api/music/play_mode", s.handleMusicPlayMode)
 	s.mux.HandleFunc("/api/music/lyrics", s.handleMusicLyrics)
+	s.mux.HandleFunc("/api/music/seek", s.handleMusicSeek)
 	s.mux.HandleFunc("/api/tasks", s.handleTasks)
 	s.mux.HandleFunc("/api/tasks/toggle", s.handleTaskToggle)
 	s.mux.HandleFunc("/api/tasks/run", s.handleTaskRun)
