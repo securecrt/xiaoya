@@ -17,12 +17,14 @@ const (
 	taskMinVolumePct   = 75
 
 	// Scheduled music fades in like a humane alarm clock: it
-	// starts at scheduledMusicStartPct and ramps back up to the
-	// listener's normal level (floored at scheduledMusicMinPct —
-	// wake-up music left near-silent is pointless) over
-	// scheduledMusicFadeDur.
+	// starts at scheduledMusicStartPct and ramps up over
+	// scheduledMusicFadeDur to the listener's normal level,
+	// clamped into [scheduledMusicMinPct, scheduledMusicMaxPct] —
+	// never near-silent (pointless for waking up), never above
+	// 70% no matter how loud last night left the speaker.
 	scheduledMusicStartPct = 10
 	scheduledMusicMinPct   = 30
+	scheduledMusicMaxPct   = 70
 	scheduledMusicFadeDur  = 60 * time.Second
 	volumeFadeStep         = time.Second
 )
@@ -129,6 +131,9 @@ func (c *Controller) runScheduledMusic(ctx context.Context, text string) error {
 	targetPct := normalPct
 	if targetPct < scheduledMusicMinPct {
 		targetPct = scheduledMusicMinPct
+	}
+	if targetPct > scheduledMusicMaxPct {
+		targetPct = scheduledMusicMaxPct
 	}
 	c.setVolumeRaw(volumePctToRaw(scheduledMusicStartPct))
 	if err := c.MusicPlayScheduled(ctx, text); err != nil {
