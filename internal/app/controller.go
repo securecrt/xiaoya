@@ -208,6 +208,15 @@ func NewController(cfgMgr *config.Manager, hardwareEnabled bool) *Controller {
 		doneCh:         make(chan struct{}),
 	}
 
+	c.musicPlayer.SetCallbacks(
+		func(bands [6]float64) {
+			c.ledCtrl.SetMusicSpectrum(bands)
+		},
+		func(_ bool) {
+			c.syncLEDState()
+		},
+	)
+
 	if hardwareEnabled {
 		c.buttons = input.NewWatcher("", c.onButtonEvent)
 		c.turenClient = &turen.Client{
@@ -1423,6 +1432,10 @@ func (c *Controller) syncLEDState() {
 	}
 	if closing {
 		c.ledCtrl.SetState(led.StateClosing)
+		return
+	}
+	if st == StateIdle && c.musicPlayer != nil && c.musicPlayer.IsActive() {
+		c.ledCtrl.SetState(led.StateMusic)
 		return
 	}
 	c.ledCtrl.SetState(led.State(st))

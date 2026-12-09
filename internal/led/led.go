@@ -54,6 +54,7 @@ const (
 	StateSpeaking   State = "speaking"
 	StateMuted      State = "muted"
 	StateBluetooth  State = "bluetooth"
+	StateMusic      State = "music"
 	StateClosing    State = "closing"
 	StateAlarming   State = "alarming"
 	StateError      State = "error"
@@ -66,6 +67,8 @@ type Controller struct {
 	cfg         config.LEDConfig
 	state       State
 	audioLevel  float64
+	musicBands  [6]float64
+	musicHue    float64
 	volLevel    int
 	volUntil    time.Time
 	demoUntil   time.Time
@@ -186,6 +189,14 @@ func (c *Controller) SetAudioLevel(level float64) {
 	c.mu.Unlock()
 }
 
+// SetMusicSpectrum feeds real-time 6-band frequency amplitudes (0..1, bass to
+// treble) into the LED ring equalizer while StateMusic is active.
+func (c *Controller) SetMusicSpectrum(bands [6]float64) {
+	c.mu.Lock()
+	c.musicBands = bands
+	c.mu.Unlock()
+}
+
 // ShowVolumeOverlay displays a 12-LED volume bar for 1.5 seconds.
 func (c *Controller) ShowVolumeOverlay(vol int) {
 	c.mu.Lock()
@@ -276,6 +287,14 @@ func (c *Controller) renderFrame(now time.Time, elapsed float64) {
 	c.mu.Lock()
 	cfg := c.cfg
 	st := c.state
+	bands := c.musicBands
+	if st == StateMusic {
+		// Advance melody-reactive hue smoothly: slow base drift plus an extra
+		// push proportional to mid/treble melodic energy.
+		melody := (bands[2] + bands[3] + bands[4]) / 3.0
+		c.musicHue = math.Mod(c.musicHue+1.1+melody*4.2, 360.0)
+	}
+	musicHue := c.musicHue
 	volLvl := c.volLevel
 	showVol := now.Before(c.volUntil)
 	showDemo := now.Before(c.demoUntil)
@@ -379,6 +398,33 @@ func (c *Controller) renderFrame(now time.Time, elapsed float64) {
 		b := uint8(40 * pulse)
 		for i := 0; i < numRingLEDs; i++ {
 			ring[i] = [3]uint8{r, g, b}
+		}
+	case st == StateMusic:
+		// Symmetrical 6-band dynamic neon equalizer across the 12-LED ring:
+		// LEDs 0..5 (left arc) and 11..6 (right arc) mirror bass -> treble,
+		// with melody-driven hue rotation and punchy peak highlights.
+		for b := 0; b < 6; b++ {
+			lvl := bands[b]
+			if lvl < 0 {
+				lvl = 0
+			} else if lvl > 1 {
+				lvl = 1
+			}
+			// Vivid gradient across bands (bass -> mid -> treble) that shifts
+			// continuously with the melody.
+			hue := math.Mod(musicHue+float64(b)*36.0, 360.0)
+			val := 0.10 + 0.90*math.Pow(lvl, 1.1)
+			sat := 1.0
+			if lvl > 0.80 {
+				// Crisp white-hot sparkle on strong beats.
+				sat = 1.0 - (lvl-0.80)*1.6
+				if sat < 0.55 {
+					sat = 0.55
+				}
+			}
+			r, g, bl := hsvToRGB(hue, sat, val)
+			ring[b] = [3]uint8{r, g, bl}
+			ring[numRingLEDs-1-b] = [3]uint8{r, g, bl}
 		}
 	case st == StateClosing:
 		// Dim white: farewell finished, session is winding down before
