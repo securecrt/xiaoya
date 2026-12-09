@@ -20,6 +20,7 @@ const (
 	ActionRing      = "ring"
 	ActionSpeak     = "speak"
 	ActionPlayMusic = "play_music"
+	ActionStopMusic = "stop_music"
 	ActionAgent     = "agent"
 )
 
@@ -128,6 +129,8 @@ func (m *Manager) Create(in CreateInput) (Task, error) {
 				title = "闹钟"
 			case ActionPlayMusic:
 				title = "定时放歌"
+			case ActionStopMusic:
+				title = "定时关闭音乐"
 			case ActionAgent:
 				title = "定时任务"
 			default:
@@ -422,6 +425,8 @@ func normalizeAction(a string) string {
 		return ActionRing
 	case "play_music", "music":
 		return ActionPlayMusic
+	case "stop_music", "pause_music":
+		return ActionStopMusic
 	case "agent", "prompt":
 		return ActionAgent
 	default:

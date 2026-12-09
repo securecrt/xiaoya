@@ -182,7 +182,7 @@ func (c *Controller) actionTools() []toolDef {
 					"【何时必须调用】当用户要求设闹钟、设倒计时、定时提醒某件事、定时放音乐、查看已有闹钟/任务、取消/删除任务、贪睡延迟响铃、或关闭正在响的闹钟时必须调用。\n" +
 					"【何时不要调用】用户只是在聊天中提到时间或闹钟，并没有要求创建、查询或管理任务时不要调用。\n" +
 					"【调用方式】action 填 create / list / delete / dismiss / snooze：\n" +
-					"- create：按任务意图选 action_type（ring=闹钟响铃、speak=倒计时/事件语音提醒、play_music=定时播放音乐、agent=到点执行复杂AI查询/指令），相对时间优先填 delay_seconds（如10分钟后填600），绝对时间填 at（格式 YYYY-MM-DD HH:MM 或 HH:MM），周期任务填 repeat（daily / weekdays / weekends / mon,wed,fri）；title 写简短标题，payload 写具体提醒内容/歌名/AI指令；\n" +
+					"- create：按任务意图选 action_type（ring=闹钟响铃、speak=倒计时/事件语音提醒、play_music=定时播放音乐、stop_music=定时静默关闭/暂停音乐、agent=到点执行复杂AI查询/指令），相对时间优先填 delay_seconds（如10分钟后填600），绝对时间填 at（格式 YYYY-MM-DD HH:MM 或 HH:MM），周期任务填 repeat（daily / weekdays / weekends / mon,wed,fri）；title 写简短标题，payload 写具体提醒内容/歌名/AI指令；\n" +
 					"- list：列出当前全部任务；\n" +
 					"- delete：在 target 中填任务标题关键词、ID 或 all（删除全部）；\n" +
 					"- dismiss：立即关闭正在响的闹钟；\n" +
@@ -191,7 +191,7 @@ func (c *Controller) actionTools() []toolDef {
 					Type: "OBJECT",
 					Properties: map[string]*gemini.Schema{
 						"action":        {Type: "STRING", Description: "操作：create、list、delete、dismiss、snooze"},
-						"action_type":   {Type: "STRING", Description: "create 时的任务动作类型：ring（闹钟）、speak（提醒/倒计时）、play_music（定时放歌）、agent（定时AI指令）"},
+						"action_type":   {Type: "STRING", Description: "create 时的任务动作类型：ring（闹钟）、speak（提醒/倒计时）、play_music（定时放歌）、stop_music（定时关闭音乐/睡眠定时）、agent（定时AI指令）"},
 						"title":         {Type: "STRING", Description: "任务标题"},
 						"payload":       {Type: "STRING", Description: "提醒内容、音乐关键词或定时AI指令"},
 						"delay_seconds": {Type: "INTEGER", Description: "相对延迟秒数（如 5 分钟填 300）"},

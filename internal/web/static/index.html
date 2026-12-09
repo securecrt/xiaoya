@@ -420,6 +420,7 @@
               <option value="ring">闹钟响铃 (本地铃声)</option>
               <option value="speak">语音提醒 / 倒计时</option>
               <option value="play_music">定时播放音乐</option>
+              <option value="stop_music">定时关闭音乐 (静默)</option>
               <option value="agent">定时 AI 指令</option>
             </select>
           </div>
@@ -800,7 +801,7 @@ function renderTasks(list) {
     box.innerHTML = '<div style="color:var(--muted);font-size:0.86rem;">暂无定时任务，可通过语音或左侧表单创建。</div>';
     return;
   }
-  const typeLabel = {ring: '闹钟', speak: '提醒', play_music: '放歌', agent: 'AI任务'};
+  const typeLabel = {ring: '闹钟', speak: '提醒', play_music: '放歌', stop_music: '停歌', agent: 'AI任务'};
   box.innerHTML = list.map(t => {
     const fire = t.fire_at ? new Date(t.fire_at).toLocaleString('zh-CN', {hour12:false}) : '--';
     const rep = t.repeat ? ` · ${t.repeat}` : '';

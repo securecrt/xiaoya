@@ -52,8 +52,8 @@ var delegateDeclaration = gemini.FunctionDeclaration{
 // agentDeciderPrompt instructs the backend decision model. The
 // last rule is the heart of the design: decisions follow the
 // user's intent, never the mere presence of a word.
-const agentDeciderPrompt = "你是智能音箱的后台执行大脑。音箱本体只负责语音对话；凡是需要实际执行或查证的需求都转交给你决定。你必须、且只能调用一个函数作出结构化决定：\n" +
-	"1. 用户要求执行某个动作、且工具列表里有对应工具时，调用该工具并准确填写参数；\n" +
+const agentDeciderPrompt = "你是智能音箱的后台执行大脑。音箱本体只负责语音对话；凡是需要实际执行或查证的需求都转交给你决定。你必须通过函数调用作出结构化决定：\n" +
+	"1. 用户要求执行某个动作、且工具列表里有对应工具时，调用该工具并准确填写参数；如果用户一句话里包含多个独立的动作需求，可以在同一轮并行调用多个动作工具，不要遗漏；\n" +
 	"2. 用户在提问题时调用 answer_question：凭常识能可靠回答的，把简短答案写进 answer；涉及实时信息（天气、新闻、价格、营业时间、赛况等）或你不确定的事实，把 needs_search 设为 true 并在 search_query 里写清要查的内容；\n" +
 	"3. 纯闲聊、情感交流、讲笑话、或不需要任何动作与外部信息时，调用 no_action。\n" +
 	"判断依据是用户的真实意图，而不是话里是否出现某个词：用户在讲故事、引用别人的话或讨论词语本身时提到某个动作，并不等于要求执行。只有当用户确实在要求做这件事时，才调用动作工具。"
@@ -149,16 +149,49 @@ func (c *Controller) toolDelegate(args map[string]any) (string, gemini.ToolResul
 
 	switch dec.Kind {
 	case "tool":
+		calls := dec.ToolCalls
+		if len(calls) == 0 && dec.ToolName != "" {
+			calls = []decider.ToolCall{{Name: dec.ToolName, Args: dec.Args}}
+		}
+		actionMap := make(map[string]toolDef)
 		for _, d := range c.actionTools() {
-			if d.decl.Name == dec.ToolName {
-				display, res := d.run(dec.Args)
+			actionMap[d.decl.Name] = d
+		}
+		if len(calls) == 1 {
+			if d, ok := actionMap[calls[0].Name]; ok {
+				display, res := d.run(calls[0].Args)
 				return "delegate_to_agent · 后台执行 " + display, res
 			}
+			log.Printf("delegate: decider picked unknown tool %q", calls[0].Name)
+			return "delegate_to_agent · 后台选了未知工具", gemini.ToolResult{Response: map[string]any{
+				"error": "后台未能执行这个需求，请向用户致歉。",
+			}}
 		}
-		log.Printf("delegate: decider picked unknown tool %q", dec.ToolName)
-		return "delegate_to_agent · 后台选了未知工具", gemini.ToolResult{Response: map[string]any{
-			"error": "后台未能执行这个需求，请向用户致歉。",
-		}}
+		var displays []string
+		results := make([]map[string]any, 0, len(calls))
+		allSilent := true
+		for _, tc := range calls {
+			d, ok := actionMap[tc.Name]
+			if !ok {
+				log.Printf("delegate: decider picked unknown tool %q", tc.Name)
+				results = append(results, map[string]any{"tool": tc.Name, "error": "未知工具"})
+				allSilent = false
+				continue
+			}
+			display, res := d.run(tc.Args)
+			displays = append(displays, display)
+			if res.Scheduling != "SILENT" {
+				allSilent = false
+			}
+			results = append(results, map[string]any{"tool": tc.Name, "result": res.Response})
+		}
+		combined := gemini.ToolResult{
+			Response: map[string]any{"results": results},
+		}
+		if allSilent {
+			combined.Scheduling = "SILENT"
+		}
+		return "delegate_to_agent · 后台执行 " + strings.Join(displays, " + "), combined
 
 	case "answer":
 		answer := dec.Answer

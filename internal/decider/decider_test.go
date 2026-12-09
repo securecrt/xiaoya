@@ -110,3 +110,31 @@ func TestDecideHTTPError(t *testing.T) {
 		t.Fatalf("expected model error, got %v", err)
 	}
 }
+
+func TestDecideParallelToolCalls(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"candidates":[{"content":{"role":"model","parts":[` +
+			`{"functionCall":{"name":"control_music","args":{"action":"play","query":"轻音乐"}}},` +
+			`{"functionCall":{"name":"manage_task","args":{"action":"create","action_type":"stop_music","delay_seconds":300}}}` +
+			`]}}]}`))
+	}))
+	defer srv.Close()
+
+	c, err := New("k", "m", srv.URL, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec, err := c.Decide(context.Background(), "sys", nil, "放一首轻音乐，5分钟后关掉", []gemini.FunctionDeclaration{
+		{Name: "control_music"},
+		{Name: "manage_task"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dec.Kind != "tool" || len(dec.ToolCalls) != 2 {
+		t.Fatalf("expected 2 parallel tool calls, got %+v", dec)
+	}
+	if dec.ToolCalls[0].Name != "control_music" || dec.ToolCalls[1].Name != "manage_task" {
+		t.Fatalf("unexpected tool order: %+v", dec.ToolCalls)
+	}
+}

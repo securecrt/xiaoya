@@ -100,6 +100,12 @@ func (c *Controller) executeScheduledTask(t tasks.Task) error {
 		defer cancel()
 		return c.MusicPlayQuery(ctx, query)
 
+	case tasks.ActionStopMusic:
+		// Silent sleep-timer stop: pause music without boosting volume or waking AI speech.
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return c.MusicPause(ctx)
+
 	case tasks.ActionSpeak:
 		msg := strings.TrimSpace(t.Payload)
 		if msg == "" {

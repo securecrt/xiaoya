@@ -39,11 +39,18 @@ type Message struct {
 	Text string
 }
 
+// ToolCall represents a single action tool invocation returned by the decider.
+type ToolCall struct {
+	Name string
+	Args map[string]any
+}
+
 // Decision is the decider's structured verdict for one request.
 type Decision struct {
 	Kind        string         // "tool" | "answer" | "no_action"
-	ToolName    string         // Kind == "tool"
-	Args        map[string]any // Kind == "tool"
+	ToolName    string         // Kind == "tool" (first tool, for compatibility)
+	Args        map[string]any // Kind == "tool" (first tool's args)
+	ToolCalls   []ToolCall     // Kind == "tool" (all parallel tool calls in this turn)
 	Answer      string         // Kind == "answer", when NeedsSearch is false
 	NeedsSearch bool           // Kind == "answer": answer via AnswerWithSearch
 	SearchQuery string         // Kind == "answer" && NeedsSearch
@@ -335,25 +342,43 @@ func (c *Client) Decide(ctx context.Context, systemPrompt string, history []Mess
 		return Decision{}, fmt.Errorf("decider: no candidates (block: %s)", reason)
 	}
 	var text strings.Builder
+	var toolCalls []ToolCall
+	var pseudo *Decision
 	for _, part := range resp.Candidates[0].Content.Parts {
 		if part.FunctionCall != nil {
 			fc := part.FunctionCall
 			switch fc.Name {
 			case ToolAnswerQuestion:
-				d := Decision{Kind: "answer"}
-				d.Answer, _ = fc.Args["answer"].(string)
-				d.NeedsSearch, _ = fc.Args["needs_search"].(bool)
-				d.SearchQuery, _ = fc.Args["search_query"].(string)
-				return d, nil
+				if pseudo == nil {
+					d := Decision{Kind: "answer"}
+					d.Answer, _ = fc.Args["answer"].(string)
+					d.NeedsSearch, _ = fc.Args["needs_search"].(bool)
+					d.SearchQuery, _ = fc.Args["search_query"].(string)
+					pseudo = &d
+				}
 			case ToolNoAction:
-				return Decision{Kind: "no_action"}, nil
+				if pseudo == nil {
+					d := Decision{Kind: "no_action"}
+					pseudo = &d
+				}
 			default:
-				return Decision{Kind: "tool", ToolName: fc.Name, Args: fc.Args}, nil
+				toolCalls = append(toolCalls, ToolCall{Name: fc.Name, Args: fc.Args})
 			}
 		}
 		if part.Text != "" {
 			text.WriteString(part.Text)
 		}
+	}
+	if len(toolCalls) > 0 {
+		return Decision{
+			Kind:      "tool",
+			ToolName:  toolCalls[0].Name,
+			Args:      toolCalls[0].Args,
+			ToolCalls: toolCalls,
+		}, nil
+	}
+	if pseudo != nil {
+		return *pseudo, nil
 	}
 	// mode=ANY should always yield a function call; if the model
 	// answered in plain text anyway, treat the text as the answer
