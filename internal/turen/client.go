@@ -40,8 +40,8 @@ const (
 
 // Client subscribes to turenproc's event channel and invokes OnWake
 // on every LocalAwake event. It reconnects forever until stopped:
-// turenproc is stopped while a conversation owns the mic, so connect
-// failures are a normal state, not an error worth surfacing.
+// turenproc runs permanently, so a connect failure means the engine
+// is down or restarting — a state to ride out, not a fatal error.
 type Client struct {
 	Addr    string // empty means DefaultAddr
 	OnWake  func()
@@ -51,8 +51,7 @@ type Client struct {
 }
 
 // Connected reports whether the event subscription is live right
-// now. It drops during conversations (turenproc is stopped then)
-// and whenever the engine is down.
+// now.
 func (c *Client) Connected() bool { return c.connected.Load() }
 
 // Run maintains the subscription until stopCh closes.
