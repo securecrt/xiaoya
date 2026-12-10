@@ -68,6 +68,8 @@ type DebugInfo struct {
 	TapTotalBlocks       uint64  `json:"tap_total_blocks"`
 	TapRMS               float64 `json:"tap_rms"`
 	TapPeak              float64 `json:"tap_peak"`
+	MicFloorRMS          float64 `json:"mic_floor_rms"`     // adaptive ambient estimate (turen.ActivityGate)
+	MicThresholdRMS      float64 `json:"mic_threshold_rms"` // RMS a frame must exceed to count toward mic activity
 	TurenEventsConnected bool    `json:"turen_events_connected"`
 	Route                string  `json:"route"` // "session" while frames flow to Gemini, else "idle"
 }
@@ -151,6 +153,7 @@ type Controller struct {
 	lastError           string
 	lastActivityAt      time.Time
 	lastActivitySource  string
+	micGate             turen.ActivityGate // adaptive mic-activity detector (guarded by mu)
 	lastTurnDoneAt      time.Time
 	transcripts         []TranscriptEntry
 	nextTranscriptID    int64
@@ -952,6 +955,13 @@ func (c *Controller) onTapFrame(f turen.TapFrame) {
 	sess := c.session
 	st := c.state
 	muted := c.muted
+	// The activity gate's noise-floor estimate tracks ambient in
+	// every state, so it is already calibrated when a session
+	// starts; only the activity bump below is behind the routing
+	// gates. (A fixed RMS threshold here sat below the room's
+	// noise floor and reset the idle timer forever — see
+	// turen.ActivityGate.)
+	micActive := c.micGate.Observe(f.RMS)
 	c.mu.Unlock()
 
 	if muted || sess == nil || st == StateBluetooth || st == StateIdle || st == StateConnecting {
@@ -984,7 +994,7 @@ func (c *Controller) onTapFrame(f turen.TapFrame) {
 		return
 	}
 
-	if f.RMS > 180 {
+	if micActive {
 		c.mu.Lock()
 		c.bumpActivityLocked("mic")
 		c.mu.Unlock()
@@ -1405,6 +1415,8 @@ func (c *Controller) debugInfo() DebugInfo {
 	if c.session != nil {
 		d.Route = "session"
 	}
+	d.MicFloorRMS = c.micGate.Floor()
+	d.MicThresholdRMS = c.micGate.Threshold()
 	c.mu.Unlock()
 	return d
 }

@@ -589,6 +589,7 @@
       <div class="kv"><span>截获流速率</span><span id="dbgTapRate">--</span></div>
       <div class="kv"><span>截获累计块数</span><span id="dbgTapTotal">--</span></div>
       <div class="kv"><span>当前电平 RMS / 峰值 (s16)</span><span id="dbgTapLevel">--</span></div>
+      <div class="kv"><span>底噪估计 / 活动门槛 RMS</span><span id="dbgMicGate">--</span></div>
       <div class="kv"><span>唤醒事件通道 (30200)</span><span id="dbgEvents">--</span></div>
       <div class="kv"><span>音频路由</span><span id="dbgRoute">--</span></div>
     </div>
@@ -814,6 +815,7 @@ function updateSystem(sys, bt, wake, dbg) {
     document.getElementById('dbgTapRate').textContent = `${dbg.tap_blocks_per_sec || 0} 块/秒 (正常约 100)`;
     document.getElementById('dbgTapTotal').textContent = `${dbg.tap_total_blocks || 0}`;
     document.getElementById('dbgTapLevel').textContent = `${Math.round(dbg.tap_rms || 0)} / ${Math.round(dbg.tap_peak || 0)}`;
+    document.getElementById('dbgMicGate').textContent = `${Math.round(dbg.mic_floor_rms || 0)} / ${Math.round(dbg.mic_threshold_rms || 0)}`;
     document.getElementById('dbgEvents').textContent = dbg.turen_events_connected ? '已连接' : '未连接';
     document.getElementById('dbgRoute').textContent = dbg.route === 'session' ? '会话中 (流送 Gemini)' : '待机 (流不送出)';
   }
