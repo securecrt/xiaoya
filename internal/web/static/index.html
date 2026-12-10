@@ -583,6 +583,11 @@ const STATE_MAP = {
 
 let currentSnap = null;
 let catalogData = null;
+// 用户在下拉里亲手选过的值。目录重渲染（刷新名单、表单回填）时，
+// 选中值只有一个事实来源：用户选过的以用户的为准，否则用已保存
+// 的配置值。不能直接读 sel.value 猜——刚重建完选项时浏览器会
+// 默认停在第一项，那不是任何人做出的选择。
+const userPicked = {model: '', voice: ''};
 let formLoaded = false;
 let volDragging = false;
 
@@ -765,13 +770,28 @@ function modelTitle(m) {
   return parts.join(' · ');
 }
 
+// 目录里的 id 与配置里存的值大小写可能不一致（音色 API 返回小写
+// id，旧配置与内置名单里是 "Leda" 这样的首字母大写写法）。一律按
+// 不区分大小写匹配，命中后以目录里的写法为准，避免凭空多出一个
+// 内容重复的「当前使用」选项、或选中赋值对不上任何选项。
+function matchCatalogId(ids, current) {
+  if (!current) return '';
+  const want = String(current).toLowerCase();
+  for (const id of ids) {
+    if (String(id).toLowerCase() === want) return id;
+  }
+  return '';
+}
+
 function fillModelSelect(current) {
   const sel = document.getElementById('model');
   const list = ((catalogData && catalogData.live_models) || []).slice();
-  // 当前配置的模型必须永远在选项里，避免保存时被静默改掉。
-  if (current && !list.some(m => m.name === current)) list.push({name: current});
+  // 当前配置的模型必须永远在选项里，避免保存时被静默改掉；
+  // 目录里有大小写等价的条目时直接用目录条目，不另加重复项。
+  const hit = matchCatalogId(list.map(m => m.name), current);
+  if (current && !hit) list.push({name: current});
   sel.innerHTML = list.map(m => `<option value="${escapeHtml(m.name)}" title="${escapeHtml(modelTitle(m))}">${escapeHtml(m.name)}</option>`).join('');
-  if (current) sel.value = current;
+  if (current) sel.value = hit || current;
 }
 
 const VOICE_GENDER_LABELS = {female: '女声', male: '男声'};
@@ -827,8 +847,9 @@ function fillVoiceSelect(current, snapshotVoices) {
       rendered.add(v.id);
     }
   }
+  const hit = matchCatalogId(rendered, current);
   let html = '';
-  if (current && !rendered.has(current)) {
+  if (current && !hit) {
     // 当前配置的音色不在精选/中文里时也要有选项在，
     // 避免保存时被静默改掉。
     html += `<optgroup label="当前使用">${opt({id: current})}</optgroup>`;
@@ -844,7 +865,7 @@ function fillVoiceSelect(current, snapshotVoices) {
     html += `<optgroup label="中文 ${escapeHtml(code)}">` + vs.map(opt).join('') + '</optgroup>';
   }
   sel.innerHTML = html;
-  if (current) sel.value = current;
+  if (current) sel.value = hit || current;
 }
 
 function renderCatalogStatus() {
@@ -863,11 +884,12 @@ function renderCatalogStatus() {
   }
 }
 
-// 用当前目录重填三个下拉，保留正在显示/已配置的选中值。
+// 用当前目录重填模型/音色下拉。选中值的唯一来源：用户亲手选过的
+// 值优先，其次是已保存的配置；重渲染绝不把选中值改成别的。
 function applyCatalog(s) {
   const g = (s && s.config && s.config.gemini) || (currentSnap && currentSnap.config.gemini) || {};
-  fillModelSelect(document.getElementById('model').value || g.model || '');
-  fillVoiceSelect(document.getElementById('voice').value || g.voice || '', (s && s.voices) || null);
+  fillModelSelect(userPicked.model || g.model || '');
+  fillVoiceSelect(userPicked.voice || g.voice || '', (s && s.voices) || null);
   renderCatalogStatus();
 }
 
@@ -909,8 +931,9 @@ function populateForm(s) {
   const g = s.config.gemini;
   document.getElementById('keyHint').textContent = g.api_key ? `(已配置: ${g.api_key})` : '(未配置)';
   document.getElementById('apiKey').value = '';
-  document.getElementById('model').value = g.model;
-  document.getElementById('voice').value = g.voice;
+  // model / voice 两个下拉已由上面的 applyCatalog 按同一规则填好，
+  // 这里不再用配置值二次赋值——两处写同一个字段只会互相打架
+  // （大小写对不上时还会把选中项清成空白）。
   document.getElementById('apiBaseUrl').value = g.api_base_url;
   document.getElementById('proxyUrl').value = g.proxy_url || '';
   document.getElementById('systemPrompt').value = g.system_prompt;
@@ -1444,6 +1467,11 @@ async function playTrackAt(idx) {
   await postJSON('/api/music/play', {tracks: lastMusicTracks, index: idx});
   setTimeout(refreshMusicStatus, 1000);
 }
+
+// 记录用户亲手做出的选择，之后任何重渲染都以它为准。
+// 程序给 sel.value 赋值不会触发 change 事件，不会污染这里。
+document.getElementById('model').addEventListener('change', e => { userPicked.model = e.target.value; });
+document.getElementById('voice').addEventListener('change', e => { userPicked.voice = e.target.value; });
 
 loadCatalog().finally(() => {
   fetch('/api/status').then(r => r.json()).then(applySnapshot).finally(startSSE);
