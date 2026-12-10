@@ -777,20 +777,20 @@ function fillModelSelect(current) {
 const VOICE_GENDER_LABELS = {female: '女声', male: '男声'};
 const VOICE_PITCH_LABELS = {high: '高音', medium: '中音', low: '低音'};
 
-// 音色的可见标签：名字 + 性别/音高（中文）+ 人设，
-// 让 en-us-advisor-1 这类生成音色也看得懂是谁。
+// 音色的可见标签只留：名字 + 性别/音高（中文）。人设、口音、场景、
+// 描述都收进悬停提示，下拉里保持一行能看完。
 function voiceLabel(v) {
   const parts = [v.display_name || v.id];
   if (v.gender) parts.push(VOICE_GENDER_LABELS[v.gender] || v.gender);
   if (v.pitch) parts.push(VOICE_PITCH_LABELS[v.pitch] || v.pitch);
-  if (v.persona) parts.push(v.persona);
   return parts.join(' · ');
 }
 
-// 悬停提示：完整描述 + 口音 + 适用场景。
+// 悬停提示：完整描述 + 人设 + 口音 + 适用场景。
 function voiceTitle(v) {
   const parts = [];
   if (v.description) parts.push(v.description);
+  if (v.persona) parts.push(v.persona);
   if (v.accent) parts.push(v.accent);
   if (v.context) parts.push(v.context);
   return parts.join(' · ');
@@ -811,26 +811,37 @@ function fillVoiceSelect(current, snapshotVoices) {
     list = (snapshotVoices || []).map(id => ({id}));
   }
   const opt = v => `<option value="${escapeHtml(v.id)}" title="${escapeHtml(voiceTitle(v))}">${escapeHtml(voiceLabel(v))}</option>`;
+  // 分组只留两类（与目录入库时的筛选一致）：
+  // 「精选」= id 无连字符的经典命名音色；「中文 xx」= language_code
+  // 为 zh-* 的音色，按语言代码各成一组。其余语言的音色不进下拉。
+  const featured = [];
+  const zhGroups = new Map();
+  const rendered = new Set();
+  for (const v of list) {
+    if (!v.id.includes('-')) {
+      featured.push(v);
+      rendered.add(v.id);
+    } else if (v.language_code && v.language_code.startsWith('zh')) {
+      if (!zhGroups.has(v.language_code)) zhGroups.set(v.language_code, []);
+      zhGroups.get(v.language_code).push(v);
+      rendered.add(v.id);
+    }
+  }
   let html = '';
-  if (current && !list.some(v => v.id === current)) {
-    // 当前配置的音色必须永远在选项里，避免保存时被静默改掉。
+  if (current && !rendered.has(current)) {
+    // 当前配置的音色不在精选/中文里时也要有选项在，
+    // 避免保存时被静默改掉。
     html += `<optgroup label="当前使用">${opt({id: current})}</optgroup>`;
   }
-  // 按语言分组：zh-* 在前、en-* 次之、其余按语言代码字母序，
-  // 没有语言代码的归入最后的「其他」组。
-  const groups = new Map();
-  for (const v of list) {
-    const key = v.language_code || '';
-    if (!groups.has(key)) groups.set(key, []);
-    groups.get(key).push(v);
+  if (featured.length) {
+    const vs = featured.slice().sort((a, b) => a.id.localeCompare(b.id));
+    html += '<optgroup label="精选">' + vs.map(opt).join('') + '</optgroup>';
   }
-  const rank = code => code === '' ? 3 : code.startsWith('zh') ? 0 : code.startsWith('en') ? 1 : 2;
-  const codes = [...groups.keys()].sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
-  for (const code of codes) {
+  for (const code of [...zhGroups.keys()].sort()) {
     // 组内：命名音色在前、生成音色在后，各自按 id 字母序。
-    const vs = groups.get(code).slice().sort((a, b) =>
+    const vs = zhGroups.get(code).slice().sort((a, b) =>
       (isGeneratedVoice(a) - isGeneratedVoice(b)) || a.id.localeCompare(b.id));
-    html += `<optgroup label="${escapeHtml(code || '其他')}">` + vs.map(opt).join('') + '</optgroup>';
+    html += `<optgroup label="中文 ${escapeHtml(code)}">` + vs.map(opt).join('') + '</optgroup>';
   }
   sel.innerHTML = html;
   if (current) sel.value = current;

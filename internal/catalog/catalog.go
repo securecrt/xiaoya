@@ -107,7 +107,9 @@ type listModelsResponse struct {
 		SupportedGenerationMethods []string `json:"supportedGenerationMethods"`
 		SupportedActions           []string `json:"supportedActions"`
 	} `json:"models"`
-	Error *apiError `json:"error,omitempty"`
+	NextPageToken      string    `json:"nextPageToken,omitempty"`
+	NextPageTokenSnake string    `json:"next_page_token,omitempty"`
+	Error              *apiError `json:"error,omitempty"`
 }
 
 type apiError struct {
@@ -115,21 +117,34 @@ type apiError struct {
 	Status  string `json:"status"`
 }
 
-// ParseListModels extracts the Live-capable models from a ListModels
-// response body: a model belongs in the list when it supports
-// bidiGenerateContent. The wire format has carried the method list
-// under two field names across API revisions
+// pageToken picks the effective next-page token from a list
+// response. The token field has appeared under both the camelCase
+// (nextPageToken) and snake_case (next_page_token) spellings across
+// Google APIs — the Voices API uses snake_case, ListModels
+// camelCase — so both are read, snake_case first.
+func pageToken(camel, snake string) string {
+	if snake != "" {
+		return snake
+	}
+	return camel
+}
+
+// ParseListModels extracts the Live-capable models from one
+// ListModels response page: a model belongs in the list when it
+// supports bidiGenerateContent. The wire format has carried the
+// method list under two field names across API revisions
 // (supportedGenerationMethods, supportedActions); both are honored.
-// The result is sorted by name.
-func ParseListModels(data []byte) ([]Model, error) {
+// The result is sorted by name. The second return value is the
+// next-page token ("" when this is the last page).
+func ParseListModels(data []byte) (live []Model, nextPageToken string, err error) {
 	var resp listModelsResponse
 	if err := json.Unmarshal(data, &resp); err != nil {
-		return nil, fmt.Errorf("catalog: parse ListModels response: %w", err)
+		return nil, "", fmt.Errorf("catalog: parse ListModels response: %w", err)
 	}
 	if resp.Error != nil {
-		return nil, fmt.Errorf("catalog: ListModels error %s: %s", resp.Error.Status, resp.Error.Message)
+		return nil, "", fmt.Errorf("catalog: ListModels error %s: %s", resp.Error.Status, resp.Error.Message)
 	}
-	live := []Model{}
+	live = []Model{}
 	for _, m := range resp.Models {
 		name := strings.TrimPrefix(m.Name, "models/")
 		if name == "" {
@@ -153,7 +168,7 @@ func ParseListModels(data []byte) ([]Model, error) {
 		})
 	}
 	sort.Slice(live, func(i, j int) bool { return live[i].Name < live[j].Name })
-	return live, nil
+	return live, pageToken(resp.NextPageToken, resp.NextPageTokenSnake), nil
 }
 
 // --- ListVoices parsing ---
@@ -174,8 +189,9 @@ type listVoicesResponse struct {
 		LanguageCode string `json:"language_code"`
 		RegionCode   string `json:"region_code"`
 	} `json:"voices"`
-	NextPageToken string    `json:"nextPageToken,omitempty"`
-	Error         *apiError `json:"error,omitempty"`
+	NextPageToken      string    `json:"nextPageToken,omitempty"`
+	NextPageTokenSnake string    `json:"next_page_token,omitempty"`
+	Error              *apiError `json:"error,omitempty"`
 }
 
 // ParseVoices extracts the voice list from one ListVoices response
@@ -213,7 +229,7 @@ func ParseVoices(data []byte) (voices []Voice, nextPageToken string, err error) 
 		})
 	}
 	sort.Slice(voices, func(i, j int) bool { return voices[i].ID < voices[j].ID })
-	return voices, resp.NextPageToken, nil
+	return voices, pageToken(resp.NextPageToken, resp.NextPageTokenSnake), nil
 }
 
 // --- Fetch ---
@@ -276,25 +292,56 @@ func getJSON(ctx context.Context, client *http.Client, endpoint, apiKey string) 
 	return raw, nil
 }
 
-// FetchModels retrieves the Live-capable model list from ListModels.
+// FetchModels retrieves the Live-capable model list from ListModels,
+// following pagination tokens until the last page.
 func FetchModels(ctx context.Context, client *http.Client, base, apiKey string) ([]Model, error) {
-	raw, err := getJSON(ctx, client, base+"/v1beta/models?pageSize=1000", apiKey)
-	if err != nil {
-		return nil, fmt.Errorf("catalog: ListModels %w", err)
+	const maxPages = 20
+	all := []Model{}
+	pageToken := ""
+	for page := 0; page < maxPages; page++ {
+		endpoint := base + "/v1beta/models?pageSize=1000"
+		if pageToken != "" {
+			endpoint += "&pageToken=" + url.QueryEscape(pageToken)
+		}
+		raw, err := getJSON(ctx, client, endpoint, apiKey)
+		if err != nil {
+			return nil, fmt.Errorf("catalog: ListModels %w", err)
+		}
+		models, next, err := ParseListModels(raw)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, models...)
+		if next == "" {
+			break
+		}
+		pageToken = next
 	}
-	models, err := ParseListModels(raw)
-	if err != nil {
-		return nil, err
-	}
-	if len(models) == 0 {
+	if len(all) == 0 {
 		return nil, fmt.Errorf("catalog: ListModels returned no Live-capable models")
 	}
-	return models, nil
+	sort.Slice(all, func(i, j int) bool { return all[i].Name < all[j].Name })
+	return all, nil
 }
 
-// FetchVoices retrieves the full prebuilt voice list from ListVoices,
-// following pagination tokens (the preset catalog runs into the
-// thousands).
+// keepVoice is the ingest filter for the voice catalog. The full
+// preset catalog runs to thousands of voices across dozens of
+// languages, but this speaker only ever uses two slices of it: the
+// classic named catalog (single-word ids with no hyphen — achernar,
+// leda, puck, ...) and the Chinese voices (language_code zh-*),
+// which sit on the last pages of the listing. Everything else is
+// discarded at ingest and never enters the cache.
+func keepVoice(v Voice) bool {
+	if !strings.Contains(v.ID, "-") {
+		return true
+	}
+	return strings.HasPrefix(v.LanguageCode, "zh")
+}
+
+// FetchVoices retrieves the prebuilt voice list from ListVoices,
+// following pagination tokens through every page (the Chinese
+// voices sit at the very end of the listing), and keeps only the
+// voices keepVoice admits.
 func FetchVoices(ctx context.Context, client *http.Client, base, apiKey string) ([]Voice, error) {
 	const maxPages = 20
 	all := []Voice{}
@@ -312,7 +359,11 @@ func FetchVoices(ctx context.Context, client *http.Client, base, apiKey string) 
 		if err != nil {
 			return nil, err
 		}
-		all = append(all, voices...)
+		for _, v := range voices {
+			if keepVoice(v) {
+				all = append(all, v)
+			}
+		}
 		if next == "" {
 			break
 		}

@@ -3,6 +3,8 @@ package catalog
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
@@ -88,9 +90,12 @@ func voiceIDs(list []Voice) []string {
 }
 
 func TestParseListModelsClassifies(t *testing.T) {
-	live, err := ParseListModels([]byte(listModelsFixture))
+	live, next, err := ParseListModels([]byte(listModelsFixture))
 	if err != nil {
 		t.Fatalf("ParseListModels: %v", err)
+	}
+	if next != "" {
+		t.Errorf("nextPageToken = %q, want empty (fixture has no token)", next)
 	}
 	// Only bidiGenerateContent-capable models, sorted by name; the
 	// text-only flash and the image model stay out.
@@ -116,9 +121,27 @@ func TestParseListModelsClassifies(t *testing.T) {
 }
 
 func TestParseListModelsErrorPayload(t *testing.T) {
-	_, err := ParseListModels([]byte(`{"error": {"message": "API key not valid", "status": "INVALID_ARGUMENT"}}`))
+	_, _, err := ParseListModels([]byte(`{"error": {"message": "API key not valid", "status": "INVALID_ARGUMENT"}}`))
 	if err == nil || !strings.Contains(err.Error(), "API key not valid") {
 		t.Fatalf("expected API error to surface, got %v", err)
+	}
+}
+
+// The next-page token is read under both spellings: ListModels
+// answers camelCase, the Voices API snake_case, and the parser must
+// not care which one a given response used.
+func TestParseListModelsNextPageToken(t *testing.T) {
+	for _, fixture := range []string{
+		`{"models": [], "nextPageToken": "camel-tok"}`,
+		`{"models": [], "next_page_token": "snake-tok"}`,
+	} {
+		_, next, err := ParseListModels([]byte(fixture))
+		if err != nil {
+			t.Fatalf("ParseListModels(%s): %v", fixture, err)
+		}
+		if !strings.HasSuffix(next, "-tok") {
+			t.Errorf("fixture %s: nextPageToken = %q, want a token", fixture, next)
+		}
 	}
 }
 
@@ -154,6 +177,83 @@ func TestParseVoices(t *testing.T) {
 	}
 	if byID["Leda"].DisplayName != "Leda" {
 		t.Errorf("Leda display name lost: %+v", byID["Leda"])
+	}
+}
+
+// The real Voices API spells the pagination field snake_case
+// (next_page_token) — captured on-device after a refresh stopped at
+// page 1 (exactly 1000 voices, nothing past en-ZA) because only the
+// camelCase spelling was read.
+func TestParseVoicesSnakeCaseToken(t *testing.T) {
+	_, next, err := ParseVoices([]byte(`{"voices": [], "next_page_token": "snake-tok"}`))
+	if err != nil {
+		t.Fatalf("ParseVoices: %v", err)
+	}
+	if next != "snake-tok" {
+		t.Errorf("nextPageToken = %q, want snake-tok", next)
+	}
+}
+
+// Two-page ListVoices over HTTP: page 1 carries the snake_case
+// token, page 2 is reached through it. The merged result must span
+// both pages AND pass the ingest filter: the classic named voice
+// and the page-2 Chinese voice are kept; the hyphenated non-Chinese
+// voices on both pages are dropped.
+func TestFetchVoicesPaginationAndFilter(t *testing.T) {
+	page1 := `{"voices": [
+		{"id": "achernar", "display_name": "Achernar", "language_code": "en-US", "gender": "female", "pitch": "high"},
+		{"id": "en-us-advisor-1", "display_name": "Advisor 1", "language_code": "en-US", "gender": "male", "pitch": "medium"}
+	], "next_page_token": "page2"}`
+	page2 := `{"voices": [
+		{"id": "zh-cn-assistant-1", "display_name": "Assistant 1", "language_code": "zh-CN", "gender": "female", "pitch": "medium"},
+		{"id": "fr-fr-advisor-1", "display_name": "Advisor 1", "language_code": "fr-FR", "gender": "male", "pitch": "low"}
+	]}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Query().Get("pageToken") == "page2" {
+			_, _ = w.Write([]byte(page2))
+			return
+		}
+		_, _ = w.Write([]byte(page1))
+	}))
+	defer srv.Close()
+
+	voices, err := FetchVoices(context.Background(), srv.Client(), srv.URL, "test-key")
+	if err != nil {
+		t.Fatalf("FetchVoices: %v", err)
+	}
+	if got, want := voiceIDs(voices), []string{"achernar", "zh-cn-assistant-1"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("fetched voices = %v, want %v (page-2 zh voice kept, en/fr generated voices filtered)", got, want)
+	}
+}
+
+// FetchModels follows the same pagination discipline: a Live model
+// that only appears on page 2 must land in the result.
+func TestFetchModelsPagination(t *testing.T) {
+	page1 := `{"models": [
+		{"name": "models/gemini-4-live", "displayName": "Gemini 4 Live",
+		 "supportedGenerationMethods": ["bidiGenerateContent"]}
+	], "next_page_token": "page2"}`
+	page2 := `{"models": [
+		{"name": "models/gemini-3.8-live", "displayName": "Gemini 3.8 Live",
+		 "supportedGenerationMethods": ["bidiGenerateContent"]}
+	]}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Query().Get("pageToken") == "page2" {
+			_, _ = w.Write([]byte(page2))
+			return
+		}
+		_, _ = w.Write([]byte(page1))
+	}))
+	defer srv.Close()
+
+	models, err := FetchModels(context.Background(), srv.Client(), srv.URL, "test-key")
+	if err != nil {
+		t.Fatalf("FetchModels: %v", err)
+	}
+	if got, want := modelNames(models), []string{"gemini-3.8-live", "gemini-4-live"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("fetched models = %v, want %v", got, want)
 	}
 }
 
