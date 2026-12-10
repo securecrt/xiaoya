@@ -35,14 +35,14 @@ type ClientConfig struct {
 }
 
 type Callbacks struct {
-	OnAudio           func(pcm24k []byte)
-	OnInputTranscript func(text string, interim bool)
+	OnAudio            func(pcm24k []byte)
+	OnInputTranscript  func(text string, interim bool)
 	OnOutputTranscript func(text string)
-	OnInterrupted     func()
-	OnTurnComplete    func(interactionStatus string)
-	OnSessionHandle   func(handle string)
-	OnGoAway          func(timeLeft string)
-	OnDisconnect      func(err error)
+	OnInterrupted      func()
+	OnTurnComplete     func(interactionStatus string)
+	OnSessionHandle    func(handle string)
+	OnGoAway           func(timeLeft string)
+	OnDisconnect       func(err error)
 	// OnToolCall executes one model function invocation asynchronously
 	// in its own goroutine and returns the result sent back to the
 	// model. A nil callback (or a nil Response) answers the call with
@@ -55,6 +55,17 @@ type Callbacks struct {
 type ToolResult struct {
 	Response   map[string]any
 	Scheduling string // "", "WHEN_IDLE", or "SILENT"
+}
+
+// ConnectStats breaks one connection attempt into the transport
+// dial (DNS/TCP/TLS/WebSocket upgrade, through any proxy) and the
+// setup handshake (setup message write to setupComplete). It is
+// returned on failure too, so callers can account for downgrade
+// retries that each pay a fresh dial+setup.
+type ConnectStats struct {
+	DialDuration  time.Duration
+	SetupDuration time.Duration
+	SetupBytes    int
 }
 
 type Session struct {
@@ -74,28 +85,34 @@ type Session struct {
 
 // Connect dials the Gemini Live WebSocket endpoint, performs the Setup handshake,
 // and starts the background message receive loop.
-func Connect(ctx context.Context, cfg ClientConfig, cb Callbacks) (*Session, error) {
+func Connect(ctx context.Context, cfg ClientConfig, cb Callbacks) (*Session, ConnectStats, error) {
+	var stats ConnectStats
 	if strings.TrimSpace(cfg.APIKey) == "" {
-		return nil, &Error{Kind: ErrKindConfig, Message: "gemini api_key is not configured"}
+		return nil, stats, &Error{Kind: ErrKindConfig, Message: "gemini api_key is not configured"}
 	}
 	wsURL, err := buildWSURL(cfg.BaseURL, cfg.APIKey)
 	if err != nil {
-		return nil, &Error{Kind: ErrKindConfig, Op: "build ws url", Err: err}
+		return nil, stats, &Error{Kind: ErrKindConfig, Op: "build ws url", Err: err}
 	}
 
 	dialer, err := buildDialer(cfg.ProxyURL)
 	if err != nil {
-		return nil, &Error{Kind: ErrKindConfig, Op: "build dialer", Err: err}
+		return nil, stats, &Error{Kind: ErrKindConfig, Op: "build dialer", Err: err}
 	}
 
+	dialStart := time.Now()
 	conn, resp, err := dialer.DialContext(ctx, wsURL, nil)
+	stats.DialDuration = time.Since(dialStart)
 	if err != nil {
-		return nil, classifyDialError(resp, err)
+		return nil, stats, classifyDialError(resp, err)
 	}
 
 	s := &Session{
-		conn:          conn,
-		audioCh:       make(chan []byte, 32),
+		conn: conn,
+		// Sized to hold a full pre-roll burst (5 s of 40 ms frames
+		// buffered during connect) plus live margin, so flushing it
+		// cannot drop its own head.
+		audioCh:       make(chan []byte, 160),
 		closedCh:      make(chan struct{}),
 		cb:            cb,
 		answeredCalls: make(map[string]bool),
@@ -110,9 +127,18 @@ func Connect(ctx context.Context, cfg ClientConfig, cb Callbacks) (*Session, err
 		ResumeHandle:  cfg.ResumeHandle,
 		Functions:     cfg.Functions,
 	})
-	if err := s.writeJSON(setupMsg); err != nil {
+	setupStart := time.Now()
+	setupRaw, err := json.Marshal(setupMsg)
+	if err != nil {
 		_ = conn.Close()
-		return nil, fmt.Errorf("send setup: %w", err)
+		return nil, stats, fmt.Errorf("marshal setup: %w", err)
+	}
+	setupRaw = append(setupRaw, '\n')
+	stats.SetupBytes = len(setupRaw)
+	if err := s.writeRaw(setupRaw); err != nil {
+		stats.SetupDuration = time.Since(setupStart)
+		_ = conn.Close()
+		return nil, stats, fmt.Errorf("send setup: %w", err)
 	}
 
 	// Wait for setupComplete before returning the active session.
@@ -120,8 +146,9 @@ func Connect(ctx context.Context, cfg ClientConfig, cb Callbacks) (*Session, err
 	for {
 		_, data, err := conn.ReadMessage()
 		if err != nil {
+			stats.SetupDuration = time.Since(setupStart)
 			_ = conn.Close()
-			return nil, classifyWSError("wait setupComplete", err, cfg.ResumeHandle != "")
+			return nil, stats, classifyWSError("wait setupComplete", err, cfg.ResumeHandle != "")
 		}
 		var msg ServerMessage
 		if err := json.Unmarshal(data, &msg); err != nil {
@@ -131,11 +158,12 @@ func Connect(ctx context.Context, cfg ClientConfig, cb Callbacks) (*Session, err
 			break
 		}
 	}
+	stats.SetupDuration = time.Since(setupStart)
 	_ = conn.SetReadDeadline(time.Time{})
 
 	go s.writeLoop()
 	go s.readLoop()
-	return s, nil
+	return s, stats, nil
 }
 
 func (s *Session) SendAudio(pcm16k []byte) error {
@@ -199,6 +227,21 @@ func (s *Session) writeJSON(v any) error {
 	defer s.writeMu.Unlock()
 	_ = s.conn.SetWriteDeadline(time.Now().Add(8 * time.Second))
 	return s.conn.WriteJSON(v)
+}
+
+func (s *Session) writeRaw(raw []byte) error {
+	if s.conn == nil {
+		return errors.New("session not connected")
+	}
+	select {
+	case <-s.closedCh:
+		return errors.New("session closed")
+	default:
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	_ = s.conn.SetWriteDeadline(time.Now().Add(8 * time.Second))
+	return s.conn.WriteMessage(websocket.TextMessage, raw)
 }
 
 func (s *Session) writeLoop() {

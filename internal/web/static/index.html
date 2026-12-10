@@ -599,6 +599,8 @@
       <div class="kv"><span>底噪估计 / 活动门槛 RMS</span><span id="dbgMicGate">--</span></div>
       <div class="kv"><span>唤醒事件通道 (30200)</span><span id="dbgEvents">--</span></div>
       <div class="kv"><span>音频路由</span><span id="dbgRoute">--</span></div>
+      <div class="kv"><span>最近会话延迟 (连接)</span><span id="dbgLatencyConnect">--</span></div>
+      <div class="kv"><span>最近会话延迟 (首响)</span><span id="dbgLatencyAnswer">--</span></div>
     </div>
   </div>
 </div>
@@ -840,7 +842,15 @@ function updateSystem(sys, bt, wake, dbg) {
     document.getElementById('dbgTapLevel').textContent = `${Math.round(dbg.tap_rms || 0)} / ${Math.round(dbg.tap_peak || 0)}`;
     document.getElementById('dbgMicGate').textContent = `${Math.round(dbg.mic_floor_rms || 0)} / ${Math.round(dbg.mic_threshold_rms || 0)}`;
     document.getElementById('dbgEvents').textContent = dbg.turen_events_connected ? '已连接' : '未连接';
-    document.getElementById('dbgRoute').textContent = dbg.route === 'session' ? '会话中 (流送 Gemini)' : '待机 (流不送出)';
+    document.getElementById('dbgRoute').textContent = dbg.route === 'session' ? '会话中 (流送 Gemini)' : dbg.route === 'preroll' ? '预缓冲中 (连接/应答期间存话)' : '待机 (流不送出)';
+    const lat = dbg.latency || {};
+    const fmtMs = v => (v === undefined || v === null || v < 0) ? '--' : (v >= 1000 ? (v / 1000).toFixed(2) + 's' : v + 'ms');
+    document.getElementById('dbgLatencyConnect').textContent = lat.source
+      ? `${lat.source} ${lat.started_at || ''} · 预处理 ${fmtMs(lat.preconnect_ms)} · 拨号 ${fmtMs(lat.dial_ms)} · setup ${fmtMs(lat.setup_ms)} (${Math.round((lat.setup_bytes || 0) / 102.4) / 10}KB${lat.connect_attempts > 1 ? ' ×' + lat.connect_attempts : ''}) · 就绪 ${fmtMs(lat.setup_complete_ms)}`
+      : '--';
+    document.getElementById('dbgLatencyAnswer').textContent = lat.source
+      ? `应答 ${fmtMs(lat.ack_audio_ms)}→${fmtMs(lat.ack_done_ms)} · 预缓冲 ${fmtMs(lat.buffered_ms)} · 麦克风开 ${fmtMs(lat.mic_open_ms)} · 首转写 ${fmtMs(lat.first_transcript_ms)} · 首声 ${fmtMs(lat.first_audio_ms)} · 播放 ${fmtMs(lat.playback_ms)}`
+      : '--';
   }
 }
 

@@ -64,15 +64,16 @@ type WakeStatus struct {
 // the admin UI's debug panel: is the processed-audio tap flowing,
 // how fast, and how loud.
 type DebugInfo struct {
-	TapConnected         bool    `json:"tap_connected"`
-	TapBlocksPerSec      int     `json:"tap_blocks_per_sec"`
-	TapTotalBlocks       uint64  `json:"tap_total_blocks"`
-	TapRMS               float64 `json:"tap_rms"`
-	TapPeak              float64 `json:"tap_peak"`
-	MicFloorRMS          float64 `json:"mic_floor_rms"`     // adaptive ambient estimate (turen.ActivityGate)
-	MicThresholdRMS      float64 `json:"mic_threshold_rms"` // RMS a frame must exceed to count toward mic activity
-	TurenEventsConnected bool    `json:"turen_events_connected"`
-	Route                string  `json:"route"` // "session" while frames flow to Gemini, else "idle"
+	TapConnected         bool           `json:"tap_connected"`
+	TapBlocksPerSec      int            `json:"tap_blocks_per_sec"`
+	TapTotalBlocks       uint64         `json:"tap_total_blocks"`
+	TapRMS               float64        `json:"tap_rms"`
+	TapPeak              float64        `json:"tap_peak"`
+	MicFloorRMS          float64        `json:"mic_floor_rms"`     // adaptive ambient estimate (turen.ActivityGate)
+	MicThresholdRMS      float64        `json:"mic_threshold_rms"` // RMS a frame must exceed to count toward mic activity
+	TurenEventsConnected bool           `json:"turen_events_connected"`
+	Route                string         `json:"route"` // "session", "preroll" (buffering during connect/ack), or "idle"
+	Latency              SessionLatency `json:"latency"`
 }
 
 // IdleStatus is the debug view of the session idle timer. RemainingSec
@@ -150,11 +151,22 @@ type Controller struct {
 	taskRestoreVol      int                // >=0 when a scheduled task temporarily boosted volume
 	volFadeGen          uint64             // bumped by every volume change outside the fader; cancels any in-flight fade
 	micHoldUntil        time.Time
-	volume              int
-	session             *gemini.Session
-	resumeHandle        string
-	reconnectAttempts   int
-	connectedAt         time.Time
+	// preroll buffers tap frames from a wake/manual start until the
+	// session can hear (setupComplete, plus the wake ack when one
+	// runs); nil when the mic routes live. See preroll.go.
+	preroll *prerollBuffer
+	// wakeAckPending is set from wake start until the ack turn
+	// completes, so pre-roll is not flushed into the ack's mic hold.
+	wakeAckPending bool
+	// Latency instrumentation for the last cold start (latency.go).
+	latencyTrace      *latencyTrace
+	lastLatency       SessionLatency
+	latencySeq        uint64
+	volume            int
+	session           *gemini.Session
+	resumeHandle      string
+	reconnectAttempts int
+	connectedAt       time.Time
 	// lastError is the current-state banner text (plain language);
 	// lastErrorDetail is the raw underlying error behind it. Both
 	// are cleared whenever the condition resolves: a session
@@ -261,6 +273,8 @@ func NewController(cfgMgr *config.Manager, hardwareEnabled bool) *Controller {
 		stopCh:         make(chan struct{}),
 		doneCh:         make(chan struct{}),
 	}
+
+	c.playback.OnTaggedWrite = c.onPlaybackTaggedWrite
 
 	c.musicPlayer.SetCallbacks(
 		func(bands [6]float64) {
@@ -544,6 +558,17 @@ func (c *Controller) Snapshot() StatusSnapshot {
 
 // StartConversation connects to Gemini Live (if not already connected) and starts listening.
 func (c *Controller) StartConversation() error {
+	return c.startConversation("start", time.Now(), false)
+}
+
+// startConversation is StartConversation with an origin for latency
+// measurement and, for wake starts, the spoken ack. Feedback is
+// two-stage and truthful: flashing-blue connecting from the wake
+// event ("heard you, connecting"), then the ready beep and steady
+// listening LED only after setupComplete. Tap audio is pre-roll
+// buffered throughout (preroll.go), so early speech is safe even
+// before the ready signal.
+func (c *Controller) startConversation(source string, origin time.Time, wakeAck bool) error {
 	c.mu.Lock()
 	if c.muted {
 		c.muted = false
@@ -554,6 +579,8 @@ func (c *Controller) StartConversation() error {
 		c.mu.Lock()
 	}
 	if c.session != nil {
+		c.discardPrerollLocked()
+		c.wakeAckPending = false
 		if c.state == StateSpeaking {
 			c.playback.Flush()
 		}
@@ -568,43 +595,96 @@ func (c *Controller) StartConversation() error {
 	c.state = StateConnecting
 	c.reconnectAttempts = 0
 	c.clearLastErrorLocked()
+	trace := c.beginLatencyTraceLocked(source, origin)
+	if source != "text" && c.preroll == nil {
+		c.preroll = &prerollBuffer{}
+	}
+	if wakeAck && c.wakeAckConfigured() {
+		c.wakeAckPending = true
+	}
 	pauseMusic := c.musicPlayer != nil && c.musicPlayer.IsActive()
 	if pauseMusic {
 		c.musicPausedByConv = true
 	}
 	c.mu.Unlock()
 
+	// Flashing connecting indication first, before any synchronous
+	// work (music pause) that could delay it.
+	c.syncLEDState()
 	if pauseMusic {
 		c.pauseMusicPlayback()
 	}
-
-	c.syncLEDState()
 	c.broadcastStatus()
 
-	if c.cfgMgr.Get().Audio.ChimeEnabled {
-		c.playback.PlayChime(audio.ChimeStart)
-	}
+	connectStart := time.Now()
+	c.mu.Lock()
+	c.lastLatency.PreconnectMs = trace.since(connectStart)
+	c.mu.Unlock()
 
-	if err := c.connectSession(); err != nil {
+	stats, attempts, err := c.connectSession()
+	if err != nil {
 		c.mu.Lock()
 		c.state = StateIdle
+		c.wakeAckPending = false
+		c.discardPrerollLocked()
+		c.recordConnectLatencyLocked(connectStart, stats, attempts)
 		c.setErrorLocked(err)
+		c.finishLatencyTraceLocked(trace, "connect-error")
 		c.mu.Unlock()
 		c.ledCtrl.TriggerError()
+		if c.cfgMgr.Get().Audio.ChimeEnabled {
+			c.playback.PlayChime(audio.ChimeError)
+		}
 		c.syncLEDState()
 		c.broadcastStatus()
 		return err
 	}
 
+	readyAt := time.Now()
 	c.mu.Lock()
-	if c.state == StateConnecting {
+	ready := c.state == StateConnecting && !c.muted
+	if ready {
 		c.state = StateListening
 	}
+	trace.session = c.session
+	sess := c.session
+	c.recordConnectLatencyLocked(connectStart, stats, attempts)
+	c.lastLatency.SetupCompleteMs = trace.since(readyAt)
 	c.bumpActivityLocked("start")
+	if ready && !wakeAck {
+		c.flushPrerollLocked(sess)
+	}
 	c.mu.Unlock()
+	if !ready {
+		c.mu.Lock()
+		c.discardPrerollLocked()
+		c.wakeAckPending = false
+		c.mu.Unlock()
+		c.syncLEDState()
+		c.broadcastStatus()
+		return nil
+	}
+	// The session can hear now: listening LED + ready beep, in that
+	// order, only at this point.
 	c.syncLEDState()
+	if c.cfgMgr.Get().Audio.ChimeEnabled {
+		c.playback.PlayChime(audio.ChimeStart)
+	}
 	c.broadcastStatus()
+	if wakeAck {
+		c.playWakeAck()
+	}
 	return nil
+}
+
+// recordConnectLatencyLocked stores the connect-stage breakdown.
+// Caller holds c.mu.
+func (c *Controller) recordConnectLatencyLocked(connectStart time.Time, stats gemini.ConnectStats, attempts int) {
+	c.lastLatency.ConnectMs = time.Since(connectStart).Milliseconds()
+	c.lastLatency.DialMs = stats.DialDuration.Milliseconds()
+	c.lastLatency.SetupMs = stats.SetupDuration.Milliseconds()
+	c.lastLatency.SetupBytes = stats.SetupBytes
+	c.lastLatency.ConnectAttempts = attempts
 }
 
 // StopConversation ends the active voice turn and disconnects Gemini Live.
@@ -659,7 +739,7 @@ func (c *Controller) SpeakText(text string) error {
 	c.mu.Unlock()
 
 	if sess == nil {
-		if err := c.StartConversation(); err != nil {
+		if err := c.startConversation("text", time.Now(), false); err != nil {
 			return err
 		}
 		c.mu.Lock()
@@ -933,7 +1013,7 @@ func (c *Controller) tryStartupSound() bool {
 		return true
 	}
 
-	if err := c.connectSession(); err != nil {
+	if _, _, err := c.connectSession(); err != nil {
 		log.Printf("startup gemini connectivity check failed: %v", err)
 		return false
 	}
@@ -946,7 +1026,10 @@ func (c *Controller) tryStartupSound() bool {
 	return true
 }
 
-func (c *Controller) connectSession() error {
+// connectSession dials Gemini Live, applying the bounded downgrade
+// retries for recoverable setup rejections. It returns the summed
+// dial/setup timings and attempt count for latency accounting.
+func (c *Controller) connectSession() (gemini.ConnectStats, int, error) {
 	cfg := c.cfgMgr.Get()
 	c.mu.Lock()
 	handle := c.resumeHandle
@@ -981,7 +1064,7 @@ func (c *Controller) connectSession() error {
 	}
 	sysPrompt += "\n\n[语言：与用户交流一律使用简体中文。你的回复文字与转写文本都必须是简体中文，不要使用繁体字。]"
 
-	dial := func(voice string, googleSearch bool, resume string) (*gemini.Session, error) {
+	dial := func(voice string, googleSearch bool, resume string) (*gemini.Session, gemini.ConnectStats, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		return gemini.Connect(ctx, gemini.ClientConfig{
@@ -1032,9 +1115,18 @@ func (c *Controller) connectSession() error {
 		voiceDetail = ""
 	}
 	var sess *gemini.Session
+	var totalStats gemini.ConnectStats
+	attempts := 0
 	for {
 		var err error
-		sess, err = dial(voice, useSearch, handle)
+		var stats gemini.ConnectStats
+		sess, stats, err = dial(voice, useSearch, handle)
+		attempts++
+		totalStats.DialDuration += stats.DialDuration
+		totalStats.SetupDuration += stats.SetupDuration
+		if stats.SetupBytes > 0 {
+			totalStats.SetupBytes = stats.SetupBytes
+		}
 		if err == nil {
 			break
 		}
@@ -1062,7 +1154,7 @@ func (c *Controller) connectSession() error {
 			notes = append(notes, c.voiceFallbackNotice(cfg.Gemini.Model, cfg.Gemini.Voice))
 		default:
 			log.Printf("gemini connect failed: %v", err)
-			return err
+			return totalStats, attempts, err
 		}
 	}
 
@@ -1078,7 +1170,7 @@ func (c *Controller) connectSession() error {
 	c.connectedAt = time.Now()
 	c.bumpActivityLocked("connect")
 	c.mu.Unlock()
-	return nil
+	return totalStats, attempts, nil
 }
 
 func (c *Controller) closeSession() {
@@ -1087,9 +1179,14 @@ func (c *Controller) closeSession() {
 	c.session = nil
 	c.greetingActive = false
 	c.wakeAckActive = false
+	c.wakeAckPending = false
 	c.endSessionPending = false
 	c.activeToolCalls = 0
 	c.micHoldUntil = time.Time{}
+	c.discardPrerollLocked()
+	if tr := c.latencyTrace; tr != nil && (tr.session == nil || tr.session == sess) {
+		c.finishLatencyTraceLocked(tr, "session-closed")
+	}
 	c.mu.Unlock()
 	if sess != nil {
 		sess.Close()
@@ -1100,9 +1197,11 @@ func (c *Controller) closeSession() {
 // stream. The tap delivers frames continuously, in every state;
 // this routing policy is all that decides where they go:
 //
-//   - no session (idle, muted, Bluetooth, connecting): frames are
-//     dropped here — turenproc keeps hearing them for wake
-//     detection, which is its own business.
+//   - no session (idle, muted, Bluetooth): frames are dropped
+//     here — turenproc keeps hearing them for wake detection,
+//     which is its own business. During a cold start's connect
+//     (and wake ack) they are pre-roll buffered instead; see
+//     preroll.go.
 //   - session active: frames stream to Gemini. The audio is the
 //     stock front-end's output (beamformed, echo-cancelled against
 //     the amplifier loopback, noise-suppressed), so the speaker's
@@ -1120,26 +1219,54 @@ func (c *Controller) onTapFrame(f turen.TapFrame) {
 	// noise floor and reset the idle timer forever — see
 	// turen.ActivityGate.)
 	micActive := c.micGate.Observe(f.RMS)
+	holdMic := time.Now().Before(c.micHoldUntil)
+	prerollActive := c.preroll != nil
+	ackGate := c.wakeAckPending || c.wakeAckActive
 	c.mu.Unlock()
 
-	if muted || sess == nil || st == StateBluetooth || st == StateIdle || st == StateConnecting {
+	if muted || st == StateBluetooth {
+		if prerollActive {
+			c.mu.Lock()
+			c.discardPrerollLocked()
+			c.mu.Unlock()
+		}
 		return
 	}
 
-	// While a one-shot spoken line (wake ack / startup greeting) is
-	// being delivered, the mic must not compete with it: live audio
-	// streamed into the session during the model's turn gets the turn
-	// preempted server-side before any audio comes back. But dropping
-	// frames entirely is just as bad — the server's VAD needs trailing
-	// audio to close the user's (already open) turn, and the pending
-	// text turn queues behind it forever. So stream silence instead:
-	// the VAD sees a clean pause, closes the user turn, and the line
-	// is spoken. The hold is released on turn complete, cleared on
-	// session close, and bounded by a failsafe deadline (micHoldUntil)
-	// so the mic can never stay replaced for long.
-	c.mu.Lock()
-	holdMic := time.Now().Before(c.micHoldUntil)
-	c.mu.Unlock()
+	// Pre-roll: while a cold start is connecting, and while the wake
+	// ack holds the mic, real frames are buffered locally instead of
+	// dropped/replaced — speech that begins at the wake word reaches
+	// the model once the mic opens. During the ack the server still
+	// receives silence (its VAD needs trailing audio to close the
+	// user turn so the ack text turn can run; live audio would
+	// preempt the ack server-side). The buffer flushes in order at
+	// ack turn-complete, or here if the hold failsafe expired first.
+	if prerollActive {
+		ready := sess != nil && st != StateConnecting && st != StateIdle
+		if ready && !holdMic && !ackGate {
+			c.mu.Lock()
+			c.flushPrerollLocked(sess)
+			c.mu.Unlock()
+			// fall through: this frame goes live, behind the burst
+		} else {
+			c.mu.Lock()
+			if c.preroll != nil {
+				c.preroll.push(f.PCM)
+			}
+			c.mu.Unlock()
+			if ready && holdMic {
+				if err := sess.SendAudio(make([]byte, len(f.PCM))); err != nil {
+					log.Printf("warn: send audio to gemini: %v", err)
+				}
+			}
+			return
+		}
+	}
+
+	if sess == nil || st == StateIdle || st == StateConnecting {
+		return
+	}
+
 	if holdMic {
 		if err := sess.SendAudio(make([]byte, len(f.PCM))); err != nil {
 			log.Printf("warn: send audio to gemini: %v", err)
@@ -1152,11 +1279,14 @@ func (c *Controller) onTapFrame(f turen.TapFrame) {
 		return
 	}
 
-	if micActive {
-		c.mu.Lock()
-		c.bumpActivityLocked("mic")
-		c.mu.Unlock()
+	c.mu.Lock()
+	if tr := c.activeLatencyTraceLocked(); tr != nil && c.lastLatency.MicOpenMs < 0 {
+		c.lastLatency.MicOpenMs = tr.since(time.Now())
 	}
+	if micActive {
+		c.bumpActivityLocked("mic")
+	}
+	c.mu.Unlock()
 }
 
 func (c *Controller) onButtonEvent(ev input.EventType) {
@@ -1215,19 +1345,39 @@ func (c *Controller) onButtonEvent(ev input.EventType) {
 }
 
 func (c *Controller) onGeminiAudio(pcm24k []byte) {
-	c.playback.WritePCM(pcm24k)
+	now := time.Now()
+	tag := ""
 	c.mu.Lock()
+	if tr := c.activeLatencyTraceLocked(); tr != nil {
+		if c.wakeAckActive {
+			if c.lastLatency.AckAudioMs < 0 {
+				c.lastLatency.AckAudioMs = tr.since(now)
+			}
+		} else if c.lastLatency.FirstAudioMs < 0 {
+			c.lastLatency.FirstAudioMs = tr.since(now)
+			tag = tr.playbackTag()
+		}
+	}
 	if c.session != nil && c.state != StateBluetooth && c.state != StateMuted {
 		c.state = StateSpeaking
 		c.bumpActivityLocked("model-audio")
 	}
 	c.mu.Unlock()
+	if tag != "" {
+		c.playback.WritePCMTagged(pcm24k, tag)
+	} else {
+		c.playback.WritePCM(pcm24k)
+	}
 	c.syncLEDState()
 }
 
 func (c *Controller) onGeminiInputTranscript(text string, interim bool) {
+	now := time.Now()
 	c.appendTranscript("user", text, interim)
 	c.mu.Lock()
+	if tr := c.activeLatencyTraceLocked(); tr != nil && c.lastLatency.FirstTranscriptMs < 0 {
+		c.lastLatency.FirstTranscriptMs = tr.since(now)
+	}
 	c.bumpActivityLocked("transcript-in")
 	if !interim && c.state == StateListening {
 		c.state = StateThinking
@@ -1276,7 +1426,14 @@ func (c *Controller) onGeminiTurnComplete(interactionStatus string) {
 	}
 	if c.wakeAckActive {
 		c.wakeAckActive = false
+		c.wakeAckPending = false
 		c.micHoldUntil = time.Time{}
+		if tr := c.activeLatencyTraceLocked(); tr != nil && c.lastLatency.AckDoneMs < 0 {
+			c.lastLatency.AckDoneMs = tr.since(time.Now())
+		}
+		// The ack is done and the mic opens: buffered early speech
+		// goes to the session now, in order, ahead of live frames.
+		c.flushPrerollLocked(c.session)
 	}
 	endPending := c.endSessionPending && c.activeToolCalls == 0
 	if endPending {
@@ -1342,7 +1499,7 @@ func (c *Controller) onGeminiGoAway(timeLeft string) {
 	log.Printf("gemini GoAway imminent (%s), reconnecting with session resumption...", timeLeft)
 	go func() {
 		c.closeSession()
-		_ = c.connectSession()
+		_, _, _ = c.connectSession()
 		c.broadcastStatus()
 	}()
 }
@@ -1355,6 +1512,7 @@ func (c *Controller) onGeminiDisconnect(err error) {
 	}
 	c.mu.Lock()
 	hadSession := c.session != nil
+	oldSess := c.session
 	c.session = nil
 	endRequested := c.endSessionPending
 	c.endSessionPending = false
@@ -1367,6 +1525,10 @@ func (c *Controller) onGeminiDisconnect(err error) {
 				c.reconnectAttempts++
 				attempt := c.reconnectAttempts
 				c.state = StateConnecting
+				if c.preroll == nil {
+					// Buffer speech across the reconnect gap too.
+					c.preroll = &prerollBuffer{}
+				}
 				c.setLastErrorLocked("网络波动，正在自动恢复对话...", "")
 				c.mu.Unlock()
 				c.syncLEDState()
@@ -1395,6 +1557,10 @@ func (c *Controller) onGeminiDisconnect(err error) {
 		} else {
 			c.state = StateIdle
 		}
+		c.discardPrerollLocked()
+		if tr := c.latencyTrace; tr != nil && tr.session == oldSess {
+			c.finishLatencyTraceLocked(tr, "disconnected")
+		}
 	}
 	c.mu.Unlock()
 	if hadSession {
@@ -1414,14 +1580,18 @@ func (c *Controller) autoReconnect(attempt int) {
 		return
 	}
 
-	if err := c.connectSession(); err != nil {
+	if _, _, err := c.connectSession(); err != nil {
 		c.mu.Lock()
 		if c.state == StateConnecting {
 			c.state = StateIdle
 			c.setErrorLocked(err)
 		}
+		c.discardPrerollLocked()
 		c.mu.Unlock()
 		c.ledCtrl.TriggerError()
+		if c.cfgMgr.Get().Audio.ChimeEnabled {
+			c.playback.PlayChime(audio.ChimeError)
+		}
 		c.syncLEDState()
 		c.broadcastStatus()
 		return
@@ -1435,6 +1605,7 @@ func (c *Controller) autoReconnect(attempt int) {
 		// effect such as the voice substitution).
 	}
 	c.bumpActivityLocked("reconnect")
+	c.flushPrerollLocked(c.session)
 	c.mu.Unlock()
 	c.syncLEDState()
 	c.broadcastStatus()
@@ -1572,51 +1743,71 @@ func (c *Controller) debugInfo() DebugInfo {
 		d.TapPeak = ts.Peak
 	}
 	c.mu.Lock()
-	if c.session != nil {
+	if c.preroll != nil {
+		d.Route = "preroll"
+	} else if c.session != nil {
 		d.Route = "session"
 	}
 	d.MicFloorRMS = c.micGate.Floor()
 	d.MicThresholdRMS = c.micGate.Threshold()
+	d.Latency = c.lastLatency
 	c.mu.Unlock()
 	return d
 }
 
 func (c *Controller) onWakeWord(keyword string) {
+	origin := time.Now()
 	log.Printf("wake word triggered: %q", keyword)
-	c.StopAlarm()
-	c.mu.Lock()
-	c.lastWakeKeyword = keyword
-	c.lastWakeAt = time.Now()
-	c.mu.Unlock()
-	c.broadcast("wake", map[string]any{"keyword": keyword})
 	c.mu.Lock()
 	canStart := c.cfgMgr.Get().WakeWord.Enabled && c.state == StateIdle && !c.muted && !c.btMgr.IsActive()
+	if canStart {
+		if c.preroll == nil {
+			// Arm pre-roll before anything else can take time: speech
+			// that starts right at the wake word is buffered from here.
+			c.preroll = &prerollBuffer{}
+		}
+		// Flashing connecting indication from the wake event itself:
+		// "heard you, connecting" — not yet "speak now".
+		c.state = StateConnecting
+	}
+	c.lastWakeKeyword = keyword
+	c.lastWakeAt = origin
 	c.mu.Unlock()
 	if canStart {
+		c.syncLEDState()
+	}
+	c.StopAlarm()
+	c.broadcast("wake", map[string]any{"keyword": keyword})
+	if canStart {
 		go func() {
-			if err := c.StartConversation(); err != nil {
+			if err := c.startConversation("wake", origin, true); err != nil {
 				log.Printf("warn: wake start conversation: %v", err)
-				return
 			}
-			c.playWakeAck()
 		}()
 	}
 }
 
+// wakeAckConfigured reports whether a spoken wake ack will run.
+func (c *Controller) wakeAckConfigured() bool {
+	cfg := c.cfgMgr.Get()
+	return cfg.Audio.WakeAckEnabled && strings.TrimSpace(cfg.Audio.WakeAckText) != ""
+}
+
 // playWakeAck makes the assistant answer a wake-word activation with a
-// short spoken acknowledgement (default "我在") before the user starts
-// talking, so the exchange feels like calling out to a person. It runs
-// inside the session the wake word just opened and leaves the session
-// running: once the line is spoken the normal turn flow returns to
-// listening. Failures are logged only — the conversation itself is
-// unaffected.
+// short spoken acknowledgement (default "我在") once the session is
+// ready (the ready beep/LED have already fired at setupComplete).
+// While it runs, the mic is held: the server receives silence and
+// real frames are pre-roll buffered, then flushed in order at ack
+// turn-complete — early speech is delayed by the ack, never lost.
+// Failures open the mic immediately instead of holding it.
 func (c *Controller) playWakeAck() {
 	cfg := c.cfgMgr.Get()
-	if !cfg.Audio.WakeAckEnabled {
-		return
-	}
 	text := strings.TrimSpace(cfg.Audio.WakeAckText)
-	if text == "" {
+	if !cfg.Audio.WakeAckEnabled || text == "" {
+		c.mu.Lock()
+		c.wakeAckPending = false
+		c.flushPrerollLocked(c.session)
+		c.mu.Unlock()
 		return
 	}
 
@@ -1627,9 +1818,16 @@ func (c *Controller) playWakeAck() {
 		c.bumpActivityLocked("wake-ack")
 		c.wakeAckActive = true
 		c.micHoldUntil = time.Now().Add(6 * time.Second)
+		if tr := c.activeLatencyTraceLocked(); tr != nil && c.lastLatency.AckSendMs < 0 {
+			c.lastLatency.AckSendMs = tr.since(time.Now())
+		}
 	}
 	c.mu.Unlock()
 	if sess == nil {
+		c.mu.Lock()
+		c.wakeAckPending = false
+		c.discardPrerollLocked()
+		c.mu.Unlock()
 		return
 	}
 	c.syncLEDState()
@@ -1638,6 +1836,17 @@ func (c *Controller) playWakeAck() {
 	prompt := "请一字不差地说出这句话，不要添加任何其他内容：" + text
 	if err := sess.SendText(prompt); err != nil {
 		log.Printf("wake ack send failed: %v", err)
+		c.mu.Lock()
+		c.wakeAckActive = false
+		c.wakeAckPending = false
+		c.micHoldUntil = time.Time{}
+		if c.state == StateThinking {
+			c.state = StateListening
+		}
+		c.flushPrerollLocked(sess)
+		c.mu.Unlock()
+		c.syncLEDState()
+		c.broadcastStatus()
 	}
 }
 

@@ -24,15 +24,30 @@ const (
 	ChimeMute  ChimeKind = "mute"
 	ChimeBTOn  ChimeKind = "bt_on"
 	ChimeBTOff ChimeKind = "bt_off"
+	ChimeError ChimeKind = "error"
 )
 
 // Playback streams 24kHz S16_LE mono PCM to PulseAudio via pacat,
 // keeping it idle-suspended when not speaking and killing immediately on Flush().
+// queueItem is one queued PCM chunk. tag is empty for ordinary
+// audio; a tagged chunk reports back through OnTaggedWrite once it
+// has actually been written to pacat (latency instrumentation uses
+// this to tell queueing apart from playback start).
+type queueItem struct {
+	pcm []byte
+	tag string
+}
+
 type Playback struct {
+	// OnTaggedWrite, when set, is called from the playback loop
+	// after a tagged chunk is written to pacat's stdin. It must be
+	// fast: it runs between chunk writes.
+	OnTaggedWrite func(tag string, writtenAt time.Time)
+
 	mu          sync.Mutex
 	cmd         *exec.Cmd
 	stdin       io.WriteCloser
-	queue       chan []byte
+	queue       chan queueItem
 	lastWriteAt time.Time
 	playing     bool
 	outputLevel float64
@@ -43,7 +58,7 @@ type Playback struct {
 
 func NewPlayback() *Playback {
 	p := &Playback{
-		queue:  make(chan []byte, 256),
+		queue:  make(chan queueItem, 256),
 		stopCh: make(chan struct{}),
 		doneCh: make(chan struct{}),
 	}
@@ -64,6 +79,16 @@ func (p *Playback) Stop() {
 
 // WritePCM queues 24kHz S16_LE mono PCM audio for playback.
 func (p *Playback) WritePCM(pcm []byte) {
+	p.writePCM(pcm, "")
+}
+
+// WritePCMTagged is WritePCM with a tag reported through
+// OnTaggedWrite when the chunk reaches pacat.
+func (p *Playback) WritePCMTagged(pcm []byte, tag string) {
+	p.writePCM(pcm, tag)
+}
+
+func (p *Playback) writePCM(pcm []byte, tag string) {
 	if len(pcm) == 0 {
 		return
 	}
@@ -76,8 +101,9 @@ func (p *Playback) WritePCM(pcm []byte) {
 	p.outputLevel = computePCMLevel(cp)
 	p.mu.Unlock()
 
+	item := queueItem{pcm: cp, tag: tag}
 	select {
-	case p.queue <- cp:
+	case p.queue <- item:
 	case <-p.stopCh:
 	default:
 		// Drop oldest packet if severely backlogged to preserve realtime feel.
@@ -86,7 +112,7 @@ func (p *Playback) WritePCM(pcm []byte) {
 		default:
 		}
 		select {
-		case p.queue <- cp:
+		case p.queue <- item:
 		default:
 		}
 	}
@@ -160,6 +186,9 @@ func (p *Playback) PlayChime(kind ChimeKind) {
 		pcm = append(pcm, synthTone(783.99, 130, 0.14)...)
 	case ChimeBTOff:
 		pcm = append(synthTone(783.99, 80, 0.10), synthTone(523.25, 130, 0.10)...)
+	case ChimeError:
+		// Low descending pair: unmistakably not the ready beep.
+		pcm = append(synthTone(392.00, 130, 0.14), synthTone(261.63, 200, 0.14)...)
 	default:
 		return
 	}
@@ -176,9 +205,11 @@ func (p *Playback) loop() {
 		case <-p.stopCh:
 			p.closeProcess()
 			return
-		case chunk := <-p.queue:
-			if err := p.writeToPacat(chunk); err != nil {
+		case item := <-p.queue:
+			if err := p.writeToPacat(item.pcm); err != nil {
 				p.closeProcess()
+			} else if item.tag != "" && p.OnTaggedWrite != nil {
+				p.OnTaggedWrite(item.tag, time.Now())
 			}
 		case <-idleTicker.C:
 			p.mu.Lock()
