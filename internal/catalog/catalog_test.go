@@ -32,7 +32,13 @@ const listModelsFixture = `{
      "supportedActions": ["bidiGenerateContent"]},
     {"name": "models/gemini-3-pro-image", "displayName": "Gemini 3 Pro Image",
      "inputTokenLimit": 1048576, "outputTokenLimit": 32768,
-     "supportedGenerationMethods": ["generateContent"]}
+     "supportedGenerationMethods": ["generateContent"]},
+    {"name": "models/gemini-embedding-1", "displayName": "Gemini Embedding 1",
+     "inputTokenLimit": 2048, "outputTokenLimit": 0,
+     "supportedGenerationMethods": ["embedContent"]},
+    {"name": "models/gemini-2.5-flash-preview-tts", "displayName": "Gemini 2.5 Flash Preview TTS",
+     "inputTokenLimit": 8192, "outputTokenLimit": 16384,
+     "supportedActions": ["generateSpeech"]}
   ]
 }`
 
@@ -90,7 +96,7 @@ func voiceIDs(list []Voice) []string {
 }
 
 func TestParseListModelsClassifies(t *testing.T) {
-	live, next, err := ParseListModels([]byte(listModelsFixture))
+	live, text, next, err := ParseListModels([]byte(listModelsFixture))
 	if err != nil {
 		t.Fatalf("ParseListModels: %v", err)
 	}
@@ -107,6 +113,17 @@ func TestParseListModelsClassifies(t *testing.T) {
 	if got := modelNames(live); !reflect.DeepEqual(got, want) {
 		t.Errorf("live models = %v, want %v", got, want)
 	}
+	// Text models: generateContent without bidiGenerateContent,
+	// sorted by name. gemini-4-live also generates content but is
+	// Live-capable, so it must not appear here; the embedding and
+	// TTS-only models support neither method and stay out entirely.
+	wantText := []string{
+		"gemini-3-pro-image",
+		"gemini-3.8-flash",
+	}
+	if got := modelNames(text); !reflect.DeepEqual(got, wantText) {
+		t.Errorf("text models = %v, want %v", got, wantText)
+	}
 	// Metadata survives parsing, with the models/ prefix stripped.
 	for _, m := range live {
 		if m.Name == "gemini-4-live" {
@@ -121,7 +138,7 @@ func TestParseListModelsClassifies(t *testing.T) {
 }
 
 func TestParseListModelsErrorPayload(t *testing.T) {
-	_, _, err := ParseListModels([]byte(`{"error": {"message": "API key not valid", "status": "INVALID_ARGUMENT"}}`))
+	_, _, _, err := ParseListModels([]byte(`{"error": {"message": "API key not valid", "status": "INVALID_ARGUMENT"}}`))
 	if err == nil || !strings.Contains(err.Error(), "API key not valid") {
 		t.Fatalf("expected API error to surface, got %v", err)
 	}
@@ -135,7 +152,7 @@ func TestParseListModelsNextPageToken(t *testing.T) {
 		`{"models": [], "nextPageToken": "camel-tok"}`,
 		`{"models": [], "next_page_token": "snake-tok"}`,
 	} {
-		_, next, err := ParseListModels([]byte(fixture))
+		_, _, next, err := ParseListModels([]byte(fixture))
 		if err != nil {
 			t.Fatalf("ParseListModels(%s): %v", fixture, err)
 		}
@@ -228,7 +245,8 @@ func TestFetchVoicesPaginationAndFilter(t *testing.T) {
 }
 
 // FetchModels follows the same pagination discipline: a Live model
-// that only appears on page 2 must land in the result.
+// that only appears on page 2 must land in the result — and so must
+// a text model from page 2, in its own list.
 func TestFetchModelsPagination(t *testing.T) {
 	page1 := `{"models": [
 		{"name": "models/gemini-4-live", "displayName": "Gemini 4 Live",
@@ -236,7 +254,9 @@ func TestFetchModelsPagination(t *testing.T) {
 	], "next_page_token": "page2"}`
 	page2 := `{"models": [
 		{"name": "models/gemini-3.8-live", "displayName": "Gemini 3.8 Live",
-		 "supportedGenerationMethods": ["bidiGenerateContent"]}
+		 "supportedGenerationMethods": ["bidiGenerateContent"]},
+		{"name": "models/gemini-3.8-flash", "displayName": "Gemini 3.8 Flash",
+		 "supportedGenerationMethods": ["generateContent", "countTokens"]}
 	]}`
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -248,12 +268,15 @@ func TestFetchModelsPagination(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	models, err := FetchModels(context.Background(), srv.Client(), srv.URL, "test-key")
+	models, text, err := FetchModels(context.Background(), srv.Client(), srv.URL, "test-key")
 	if err != nil {
 		t.Fatalf("FetchModels: %v", err)
 	}
 	if got, want := modelNames(models), []string{"gemini-3.8-live", "gemini-4-live"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("fetched models = %v, want %v", got, want)
+	}
+	if got, want := modelNames(text), []string{"gemini-3.8-flash"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("fetched text models = %v, want %v", got, want)
 	}
 }
 
@@ -286,6 +309,15 @@ func TestStoreDefaultsWithoutCache(t *testing.T) {
 	if len(c.LiveModels) == 0 {
 		t.Error("defaults must carry the seed Live-model list")
 	}
+	wantText := []string{
+		"gemini-3-flash-preview",
+		"gemini-3.6-flash",
+		"gemini-flash-latest",
+		"gemini-flash-lite-latest",
+	}
+	if got := modelNames(c.TextModels); !reflect.DeepEqual(got, wantText) {
+		t.Errorf("default text models = %v, want seed list %v", got, wantText)
+	}
 	if got, want := voiceIDs(c.Voices), config.AvailableVoices(); !reflect.DeepEqual(got, want) {
 		t.Errorf("default voices = %v, want built-in catalog %v", got, want)
 	}
@@ -297,6 +329,7 @@ func TestStoreCacheRoundTrip(t *testing.T) {
 		FetchedAt:  "2026-12-09T23:50:00-08:00",
 		Fetched:    true,
 		LiveModels: []Model{{Name: "gemini-4-live", DisplayName: "Gemini 4 Live", InputTokenLimit: 131072, OutputTokenLimit: 65536}},
+		TextModels: []Model{{Name: "gemini-3.8-flash", DisplayName: "Gemini 3.8 Flash"}, {Name: "gemini-flash-latest"}},
 		Voices:     []Voice{{ID: "Leda", DisplayName: "Leda", Gender: "female", Pitch: "medium", LanguageCode: "en-US"}, {ID: "Aoede"}},
 	}
 	s := NewStore(dir)
@@ -308,6 +341,30 @@ func TestStoreCacheRoundTrip(t *testing.T) {
 	got := NewStore(dir).Get()
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("round trip mismatch:\n got %+v\nwant %+v", got, want)
+	}
+}
+
+func TestStoreCacheWithoutTextModelsBackfillsSeeds(t *testing.T) {
+	dir := t.TempDir()
+	// A cache written by an older build: Live models and voices, but
+	// no text_models field at all. The decider dropdowns must still
+	// have something to show — the seed list — until the next
+	// refresh replaces it with the fetched one.
+	old := Catalog{
+		Fetched:    true,
+		LiveModels: []Model{{Name: "gemini-4-live"}},
+		Voices:     []Voice{{ID: "Leda"}},
+	}
+	s := NewStore(dir)
+	if err := s.save(old); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	got := NewStore(dir).Get()
+	if want := modelNames(Defaults().TextModels); !reflect.DeepEqual(modelNames(got.TextModels), want) {
+		t.Errorf("backfilled text models = %v, want seed list %v", modelNames(got.TextModels), want)
+	}
+	if got, want := voiceIDs(got.Voices), []string{"Leda"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("cached voices = %v, want %v (backfill must not touch them)", got, want)
 	}
 }
 

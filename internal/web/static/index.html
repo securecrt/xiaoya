@@ -96,6 +96,31 @@
     textarea { min-height: 86px; resize: vertical; font-family: inherit; }
     .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
     .row3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+    .multi-select { position: relative; }
+    .multi-select-btn {
+      width: 100%; background: #0d1424; border: 1px solid var(--border); border-radius: 8px;
+      padding: 8px 10px; font-size: 0.88rem; font-weight: 400; color: var(--text);
+      display: flex; align-items: center; justify-content: space-between; gap: 8px; text-align: left;
+    }
+    .multi-select-btn:hover { border-color: var(--accent); transform: none; }
+    .multi-select-panel {
+      position: absolute; left: 0; right: 0; top: calc(100% + 4px); z-index: 40;
+      background: #0d1424; border: 1px solid var(--border); border-radius: 8px;
+      max-height: 240px; overflow-y: auto; padding: 4px; box-shadow: 0 10px 28px rgba(0,0,0,0.45);
+    }
+    .ms-row {
+      display: flex; align-items: center; gap: 8px; margin: 0; padding: 6px 8px;
+      border-radius: 6px; cursor: pointer; color: var(--text); font-size: 0.88rem;
+    }
+    .ms-row:hover { background: rgba(255,255,255,0.05); }
+    .ms-row input[type="checkbox"] { flex-shrink: 0; }
+    .ms-order {
+      min-width: 18px; height: 18px; border-radius: 50%; flex-shrink: 0;
+      display: inline-flex; align-items: center; justify-content: center;
+      font-size: 0.72rem; color: var(--muted);
+    }
+    .ms-order.on { background: rgba(0,210,255,0.16); color: #7ce8ff; font-weight: 700; }
+    .ms-tag { color: var(--muted); font-size: 0.75rem; }
     .color-field { display: flex; align-items: center; gap: 6px; }
     .color-field input[type="color"] {
       width: 38px; height: 34px; padding: 2px; flex-shrink: 0; cursor: pointer;
@@ -272,18 +297,18 @@
       </div>
       <div style="margin-top:8px;">
         <label>后台决策模型 (标准 API，默认 gemini-3-flash-preview)</label>
-        <input id="agentModel" type="text" list="agentModelList" placeholder="gemini-3-flash-preview" />
-        <datalist id="agentModelList">
-          <option value="gemini-3-flash-preview">gemini-3-flash-preview (推荐 ~0.9s)</option>
-          <option value="gemini-flash-lite-latest">gemini-flash-lite-latest (~0.7s)</option>
-          <option value="gemini-flash-latest">gemini-flash-latest</option>
-          <option value="gemini-3.6-flash">gemini-3.6-flash</option>
-        </datalist>
+        <select id="agentModel"></select>
       </div>
       <div class="row2" style="margin-top:8px;">
         <div>
-          <label>后台决策回退模型 (逗号分隔；留空用内置默认链)</label>
-          <input id="agentFallbackModels" type="text" placeholder="gemini-3-flash-preview, gemini-flash-lite-latest, gemini-flash-latest" />
+          <label>后台决策回退模型 (勾选备用模型，按勾选顺序依次回退；一个不勾 = 用内置默认链)</label>
+          <div class="multi-select" id="agentFallbackModels">
+            <button type="button" class="multi-select-btn" id="agentFallbackBtn" onclick="toggleFallbackPanel(event)">
+              <span id="agentFallbackSummary">（内置默认链）</span>
+              <span aria-hidden="true">▾</span>
+            </button>
+            <div class="multi-select-panel" id="agentFallbackPanel" style="display:none;"></div>
+          </div>
         </div>
         <div>
           <label>搜索熔断冷却时间 (秒，默认 300)</label>
@@ -587,7 +612,12 @@ let catalogData = null;
 // 选中值只有一个事实来源：用户选过的以用户的为准，否则用已保存
 // 的配置值。不能直接读 sel.value 猜——刚重建完选项时浏览器会
 // 默认停在第一项，那不是任何人做出的选择。
-const userPicked = {model: '', voice: ''};
+const userPicked = {model: '', voice: '', agentModel: ''};
+// 回退链的勾选状态：数组顺序就是回退顺序（用户勾选的先后，勾上
+// 追加到末尾、取消移除、再勾重新追加到末尾）。null = 用户还没动
+// 过勾选，用已保存的链初始化；一旦动过就以它为准，目录刷新与
+// 表单回填都不得覆盖。已保存的链是唯一的其他事实来源。
+let fallbackPicked = null;
 let formLoaded = false;
 let volDragging = false;
 
@@ -794,6 +824,111 @@ function fillModelSelect(current) {
   if (current) sel.value = hit || current;
 }
 
+// 后台决策模型下拉与 Live 模型下拉同一套规则，只是名单换成
+// 目录里的文本模型（text_models）。
+function fillAgentModelSelect(current) {
+  const sel = document.getElementById('agentModel');
+  const list = ((catalogData && catalogData.text_models) || []).slice();
+  const hit = matchCatalogId(list.map(m => m.name), current);
+  if (current && !hit) list.push({name: current});
+  sel.innerHTML = list.map(m => `<option value="${escapeHtml(m.name)}" title="${escapeHtml(modelTitle(m))}">${escapeHtml(m.name)}</option>`).join('');
+  if (current) sel.value = hit || current;
+}
+
+// --- 后台决策回退链：勾选下拉。面板里每个文本模型一行（复选框 +
+// 顺序号 + 名字），勾选的模型按勾选先后组成回退链；一个不勾表示
+// 用内置默认链（保存为空）。
+
+// 已保存的回退链（配置里的原始数组）是初始化勾选的唯一来源。
+function savedFallbackModels() {
+  const g = (currentSnap && currentSnap.config && currentSnap.config.gemini) || {};
+  return (g.agent_fallback_models || []).slice();
+}
+
+function textModelIds() {
+  return ((catalogData && catalogData.text_models) || []).map(m => m.name);
+}
+
+// 把一串模型名对齐到目录写法（大小写不敏感），目录里没有的
+// 原样保留——已保存的东西不能因为名单变化被悄悄丢掉。
+function canonicalizeChain(arr) {
+  const ids = textModelIds();
+  const out = [];
+  for (const item of arr || []) {
+    const v = String(item || '').trim();
+    if (!v) continue;
+    const canon = matchCatalogId(ids, v) || v;
+    if (!out.some(x => x.toLowerCase() === canon.toLowerCase())) out.push(canon);
+  }
+  return out;
+}
+
+// 当前生效的回退链：用户勾过以用户的为准，否则用已保存的链。
+function effectiveFallbackChain() {
+  if (fallbackPicked !== null) return fallbackPicked.slice();
+  return canonicalizeChain(savedFallbackModels());
+}
+
+// 保存时的序列化：链按顺序逗号连接；空链即空字符串（内置默认链）。
+function serializeFallbackChain() {
+  return effectiveFallbackChain().join(',');
+}
+
+function chainIndexOf(chain, id) {
+  const want = String(id).toLowerCase();
+  for (let i = 0; i < chain.length; i++) {
+    if (String(chain[i]).toLowerCase() === want) return i;
+  }
+  return -1;
+}
+
+function renderFallbackDropdown() {
+  const panel = document.getElementById('agentFallbackPanel');
+  const summary = document.getElementById('agentFallbackSummary');
+  if (!panel || !summary) return;
+  const chain = effectiveFallbackChain();
+  const ids = textModelIds();
+  const row = (id, order, tag) =>
+    `<label class="ms-row"><input type="checkbox" data-model="${escapeHtml(id)}"${order ? ' checked' : ''} />` +
+    `<span class="ms-order${order ? ' on' : ''}">${order || ''}</span>` +
+    `<span>${escapeHtml(id)}</span>${tag ? `<span class="ms-tag">${escapeHtml(tag)}</span>` : ''}</label>`;
+  let html = ids.map(id => {
+    const idx = chainIndexOf(chain, id);
+    return row(id, idx >= 0 ? idx + 1 : 0, '');
+  }).join('');
+  // 链里有、但当前名单里没有的模型也要渲染出来（保持勾选与序号），
+  // 否则一次刷新名单就会把用户的链悄悄截短。
+  for (let i = 0; i < chain.length; i++) {
+    if (!ids.some(id => id.toLowerCase() === String(chain[i]).toLowerCase())) {
+      html += row(chain[i], i + 1, '当前使用');
+    }
+  }
+  panel.innerHTML = html || '<div class="ms-row" style="cursor:default;color:var(--muted)">暂无文本模型名单</div>';
+  summary.textContent = !chain.length ? '（内置默认链）'
+    : chain.length === 1 ? chain[0]
+    : `已选 ${chain.length} 个`;
+}
+
+// 勾选变化：勾上追加到链尾、取消从链中移除，序号随之重排。
+// 从这一刻起 fallbackPicked 成为唯一事实来源。
+function onFallbackToggle(id, checked) {
+  const chain = effectiveFallbackChain();
+  const idx = chainIndexOf(chain, id);
+  if (checked) {
+    if (idx < 0) chain.push(id);
+  } else if (idx >= 0) {
+    chain.splice(idx, 1);
+  }
+  fallbackPicked = chain;
+  renderFallbackDropdown();
+}
+
+function toggleFallbackPanel(event) {
+  if (event) event.stopPropagation();
+  const panel = document.getElementById('agentFallbackPanel');
+  if (panel) panel.style.display = panel.style.display === 'none' ? '' : 'none';
+}
+
 const VOICE_GENDER_LABELS = {female: '女声', male: '男声'};
 const VOICE_PITCH_LABELS = {high: '高音', medium: '中音', low: '低音'};
 
@@ -872,12 +1007,13 @@ function renderCatalogStatus() {
   const el = document.getElementById('catalogStatus');
   if (!el || !catalogData) return;
   const n = (catalogData.live_models || []).length;
+  const t = (catalogData.text_models || []).length;
   const k = (catalogData.voices || []).length;
   if (catalogData.fetched) {
     let when = catalogData.fetched_at || '';
     const d = when ? new Date(when) : null;
     if (d && !isNaN(d)) when = d.toLocaleString();
-    el.textContent = `模型列表更新于 ${when}（Live 模型 ${n} · 音色 ${k}）`;
+    el.textContent = `模型列表更新于 ${when}（Live 模型 ${n} · 文本模型 ${t} · 音色 ${k}）`;
     if (catalogData.warning) el.textContent += '；' + catalogData.warning;
   } else {
     el.textContent = '当前为内置模型列表，点「更新模型列表」从 Gemini API 拉取最新名单（需先保存 API Key）';
@@ -890,6 +1026,8 @@ function applyCatalog(s) {
   const g = (s && s.config && s.config.gemini) || (currentSnap && currentSnap.config.gemini) || {};
   fillModelSelect(userPicked.model || g.model || '');
   fillVoiceSelect(userPicked.voice || g.voice || '', (s && s.voices) || null);
+  fillAgentModelSelect(userPicked.agentModel || g.agent_model || '');
+  renderFallbackDropdown();
   renderCatalogStatus();
 }
 
@@ -931,9 +1069,9 @@ function populateForm(s) {
   const g = s.config.gemini;
   document.getElementById('keyHint').textContent = g.api_key ? `(已配置: ${g.api_key})` : '(未配置)';
   document.getElementById('apiKey').value = '';
-  // model / voice 两个下拉已由上面的 applyCatalog 按同一规则填好，
-  // 这里不再用配置值二次赋值——两处写同一个字段只会互相打架
-  // （大小写对不上时还会把选中项清成空白）。
+  // model / voice / agentModel 三个下拉与回退链勾选都已由上面的
+  // applyCatalog 按同一规则填好，这里不再用配置值二次赋值——两处
+  // 写同一个字段只会互相打架（大小写对不上时还会把选中项清成空白）。
   document.getElementById('apiBaseUrl').value = g.api_base_url;
   document.getElementById('proxyUrl').value = g.proxy_url || '';
   document.getElementById('systemPrompt').value = g.system_prompt;
@@ -941,8 +1079,6 @@ function populateForm(s) {
   document.getElementById('thinkingLevel').value = g.thinking_level || 'low';
   document.getElementById('googleSearch').checked = !!g.google_search;
   document.getElementById('agentDelegate').checked = g.agent_mode !== 'direct';
-  document.getElementById('agentModel').value = g.agent_model || 'gemini-3-flash-preview';
-  document.getElementById('agentFallbackModels').value = (g.agent_fallback_models || []).join(', ');
   document.getElementById('searchCooldownSec').value = g.search_cooldown_sec || '';
   document.getElementById('searchUrl').value = g.search_url || '';
 
@@ -984,7 +1120,7 @@ async function saveConfig() {
       google_search: document.getElementById('googleSearch').checked,
       agent_mode: document.getElementById('agentDelegate').checked ? 'delegate' : 'direct',
       agent_model: document.getElementById('agentModel').value.trim(),
-      agent_fallback_models: document.getElementById('agentFallbackModels').value.split(/[,\s]+/).map(s => s.trim()).filter(Boolean),
+      agent_fallback_models: serializeFallbackChain().split(/[,\s]+/).map(s => s.trim()).filter(Boolean),
       search_cooldown_sec: parseInt(document.getElementById('searchCooldownSec').value, 10) || 0,
       search_url: document.getElementById('searchUrl').value.trim(),
       thinking_level: document.getElementById('thinkingLevel').value,
@@ -1472,6 +1608,18 @@ async function playTrackAt(idx) {
 // 程序给 sel.value 赋值不会触发 change 事件，不会污染这里。
 document.getElementById('model').addEventListener('change', e => { userPicked.model = e.target.value; });
 document.getElementById('voice').addEventListener('change', e => { userPicked.voice = e.target.value; });
+document.getElementById('agentModel').addEventListener('change', e => { userPicked.agentModel = e.target.value; });
+// 回退链面板的勾选变化（事件委托给面板容器，重渲染不丢监听）。
+document.getElementById('agentFallbackPanel').addEventListener('change', e => {
+  const id = e.target.getAttribute && e.target.getAttribute('data-model');
+  if (id) onFallbackToggle(id, e.target.checked);
+});
+// 点面板外关掉回退链面板。
+document.addEventListener('click', e => {
+  const wrap = document.getElementById('agentFallbackModels');
+  const panel = document.getElementById('agentFallbackPanel');
+  if (wrap && panel && !wrap.contains(e.target)) panel.style.display = 'none';
+});
 
 loadCatalog().finally(() => {
   fetch('/api/status').then(r => r.json()).then(applySnapshot).finally(startSSE);

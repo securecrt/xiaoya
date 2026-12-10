@@ -2,12 +2,15 @@
 // the Web admin UI's Gemini dropdowns.
 //
 // Nothing is hardcoded in the UI: on demand, the speaker fetches the
-// Live-capable model list (ListModels) and the prebuilt voice list
-// (ListVoices) from the Gemini API with the configured API key and
-// caches both in a JSON file (models_cache.json) beside the speaker
-// config. Before the first successful fetch, the catalog falls back
-// to built-in seed lists (the options the UI used to hardcode) so
-// the form always works.
+// model list (ListModels) and the prebuilt voice list (ListVoices)
+// from the Gemini API with the configured API key and caches both in
+// a JSON file (models_cache.json) beside the speaker config. The
+// model list is classified into Live models (bidiGenerateContent)
+// for the conversation dropdown and text models (generateContent
+// without bidiGenerateContent) for the backend-decider dropdowns.
+// Before the first successful fetch, the catalog falls back to
+// built-in seed lists (the options the UI used to hardcode) so the
+// form always works.
 //
 // The two fetches degrade independently: if the voice fetch fails
 // while the model fetch succeeds, the refresh still lands, keeping
@@ -36,7 +39,7 @@ import (
 // CacheFileName is the catalog cache file, stored beside config.json.
 const CacheFileName = "models_cache.json"
 
-// Model is one selectable Live model in the catalog.
+// Model is one selectable model in the catalog (Live or text).
 type Model struct {
 	Name             string `json:"name"` // without the "models/" prefix
 	DisplayName      string `json:"display_name,omitempty"`
@@ -67,6 +70,10 @@ type Catalog struct {
 	FetchedAt string  `json:"fetched_at,omitempty"`
 	Fetched   bool    `json:"fetched"` // false = built-in defaults, not yet fetched
 	LiveModels []Model `json:"live_models"`
+	// TextModels are the standard-API models (generateContent, no
+	// bidiGenerateContent) offered for the backend decision model
+	// and its fallback chain.
+	TextModels []Model `json:"text_models"`
 	Voices     []Voice `json:"voices"`
 	// VoicesStale marks a refresh where the model fetch succeeded
 	// but the voice fetch failed and previous voices were kept.
@@ -76,8 +83,9 @@ type Catalog struct {
 }
 
 // Defaults returns the built-in seed catalog used before the first
-// successful API fetch: the Live-model options and voice names the
-// Web UI previously hardcoded.
+// successful API fetch: the Live-model options, the text-model
+// options (the ones the decider field's datalist used to offer) and
+// the voice names the Web UI previously hardcoded.
 func Defaults() Catalog {
 	live := []string{
 		"gemini-3.8-live",
@@ -89,11 +97,21 @@ func Defaults() Catalog {
 	for _, n := range live {
 		models = append(models, Model{Name: n})
 	}
+	text := []string{
+		"gemini-3-flash-preview",
+		"gemini-3.6-flash",
+		"gemini-flash-latest",
+		"gemini-flash-lite-latest",
+	}
+	textModels := make([]Model, 0, len(text))
+	for _, n := range text {
+		textModels = append(textModels, Model{Name: n})
+	}
 	voices := make([]Voice, 0, len(config.AvailableVoices()))
 	for _, v := range config.AvailableVoices() {
 		voices = append(voices, Voice{ID: v})
 	}
-	return Catalog{LiveModels: models, Voices: voices}
+	return Catalog{LiveModels: models, TextModels: textModels, Voices: voices}
 }
 
 // --- ListModels parsing / classification ---
@@ -129,22 +147,26 @@ func pageToken(camel, snake string) string {
 	return camel
 }
 
-// ParseListModels extracts the Live-capable models from one
-// ListModels response page: a model belongs in the list when it
-// supports bidiGenerateContent. The wire format has carried the
-// method list under two field names across API revisions
-// (supportedGenerationMethods, supportedActions); both are honored.
-// The result is sorted by name. The second return value is the
-// next-page token ("" when this is the last page).
-func ParseListModels(data []byte) (live []Model, nextPageToken string, err error) {
+// ParseListModels extracts the selectable models from one
+// ListModels response page, classified by capability: a model is a
+// Live model when it supports bidiGenerateContent, and a text model
+// when it supports generateContent but not bidiGenerateContent
+// (embeddings, image-only, TTS-only and similar single-purpose
+// models support neither and stay out of both lists). The wire
+// format has carried the method list under two field names across
+// API revisions (supportedGenerationMethods, supportedActions); both
+// are honored. Both lists are sorted by name. The third return
+// value is the next-page token ("" when this is the last page).
+func ParseListModels(data []byte) (live, text []Model, nextPageToken string, err error) {
 	var resp listModelsResponse
 	if err := json.Unmarshal(data, &resp); err != nil {
-		return nil, "", fmt.Errorf("catalog: parse ListModels response: %w", err)
+		return nil, nil, "", fmt.Errorf("catalog: parse ListModels response: %w", err)
 	}
 	if resp.Error != nil {
-		return nil, "", fmt.Errorf("catalog: ListModels error %s: %s", resp.Error.Status, resp.Error.Message)
+		return nil, nil, "", fmt.Errorf("catalog: ListModels error %s: %s", resp.Error.Status, resp.Error.Message)
 	}
 	live = []Model{}
+	text = []Model{}
 	for _, m := range resp.Models {
 		name := strings.TrimPrefix(m.Name, "models/")
 		if name == "" {
@@ -157,18 +179,22 @@ func ParseListModels(data []byte) (live []Model, nextPageToken string, err error
 		for _, s := range m.SupportedActions {
 			methods[s] = true
 		}
-		if !methods["bidiGenerateContent"] {
-			continue
-		}
-		live = append(live, Model{
+		entry := Model{
 			Name:             name,
 			DisplayName:      m.DisplayName,
 			InputTokenLimit:  m.InputTokenLimit,
 			OutputTokenLimit: m.OutputTokenLimit,
-		})
+		}
+		switch {
+		case methods["bidiGenerateContent"]:
+			live = append(live, entry)
+		case methods["generateContent"]:
+			text = append(text, entry)
+		}
 	}
 	sort.Slice(live, func(i, j int) bool { return live[i].Name < live[j].Name })
-	return live, pageToken(resp.NextPageToken, resp.NextPageTokenSnake), nil
+	sort.Slice(text, func(i, j int) bool { return text[i].Name < text[j].Name })
+	return live, text, pageToken(resp.NextPageToken, resp.NextPageTokenSnake), nil
 }
 
 // --- ListVoices parsing ---
@@ -292,11 +318,13 @@ func getJSON(ctx context.Context, client *http.Client, endpoint, apiKey string) 
 	return raw, nil
 }
 
-// FetchModels retrieves the Live-capable model list from ListModels,
-// following pagination tokens until the last page.
-func FetchModels(ctx context.Context, client *http.Client, base, apiKey string) ([]Model, error) {
+// FetchModels retrieves the model lists from ListModels, classified
+// into Live and text models (see ParseListModels), following
+// pagination tokens until the last page.
+func FetchModels(ctx context.Context, client *http.Client, base, apiKey string) (live, text []Model, err error) {
 	const maxPages = 20
-	all := []Model{}
+	live = []Model{}
+	text = []Model{}
 	pageToken := ""
 	for page := 0; page < maxPages; page++ {
 		endpoint := base + "/v1beta/models?pageSize=1000"
@@ -305,23 +333,25 @@ func FetchModels(ctx context.Context, client *http.Client, base, apiKey string) 
 		}
 		raw, err := getJSON(ctx, client, endpoint, apiKey)
 		if err != nil {
-			return nil, fmt.Errorf("catalog: ListModels %w", err)
+			return nil, nil, fmt.Errorf("catalog: ListModels %w", err)
 		}
-		models, next, err := ParseListModels(raw)
+		pageLive, pageText, next, err := ParseListModels(raw)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		all = append(all, models...)
+		live = append(live, pageLive...)
+		text = append(text, pageText...)
 		if next == "" {
 			break
 		}
 		pageToken = next
 	}
-	if len(all) == 0 {
-		return nil, fmt.Errorf("catalog: ListModels returned no Live-capable models")
+	if len(live) == 0 {
+		return nil, nil, fmt.Errorf("catalog: ListModels returned no Live-capable models")
 	}
-	sort.Slice(all, func(i, j int) bool { return all[i].Name < all[j].Name })
-	return all, nil
+	sort.Slice(live, func(i, j int) bool { return live[i].Name < live[j].Name })
+	sort.Slice(text, func(i, j int) bool { return text[i].Name < text[j].Name })
+	return live, text, nil
 }
 
 // keepVoice is the ingest filter for the voice catalog. The full
@@ -419,6 +449,12 @@ func (s *Store) Get() Catalog {
 				if len(cached.Voices) == 0 {
 					cached.Voices = Defaults().Voices
 				}
+				// Caches written before text models were tracked
+				// have none; serve the seed list until the next
+				// refresh lands the fetched one.
+				if len(cached.TextModels) == 0 {
+					cached.TextModels = Defaults().TextModels
+				}
 				s.cur = cached
 			}
 		}
@@ -443,7 +479,7 @@ func (s *Store) Refresh(ctx context.Context, apiKey, baseURL, proxyURL string) (
 	if err != nil {
 		return Catalog{}, err
 	}
-	models, err := FetchModels(ctx, client, base, apiKey)
+	models, textModels, err := FetchModels(ctx, client, base, apiKey)
 	if err != nil {
 		return Catalog{}, err
 	}
@@ -453,6 +489,7 @@ func (s *Store) Refresh(ctx context.Context, apiKey, baseURL, proxyURL string) (
 		FetchedAt:   time.Now().Format(time.RFC3339),
 		Fetched:     true,
 		LiveModels:  models,
+		TextModels:  textModels,
 		Voices:      voices,
 		VoicesStale: stale,
 	}
