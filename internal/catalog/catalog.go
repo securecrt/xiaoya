@@ -1,0 +1,424 @@
+// Package catalog maintains the dynamic model/voice catalog behind
+// the Web admin UI's Gemini dropdowns.
+//
+// Nothing is hardcoded in the UI: on demand, the speaker fetches the
+// Live-capable model list (ListModels) and the prebuilt voice list
+// (ListVoices) from the Gemini API with the configured API key and
+// caches both in a JSON file (models_cache.json) beside the speaker
+// config. Before the first successful fetch, the catalog falls back
+// to built-in seed lists (the options the UI used to hardcode) so
+// the form always works.
+//
+// The two fetches degrade independently: if the voice fetch fails
+// while the model fetch succeeds, the refresh still lands, keeping
+// the previously cached voices and flagging the result as partial
+// (VoicesStale + Warning) instead of failing outright.
+package catalog
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"xiaoya-ai/internal/config"
+	"xiaoya-ai/internal/netutil"
+)
+
+// CacheFileName is the catalog cache file, stored beside config.json.
+const CacheFileName = "models_cache.json"
+
+// Model is one selectable Live model in the catalog.
+type Model struct {
+	Name             string `json:"name"` // without the "models/" prefix
+	DisplayName      string `json:"display_name,omitempty"`
+	InputTokenLimit  int    `json:"input_token_limit,omitempty"`
+	OutputTokenLimit int    `json:"output_token_limit,omitempty"`
+}
+
+// Voice is one selectable prebuilt voice. ID is the speaker name the
+// Live API expects in the session config (e.g. "Puck", "Leda"); the
+// remaining fields are descriptive metadata from the Voices API.
+type Voice struct {
+	ID            string   `json:"id"`
+	DisplayName   string   `json:"display_name,omitempty"`
+	Description   string   `json:"description,omitempty"`
+	Style         string   `json:"style,omitempty"`
+	Gender        string   `json:"gender,omitempty"`
+	LanguageCodes []string `json:"language_codes,omitempty"`
+}
+
+// Catalog is the full dropdown data set served to the Web UI.
+type Catalog struct {
+	// FetchedAt is when the lists were last fetched from the API
+	// (RFC 3339); empty when serving built-in defaults.
+	FetchedAt string  `json:"fetched_at,omitempty"`
+	Fetched   bool    `json:"fetched"` // false = built-in defaults, not yet fetched
+	LiveModels []Model `json:"live_models"`
+	Voices     []Voice `json:"voices"`
+	// VoicesStale marks a refresh where the model fetch succeeded
+	// but the voice fetch failed and previous voices were kept.
+	VoicesStale bool `json:"voices_stale,omitempty"`
+	// Warning carries a human-readable note about a partial refresh.
+	Warning string `json:"warning,omitempty"`
+}
+
+// Defaults returns the built-in seed catalog used before the first
+// successful API fetch: the Live-model options and voice names the
+// Web UI previously hardcoded.
+func Defaults() Catalog {
+	live := []string{
+		"gemini-3.8-live",
+		"gemini-3.8-live-extended-thinking",
+		"gemini-2.5-flash-native-audio-latest",
+		"gemini-4-live",
+	}
+	models := make([]Model, 0, len(live))
+	for _, n := range live {
+		models = append(models, Model{Name: n})
+	}
+	voices := make([]Voice, 0, len(config.AvailableVoices()))
+	for _, v := range config.AvailableVoices() {
+		voices = append(voices, Voice{ID: v})
+	}
+	return Catalog{LiveModels: models, Voices: voices}
+}
+
+// --- ListModels parsing / classification ---
+
+type listModelsResponse struct {
+	Models []struct {
+		Name                       string   `json:"name"`
+		DisplayName                string   `json:"displayName"`
+		InputTokenLimit            int      `json:"inputTokenLimit"`
+		OutputTokenLimit           int      `json:"outputTokenLimit"`
+		SupportedGenerationMethods []string `json:"supportedGenerationMethods"`
+		SupportedActions           []string `json:"supportedActions"`
+	} `json:"models"`
+	Error *apiError `json:"error,omitempty"`
+}
+
+type apiError struct {
+	Message string `json:"message"`
+	Status  string `json:"status"`
+}
+
+// ParseListModels extracts the Live-capable models from a ListModels
+// response body: a model belongs in the list when it supports
+// bidiGenerateContent. The wire format has carried the method list
+// under two field names across API revisions
+// (supportedGenerationMethods, supportedActions); both are honored.
+// The result is sorted by name.
+func ParseListModels(data []byte) ([]Model, error) {
+	var resp listModelsResponse
+	if err := json.Unmarshal(data, &resp); err != nil {
+		return nil, fmt.Errorf("catalog: parse ListModels response: %w", err)
+	}
+	if resp.Error != nil {
+		return nil, fmt.Errorf("catalog: ListModels error %s: %s", resp.Error.Status, resp.Error.Message)
+	}
+	live := []Model{}
+	for _, m := range resp.Models {
+		name := strings.TrimPrefix(m.Name, "models/")
+		if name == "" {
+			continue
+		}
+		methods := make(map[string]bool, len(m.SupportedGenerationMethods)+len(m.SupportedActions))
+		for _, s := range m.SupportedGenerationMethods {
+			methods[s] = true
+		}
+		for _, s := range m.SupportedActions {
+			methods[s] = true
+		}
+		if !methods["bidiGenerateContent"] {
+			continue
+		}
+		live = append(live, Model{
+			Name:             name,
+			DisplayName:      m.DisplayName,
+			InputTokenLimit:  m.InputTokenLimit,
+			OutputTokenLimit: m.OutputTokenLimit,
+		})
+	}
+	sort.Slice(live, func(i, j int) bool { return live[i].Name < live[j].Name })
+	return live, nil
+}
+
+// --- ListVoices parsing ---
+
+type listVoicesResponse struct {
+	Voices []struct {
+		ID            string   `json:"id"`
+		Name          string   `json:"name"`
+		DisplayName   string   `json:"displayName"`
+		Description   string   `json:"description"`
+		Style         string   `json:"style"`
+		Gender        string   `json:"gender"`
+		LanguageCodes []string `json:"languageCodes"`
+	} `json:"voices"`
+	NextPageToken string    `json:"nextPageToken,omitempty"`
+	Error         *apiError `json:"error,omitempty"`
+}
+
+// ParseVoices extracts the voice list from one ListVoices response
+// page. A voice's ID is its speaker name: taken from the id field
+// when present, otherwise derived from the resource name's last path
+// segment. The result is sorted by ID.
+func ParseVoices(data []byte) (voices []Voice, nextPageToken string, err error) {
+	var resp listVoicesResponse
+	if err := json.Unmarshal(data, &resp); err != nil {
+		return nil, "", fmt.Errorf("catalog: parse ListVoices response: %w", err)
+	}
+	if resp.Error != nil {
+		return nil, "", fmt.Errorf("catalog: ListVoices error %s: %s", resp.Error.Status, resp.Error.Message)
+	}
+	voices = []Voice{}
+	for _, v := range resp.Voices {
+		id := v.ID
+		if id == "" && v.Name != "" {
+			id = v.Name[strings.LastIndex(v.Name, "/")+1:]
+		}
+		if id == "" {
+			continue
+		}
+		voices = append(voices, Voice{
+			ID:            id,
+			DisplayName:   v.DisplayName,
+			Description:   v.Description,
+			Style:         v.Style,
+			Gender:        v.Gender,
+			LanguageCodes: v.LanguageCodes,
+		})
+	}
+	sort.Slice(voices, func(i, j int) bool { return voices[i].ID < voices[j].ID })
+	return voices, resp.NextPageToken, nil
+}
+
+// --- Fetch ---
+
+// httpBaseURL derives the standard-API base (scheme://host) from the
+// configured Gemini base URL, mirroring the decider client: the config
+// stores the Live WebSocket URL (wss://...), the REST API lives on the
+// same host over HTTPS.
+func httpBaseURL(baseURL string) (string, error) {
+	base := strings.TrimSpace(baseURL)
+	if base == "" {
+		base = "https://generativelanguage.googleapis.com"
+	}
+	switch {
+	case strings.HasPrefix(base, "wss://"):
+		base = "https://" + strings.TrimPrefix(base, "wss://")
+	case strings.HasPrefix(base, "ws://"):
+		base = "http://" + strings.TrimPrefix(base, "ws://")
+	}
+	u, err := url.Parse(base)
+	if err != nil || u.Host == "" {
+		return "", fmt.Errorf("catalog: invalid api base url %q", baseURL)
+	}
+	return u.Scheme + "://" + u.Host, nil
+}
+
+func newAPIClient(proxyURL string) (*http.Client, error) {
+	httpClient, err := netutil.NewHTTPClient(proxyURL, 10*time.Second, 20*time.Second, 30*time.Second)
+	if err != nil {
+		return nil, fmt.Errorf("catalog: %w", err)
+	}
+	return httpClient, nil
+}
+
+func getJSON(ctx context.Context, client *http.Client, endpoint, apiKey string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("x-goog-api-key", apiKey)
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		var env struct {
+			Error *apiError `json:"error,omitempty"`
+		}
+		msg := ""
+		if json.Unmarshal(raw, &env) == nil && env.Error != nil {
+			msg = env.Error.Message
+		}
+		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, msg)
+	}
+	return raw, nil
+}
+
+// FetchModels retrieves the Live-capable model list from ListModels.
+func FetchModels(ctx context.Context, client *http.Client, base, apiKey string) ([]Model, error) {
+	raw, err := getJSON(ctx, client, base+"/v1beta/models?pageSize=1000", apiKey)
+	if err != nil {
+		return nil, fmt.Errorf("catalog: ListModels %w", err)
+	}
+	models, err := ParseListModels(raw)
+	if err != nil {
+		return nil, err
+	}
+	if len(models) == 0 {
+		return nil, fmt.Errorf("catalog: ListModels returned no Live-capable models")
+	}
+	return models, nil
+}
+
+// FetchVoices retrieves the full prebuilt voice list from ListVoices,
+// following pagination tokens (the preset catalog runs into the
+// thousands).
+func FetchVoices(ctx context.Context, client *http.Client, base, apiKey string) ([]Voice, error) {
+	const maxPages = 20
+	all := []Voice{}
+	pageToken := ""
+	for page := 0; page < maxPages; page++ {
+		endpoint := base + "/v1beta/voices?type=prebuilt&pageSize=1000"
+		if pageToken != "" {
+			endpoint += "&pageToken=" + url.QueryEscape(pageToken)
+		}
+		raw, err := getJSON(ctx, client, endpoint, apiKey)
+		if err != nil {
+			return nil, fmt.Errorf("catalog: ListVoices %w", err)
+		}
+		voices, next, err := ParseVoices(raw)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, voices...)
+		if next == "" {
+			break
+		}
+		pageToken = next
+	}
+	if len(all) == 0 {
+		return nil, fmt.Errorf("catalog: ListVoices returned no voices")
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].ID < all[j].ID })
+	return all, nil
+}
+
+// mergeVoices decides which voice list a refresh lands with: the
+// freshly fetched list on success, otherwise the previous list,
+// flagged stale so the UI can report the partial success.
+func mergeVoices(fetched []Voice, fetchErr error, previous []Voice) (voices []Voice, stale bool) {
+	if fetchErr == nil && len(fetched) > 0 {
+		return fetched, false
+	}
+	return previous, true
+}
+
+// --- Store ---
+
+// Store persists the catalog cache beside the config file and serves
+// the cached (or default) catalog to the Web UI.
+type Store struct {
+	mu     sync.Mutex
+	path   string
+	loaded bool
+	cur    Catalog
+}
+
+// NewStore creates a Store whose cache file lives in dir (the config
+// file's directory).
+func NewStore(dir string) *Store {
+	return &Store{path: filepath.Join(dir, CacheFileName)}
+}
+
+// Path returns the cache file path.
+func (s *Store) Path() string { return s.path }
+
+// Get returns the cached catalog, or the built-in defaults when no
+// cache file exists yet (or it cannot be parsed).
+func (s *Store) Get() Catalog {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.loaded {
+		s.cur = Defaults()
+		if data, err := os.ReadFile(s.path); err == nil {
+			var cached Catalog
+			if json.Unmarshal(data, &cached) == nil && len(cached.LiveModels) > 0 {
+				if len(cached.Voices) == 0 {
+					cached.Voices = Defaults().Voices
+				}
+				s.cur = cached
+			}
+		}
+		s.loaded = true
+	}
+	return s.cur
+}
+
+// Refresh fetches fresh model and voice lists from the API and
+// rewrites the cache. The model fetch is authoritative — its failure
+// fails the refresh. A voice-fetch failure degrades to keeping the
+// previous voices and reporting a partial success.
+func (s *Store) Refresh(ctx context.Context, apiKey, baseURL, proxyURL string) (Catalog, error) {
+	if strings.TrimSpace(apiKey) == "" {
+		return Catalog{}, fmt.Errorf("catalog: api key is not configured")
+	}
+	base, err := httpBaseURL(baseURL)
+	if err != nil {
+		return Catalog{}, err
+	}
+	client, err := newAPIClient(proxyURL)
+	if err != nil {
+		return Catalog{}, err
+	}
+	models, err := FetchModels(ctx, client, base, apiKey)
+	if err != nil {
+		return Catalog{}, err
+	}
+	fetchedVoices, voicesErr := FetchVoices(ctx, client, base, apiKey)
+	voices, stale := mergeVoices(fetchedVoices, voicesErr, s.Get().Voices)
+	fresh := Catalog{
+		FetchedAt:   time.Now().Format(time.RFC3339),
+		Fetched:     true,
+		LiveModels:  models,
+		Voices:      voices,
+		VoicesStale: stale,
+	}
+	if stale {
+		fresh.Warning = "音色列表更新失败，已保留上次的音色名单"
+		if voicesErr != nil {
+			fresh.Warning += "（" + voicesErr.Error() + "）"
+		}
+	}
+	if err := s.save(fresh); err != nil {
+		return Catalog{}, err
+	}
+	s.mu.Lock()
+	s.cur = fresh
+	s.loaded = true
+	s.mu.Unlock()
+	return fresh, nil
+}
+
+func (s *Store) save(c Catalog) error {
+	dir := filepath.Dir(s.path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(c, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := s.path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, s.path)
+}

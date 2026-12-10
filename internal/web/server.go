@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"io/fs"
 	"net/http"
+	"path/filepath"
 	"strings"
 
 	"xiaoya-ai/internal/app"
+	"xiaoya-ai/internal/catalog"
 	"xiaoya-ai/internal/config"
 	"xiaoya-ai/internal/netutil"
 )
@@ -18,16 +20,18 @@ import (
 var staticFiles embed.FS
 
 type Server struct {
-	ctrl   *app.Controller
-	cfgMgr *config.Manager
-	mux    *http.ServeMux
+	ctrl    *app.Controller
+	cfgMgr  *config.Manager
+	catalog *catalog.Store
+	mux     *http.ServeMux
 }
 
 func NewServer(ctrl *app.Controller, cfgMgr *config.Manager) *Server {
 	s := &Server{
-		ctrl:   ctrl,
-		cfgMgr: cfgMgr,
-		mux:    http.NewServeMux(),
+		ctrl:    ctrl,
+		cfgMgr:  cfgMgr,
+		catalog: catalog.NewStore(filepath.Dir(cfgMgr.Path())),
+		mux:     http.NewServeMux(),
 	}
 	s.routes()
 	return s
@@ -45,6 +49,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/status", s.handleStatus)
 	s.mux.HandleFunc("/api/events", s.handleEvents)
 	s.mux.HandleFunc("/api/config", s.handleConfig)
+	s.mux.HandleFunc("/api/catalog", s.handleCatalog)
+	s.mux.HandleFunc("/api/catalog/refresh", s.handleCatalogRefresh)
 	s.mux.HandleFunc("/api/action/start", s.handleStart)
 	s.mux.HandleFunc("/api/action/stop", s.handleStop)
 	s.mux.HandleFunc("/api/action/mute", s.handleMute)
@@ -178,6 +184,37 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		"ok":     true,
 		"config": newCfg.Masked(),
 	})
+}
+
+// handleCatalog serves the model/voice catalog for the admin UI's
+// dropdowns: the on-disk cache when a refresh has happened, otherwise
+// the built-in seed lists (with fetched=false so the UI can say so).
+func (s *Server) handleCatalog(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	writeJSON(w, http.StatusOK, s.catalog.Get())
+}
+
+// handleCatalogRefresh fetches the latest model lists from the Gemini
+// API with the configured (saved) API key and rewrites the cache.
+func (s *Server) handleCatalogRefresh(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	cfg := s.cfgMgr.Get()
+	if strings.TrimSpace(cfg.Gemini.APIKey) == "" {
+		writeError(w, http.StatusBadRequest, "尚未配置 Gemini API Key：请先填入 API Key 并保存配置，再更新模型列表")
+		return
+	}
+	fresh, err := s.catalog.Refresh(r.Context(), cfg.Gemini.APIKey, cfg.Gemini.APIBaseURL, cfg.Gemini.ProxyURL)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "更新模型列表失败: "+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, fresh)
 }
 
 func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {

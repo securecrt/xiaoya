@@ -217,17 +217,17 @@
       <div class="row2">
         <div>
           <label>模型 (Model)</label>
-          <select id="model">
-            <option value="gemini-3.8-live">gemini-3.8-live (推荐低延迟)</option>
-            <option value="gemini-3.8-live-extended-thinking">gemini-3.8-live-extended-thinking (深度思考)</option>
-            <option value="gemini-2.5-flash-native-audio-latest">gemini-2.5-flash-native-audio-latest (免费层支持联网搜索)</option>
-            <option value="gemini-4-live">gemini-4-live (预览版)</option>
-          </select>
+          <select id="model"></select>
         </div>
         <div>
           <label>音色 (Voice)</label>
           <select id="voice"></select>
         </div>
+      </div>
+
+      <div style="margin:2px 0 10px;display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+        <button type="button" class="sm" id="btnRefreshCatalog" onclick="refreshCatalog()">更新模型列表</button>
+        <span id="catalogStatus" style="font-size:12px;color:var(--muted)"></span>
       </div>
 
       <div class="row2">
@@ -582,6 +582,7 @@ const STATE_MAP = {
 };
 
 let currentSnap = null;
+let catalogData = null;
 let formLoaded = false;
 let volDragging = false;
 
@@ -753,9 +754,106 @@ function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
 
+// --- 模型/音色目录：名单来自 /api/catalog（本地缓存或内置种子），
+// 不再写死在页面里；「更新模型列表」按钮从 Gemini API 重新拉取。
+
+function modelTitle(m) {
+  const parts = [];
+  if (m.display_name && m.display_name !== m.name) parts.push(m.display_name);
+  if (m.input_token_limit) parts.push('上下文 ' + m.input_token_limit.toLocaleString('en-US') + ' tokens');
+  if (m.output_token_limit) parts.push('输出上限 ' + m.output_token_limit.toLocaleString('en-US'));
+  return parts.join(' · ');
+}
+
+function fillModelSelect(current) {
+  const sel = document.getElementById('model');
+  const list = ((catalogData && catalogData.live_models) || []).slice();
+  // 当前配置的模型必须永远在选项里，避免保存时被静默改掉。
+  if (current && !list.some(m => m.name === current)) list.push({name: current});
+  sel.innerHTML = list.map(m => `<option value="${escapeHtml(m.name)}" title="${escapeHtml(modelTitle(m))}">${escapeHtml(m.name)}</option>`).join('');
+  if (current) sel.value = current;
+}
+
+function voiceTitle(v) {
+  const parts = [];
+  if (v.display_name && v.display_name !== v.id) parts.push(v.display_name);
+  if (v.style) parts.push(v.style);
+  if (v.description) parts.push(v.description);
+  return parts.join(' · ');
+}
+
+function fillVoiceSelect(current, snapshotVoices) {
+  const sel = document.getElementById('voice');
+  let list;
+  if (catalogData && catalogData.voices && catalogData.voices.length) {
+    list = catalogData.voices.slice();
+  } else {
+    // 目录不可用时的兜底：用状态快照里的内置音色名单（纯字符串）。
+    list = (snapshotVoices || []).map(id => ({id}));
+  }
+  if (current && !list.some(v => v.id === current)) list.push({id: current});
+  sel.innerHTML = list.map(v => `<option value="${escapeHtml(v.id)}" title="${escapeHtml(voiceTitle(v))}">${escapeHtml(v.id)}</option>`).join('');
+  if (current) sel.value = current;
+}
+
+function renderCatalogStatus() {
+  const el = document.getElementById('catalogStatus');
+  if (!el || !catalogData) return;
+  const n = (catalogData.live_models || []).length;
+  const k = (catalogData.voices || []).length;
+  if (catalogData.fetched) {
+    let when = catalogData.fetched_at || '';
+    const d = when ? new Date(when) : null;
+    if (d && !isNaN(d)) when = d.toLocaleString();
+    el.textContent = `模型列表更新于 ${when}（Live 模型 ${n} · 音色 ${k}）`;
+    if (catalogData.warning) el.textContent += '；' + catalogData.warning;
+  } else {
+    el.textContent = '当前为内置模型列表，点「更新模型列表」从 Gemini API 拉取最新名单（需先保存 API Key）';
+  }
+}
+
+// 用当前目录重填三个下拉，保留正在显示/已配置的选中值。
+function applyCatalog(s) {
+  const g = (s && s.config && s.config.gemini) || (currentSnap && currentSnap.config.gemini) || {};
+  fillModelSelect(document.getElementById('model').value || g.model || '');
+  fillVoiceSelect(document.getElementById('voice').value || g.voice || '', (s && s.voices) || null);
+  renderCatalogStatus();
+}
+
+async function loadCatalog() {
+  try {
+    const res = await fetch('/api/catalog');
+    if (res.ok) catalogData = await res.json();
+  } catch (_) {}
+  applyCatalog();
+}
+
+async function refreshCatalog() {
+  const btn = document.getElementById('btnRefreshCatalog');
+  btn.disabled = true;
+  btn.textContent = '更新中...';
+  try {
+    const res = await fetch('/api/catalog/refresh', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
+    const data = await res.json();
+    if (!res.ok || data.ok === false) {
+      toast(data.error || '更新模型列表失败', true);
+      const el = document.getElementById('catalogStatus');
+      if (el && data.error) el.textContent = data.error;
+      return;
+    }
+    catalogData = data;
+    applyCatalog();
+    toast(data.warning ? '模型已更新，但音色列表拉取失败，已保留旧名单' : '模型列表已更新', !!data.warning);
+  } catch (e) {
+    toast('网络错误: ' + e.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '更新模型列表';
+  }
+}
+
 function populateForm(s) {
-  const voiceSel = document.getElementById('voice');
-  voiceSel.innerHTML = (s.voices || []).map(v => `<option value="${v}">${v}</option>`).join('');
+  applyCatalog(s);
 
   const g = s.config.gemini;
   document.getElementById('keyHint').textContent = g.api_key ? `(已配置: ${g.api_key})` : '(未配置)';
@@ -1296,7 +1394,9 @@ async function playTrackAt(idx) {
   setTimeout(refreshMusicStatus, 1000);
 }
 
-fetch('/api/status').then(r => r.json()).then(applySnapshot).finally(startSSE);
+loadCatalog().finally(() => {
+  fetch('/api/status').then(r => r.json()).then(applySnapshot).finally(startSSE);
+});
 </script>
 </body>
 </html>
