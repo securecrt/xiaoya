@@ -40,8 +40,9 @@
     .brand small { color: var(--muted); display: block; font-size: 0.78rem; }
     .badge {
       padding: 5px 12px; border-radius: 999px; font-size: 0.82rem; font-weight: 600;
-      background: var(--card2); border: 1px solid var(--border);
+      background: var(--card2); border: 1px solid var(--border); white-space: nowrap;
     }
+    .badge-source { color: var(--muted); font-size: 0.72rem; font-weight: 500; }
     .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(330px, 1fr)); gap: 14px; }
     .tabs { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 14px; }
     .tab-btn { padding: 8px 18px; border-radius: 999px; font-size: 0.9rem; }
@@ -175,7 +176,7 @@
         <small id="subInfo">Amlogic A113X · 4麦阵列 + 硬件回采</small>
       </div>
     </div>
-    <div style="display:flex;align-items:center;gap:8px;">
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end;">
       <span id="stateBadge" class="badge">待机</span>
       <span id="geminiBadge" class="badge">未连接</span>
     </div>
@@ -620,6 +621,10 @@ const userPicked = {model: '', voice: '', agentModel: ''};
 let fallbackPicked = null;
 let formLoaded = false;
 let volDragging = false;
+// Idle 倒计时的最近一次服务端同步点。meters 事件约 350ms 推一次，
+// 本地再按真实流逝时间插值，活动刷新时数字会立刻跳回去；每次
+// 服务端同步都覆盖本地推算，标签页休眠造成的漂移以服务端为准。
+let idleDisplay = {connected: false, idle: null, syncedAt: 0};
 
 function toast(msg, isErr = false) {
   const el = document.getElementById('toast');
@@ -667,9 +672,70 @@ function sendSpeak(e) {
   postJSON('/api/action/speak', {text});
 }
 
+const IDLE_SOURCE_LABELS = {
+  'mic': '麦克风',
+  'model-audio': '模型音频',
+  'transcript-in': '输入转写',
+  'transcript-out': '输出转写',
+  'interrupted': '打断',
+  'turn': '回合结束',
+  'connect': '连接',
+  'reconnect': '重连',
+  'speak': '播报',
+  'wake-ack': '唤醒确认',
+  'start': '开始对话'
+};
+
+function idleBadgeModel(connected, idle, elapsedSec = 0) {
+  if (!connected) return {text: 'Gemini 待机', sourceLabel: '', title: ''};
+  const source = idle && idle.last_activity_source ? String(idle.last_activity_source) : '';
+  const sourceLabel = source ? (IDLE_SOURCE_LABELS[source] || source) : '';
+  if (!idle) return {text: 'Gemini 已连接', sourceLabel, title: source ? '最近活动: ' + source : ''};
+
+  const timeoutSec = Number(idle.timeout_sec);
+  const title = (Number.isFinite(timeoutSec) && timeoutSec > 0 ? '会话空闲超时 ' + timeoutSec + 's' : '会话空闲超时未启用')
+    + (source ? ' · 最近活动: ' + source : '');
+  if (!Number.isFinite(timeoutSec) || timeoutSec <= 0) {
+    return {text: 'Gemini 已连接 · 不超时', sourceLabel, title};
+  }
+  if (idle.held_by_playback) {
+    return {text: 'Gemini 已连接 · 播放暂缓', sourceLabel, title};
+  }
+  const remainingSec = Number(idle.remaining_sec);
+  if (!Number.isFinite(remainingSec) || remainingSec < 0) {
+    return {text: 'Gemini 已连接', sourceLabel, title};
+  }
+  const shownSec = Math.max(0, Math.ceil(remainingSec - Math.max(0, elapsedSec || 0)));
+  return {text: 'Gemini 已连接 · ' + shownSec + 's', sourceLabel, title};
+}
+
+function renderGeminiBadge() {
+  const gb = document.getElementById('geminiBadge');
+  if (!gb) return;
+  const elapsedSec = idleDisplay.syncedAt ? (performance.now() - idleDisplay.syncedAt) / 1000 : 0;
+  const model = idleBadgeModel(idleDisplay.connected, idleDisplay.idle, elapsedSec);
+  gb.textContent = '';
+  gb.appendChild(document.createTextNode(model.text));
+  if (model.sourceLabel) {
+    const source = document.createElement('small');
+    source.className = 'badge-source';
+    source.textContent = ' · ' + model.sourceLabel;
+    gb.appendChild(source);
+  }
+  gb.title = model.title;
+  gb.style.borderColor = idleDisplay.connected ? '#10d876' : '#253451';
+}
+
+function syncIdleDisplay(connected, idle) {
+  idleDisplay = {connected: !!connected, idle: idle || null, syncedAt: performance.now()};
+  renderGeminiBadge();
+}
+
+setInterval(renderGeminiBadge, 250);
+
 function applySnapshot(s) {
   currentSnap = s;
-  updateStateUI(s.state, s.gemini_connected, s.muted, s.bluetooth_active, s.last_error);
+  updateStateUI(s.state, s.gemini_connected, s.muted, s.bluetooth_active, s.last_error, s.idle);
   if (!volDragging) {
     document.getElementById('volSlider').value = s.volume;
     document.getElementById('volVal').textContent = s.volume;
@@ -689,16 +755,14 @@ function applySnapshot(s) {
   }
 }
 
-function updateStateUI(st, connected, muted, bt, lastErr) {
+function updateStateUI(st, connected, muted, bt, lastErr, idle) {
   const [label, color] = STATE_MAP[st] || [st, '#64748b'];
   document.getElementById('stateBadge').textContent = label;
   const dot = document.getElementById('stateDot');
   dot.style.background = color;
   dot.style.boxShadow = '0 0 12px ' + color;
 
-  const gb = document.getElementById('geminiBadge');
-  gb.textContent = connected ? 'Gemini 已连接' : 'Gemini 待机';
-  gb.style.borderColor = connected ? '#10d876' : '#253451';
+  syncIdleDisplay(connected, idle);
 
   document.getElementById('btnMute').classList.toggle('danger', !!muted);
   document.getElementById('btnBT').classList.toggle('active', !!bt);
@@ -1108,6 +1172,7 @@ function populateForm(s) {
 }
 
 async function saveConfig() {
+  const idleTimeoutSec = parseInt(document.getElementById('idleTimeout').value, 10);
   const payload = {
     gemini: {
       api_key: document.getElementById('apiKey').value.trim(),
@@ -1124,7 +1189,9 @@ async function saveConfig() {
       search_cooldown_sec: parseInt(document.getElementById('searchCooldownSec').value, 10) || 0,
       search_url: document.getElementById('searchUrl').value.trim(),
       thinking_level: document.getElementById('thinkingLevel').value,
-      session_idle_timeout_sec: parseInt(document.getElementById('idleTimeout').value, 10) || 120
+      session_idle_timeout_sec: Number.isNaN(idleTimeoutSec)
+        ? ((currentSnap && currentSnap.config && currentSnap.config.gemini && currentSnap.config.gemini.session_idle_timeout_sec) || 0)
+        : idleTimeoutSec
     },
     audio: {
       volume: parseInt(document.getElementById('volSlider').value, 10),
@@ -1177,7 +1244,8 @@ function startSSE() {
     const m = JSON.parse(e.data);
     updateMeters(m.mic_level, m.speaker_level);
     if (currentSnap) {
-      updateStateUI(m.state, currentSnap.gemini_connected, currentSnap.muted, currentSnap.bluetooth_active, currentSnap.last_error);
+      const connected = typeof m.gemini_connected === 'boolean' ? m.gemini_connected : currentSnap.gemini_connected;
+      updateStateUI(m.state, connected, currentSnap.muted, currentSnap.bluetooth_active, currentSnap.last_error, m.idle);
     }
   });
   es.addEventListener('system', e => {

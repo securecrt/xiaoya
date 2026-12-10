@@ -72,6 +72,16 @@ type DebugInfo struct {
 	Route                string  `json:"route"` // "session" while frames flow to Gemini, else "idle"
 }
 
+// IdleStatus is the debug view of the session idle timer. RemainingSec
+// is -1 when there is no active session (or no positive timeout to count
+// down); HeldByPlayback mirrors the playback gate in onMeterTick.
+type IdleStatus struct {
+	TimeoutSec         int    `json:"timeout_sec"`
+	RemainingSec       int    `json:"remaining_sec"`
+	HeldByPlayback     bool   `json:"held_by_playback"`
+	LastActivitySource string `json:"last_activity_source"`
+}
+
 type StatusSnapshot struct {
 	State           State             `json:"state"`
 	Volume          int               `json:"volume"`
@@ -79,6 +89,7 @@ type StatusSnapshot struct {
 	BluetoothActive bool              `json:"bluetooth_active"`
 	Bluetooth       bluetooth.Status  `json:"bluetooth"`
 	GeminiConnected bool              `json:"gemini_connected"`
+	Idle            IdleStatus        `json:"idle"`
 	LastError       string            `json:"last_error"`
 	MicLevel        float64           `json:"mic_level"`
 	SpeakerLevel    float64           `json:"speaker_level"`
@@ -139,6 +150,7 @@ type Controller struct {
 	connectedAt         time.Time
 	lastError           string
 	lastActivityAt      time.Time
+	lastActivitySource  string
 	lastTurnDoneAt      time.Time
 	transcripts         []TranscriptEntry
 	nextTranscriptID    int64
@@ -329,6 +341,39 @@ func (c *Controller) broadcast(typ string, data any) {
 	c.subMu.Unlock()
 }
 
+// bumpActivityLocked records session activity and what caused it.
+// Caller must hold c.mu. The source tag is debug instrumentation for
+// the web UI's idle countdown; it does not affect timeout behavior.
+func (c *Controller) bumpActivityLocked(source string) {
+	c.lastActivityAt = time.Now()
+	c.lastActivitySource = source
+}
+
+func idleStatusAt(now time.Time, connected bool, timeoutSec int, lastActivityAt time.Time, source string, playing bool) IdleStatus {
+	status := IdleStatus{
+		TimeoutSec:         timeoutSec,
+		RemainingSec:       -1,
+		LastActivitySource: source,
+	}
+	if !connected {
+		return status
+	}
+	status.HeldByPlayback = playing
+	if timeoutSec <= 0 {
+		return status
+	}
+	remaining := time.Duration(timeoutSec)*time.Second - now.Sub(lastActivityAt)
+	if remaining <= 0 {
+		status.RemainingSec = 0
+		return status
+	}
+	status.RemainingSec = int(math.Ceil(remaining.Seconds()))
+	if status.RemainingSec > timeoutSec {
+		status.RemainingSec = timeoutSec
+	}
+	return status
+}
+
 // Snapshot returns the full current state for GET /api/status.
 func (c *Controller) Snapshot() StatusSnapshot {
 	c.mu.Lock()
@@ -336,6 +381,8 @@ func (c *Controller) Snapshot() StatusSnapshot {
 	vol := c.volume
 	muted := c.muted
 	connected := c.session != nil
+	lastActivityAt := c.lastActivityAt
+	lastActivitySource := c.lastActivitySource
 	lastErr := c.lastError
 	alarming := c.alarming
 	alarmTitle := c.alarmTitle
@@ -353,6 +400,7 @@ func (c *Controller) Snapshot() StatusSnapshot {
 	bt := c.cachedBT
 	c.sysMu.RUnlock()
 
+	cfg := c.cfgMgr.Get()
 	return StatusSnapshot{
 		State:           st,
 		Volume:          vol,
@@ -360,13 +408,15 @@ func (c *Controller) Snapshot() StatusSnapshot {
 		BluetoothActive: c.btMgr.IsActive(),
 		Bluetooth:       bt,
 		GeminiConnected: connected,
-		LastError:       lastErr,
-		MicLevel:        normalizeRMS(micRMS),
-		SpeakerLevel:    c.playback.OutputLevel(),
-		WakeWord:        c.wakeStatus(),
-		Debug:           c.debugInfo(),
-		System:          sys,
-		Config:          c.cfgMgr.Get().Masked(),
+		Idle: idleStatusAt(time.Now(), connected, cfg.Gemini.SessionIdleTimeoutSec,
+			lastActivityAt, lastActivitySource, c.playback.IsPlaying()),
+		LastError:    lastErr,
+		MicLevel:     normalizeRMS(micRMS),
+		SpeakerLevel: c.playback.OutputLevel(),
+		WakeWord:     c.wakeStatus(),
+		Debug:        c.debugInfo(),
+		System:       sys,
+		Config:       cfg.Masked(),
 		Presets:         config.BuiltInPresets(),
 		Voices:          config.AvailableVoices(),
 		Transcripts:     tx,
@@ -391,7 +441,7 @@ func (c *Controller) StartConversation() error {
 			c.playback.Flush()
 		}
 		c.state = StateListening
-		c.lastActivityAt = time.Now()
+		c.bumpActivityLocked("start")
 		c.lastError = ""
 		c.mu.Unlock()
 		c.syncLEDState()
@@ -433,7 +483,7 @@ func (c *Controller) StartConversation() error {
 	if c.state == StateConnecting {
 		c.state = StateListening
 	}
-	c.lastActivityAt = time.Now()
+	c.bumpActivityLocked("start")
 	c.mu.Unlock()
 	c.syncLEDState()
 	c.broadcastStatus()
@@ -508,7 +558,7 @@ func (c *Controller) SpeakText(text string) error {
 
 	c.mu.Lock()
 	c.state = StateThinking
-	c.lastActivityAt = time.Now()
+	c.bumpActivityLocked("speak")
 	c.activeModelIdx = -1
 	c.mu.Unlock()
 	c.syncLEDState()
@@ -865,7 +915,7 @@ func (c *Controller) connectSession() error {
 	c.session = sess
 	c.lastError = fallbackNote
 	c.connectedAt = time.Now()
-	c.lastActivityAt = time.Now()
+	c.bumpActivityLocked("connect")
 	c.mu.Unlock()
 	return nil
 }
@@ -936,7 +986,7 @@ func (c *Controller) onTapFrame(f turen.TapFrame) {
 
 	if f.RMS > 180 {
 		c.mu.Lock()
-		c.lastActivityAt = time.Now()
+		c.bumpActivityLocked("mic")
 		c.mu.Unlock()
 	}
 }
@@ -1001,7 +1051,7 @@ func (c *Controller) onGeminiAudio(pcm24k []byte) {
 	c.mu.Lock()
 	if c.session != nil && c.state != StateBluetooth && c.state != StateMuted {
 		c.state = StateSpeaking
-		c.lastActivityAt = time.Now()
+		c.bumpActivityLocked("model-audio")
 	}
 	c.mu.Unlock()
 	c.syncLEDState()
@@ -1010,7 +1060,7 @@ func (c *Controller) onGeminiAudio(pcm24k []byte) {
 func (c *Controller) onGeminiInputTranscript(text string, interim bool) {
 	c.appendTranscript("user", text, interim)
 	c.mu.Lock()
-	c.lastActivityAt = time.Now()
+	c.bumpActivityLocked("transcript-in")
 	if !interim && c.state == StateListening {
 		c.state = StateThinking
 	}
@@ -1021,7 +1071,7 @@ func (c *Controller) onGeminiInputTranscript(text string, interim bool) {
 func (c *Controller) onGeminiOutputTranscript(text string) {
 	c.appendTranscript("model", text, false)
 	c.mu.Lock()
-	c.lastActivityAt = time.Now()
+	c.bumpActivityLocked("transcript-out")
 	c.mu.Unlock()
 }
 
@@ -1032,7 +1082,7 @@ func (c *Controller) onGeminiInterrupted() {
 	if c.session != nil && !c.muted {
 		c.state = StateListening
 	}
-	c.lastActivityAt = time.Now()
+	c.bumpActivityLocked("interrupted")
 	c.mu.Unlock()
 	c.syncLEDState()
 	c.broadcastStatus()
@@ -1046,7 +1096,7 @@ func (c *Controller) onGeminiTurnComplete(interactionStatus string) {
 	c.activeUserIdx = -1
 	c.activeModelIdx = -1
 	c.lastTurnDoneAt = time.Now()
-	c.lastActivityAt = time.Now()
+	c.bumpActivityLocked("turn")
 	// The startup greeting is a one-shot: once its turn completes, close
 	// the throwaway session and fall back to idle. If the user took over
 	// the session in the meantime (state moved to Listening via a button
@@ -1214,7 +1264,7 @@ func (c *Controller) autoReconnect(attempt int) {
 		c.state = StateListening
 		c.lastError = ""
 	}
-	c.lastActivityAt = time.Now()
+	c.bumpActivityLocked("reconnect")
 	c.mu.Unlock()
 	c.syncLEDState()
 	c.broadcastStatus()
@@ -1402,7 +1452,7 @@ func (c *Controller) playWakeAck() {
 	sess := c.session
 	if sess != nil {
 		c.state = StateThinking
-		c.lastActivityAt = time.Now()
+		c.bumpActivityLocked("wake-ack")
 		c.wakeAckActive = true
 		c.micHoldUntil = time.Now().Add(6 * time.Second)
 	}
@@ -1528,7 +1578,10 @@ func (c *Controller) onMeterTick() {
 	c.mu.Lock()
 	st := c.state
 	sess := c.session
-	idleTimeout := time.Duration(c.cfgMgr.Get().Gemini.SessionIdleTimeoutSec) * time.Second
+	idleTimeoutSec := c.cfgMgr.Get().Gemini.SessionIdleTimeoutSec
+	idleTimeout := time.Duration(idleTimeoutSec) * time.Second
+	lastActivityAt := c.lastActivityAt
+	lastActivitySource := c.lastActivitySource
 	timedOut := sess != nil && !playing && time.Since(c.lastActivityAt) > idleTimeout
 	finishedSpeaking := st == StateSpeaking && !playing && sess != nil && time.Since(c.lastTurnDoneAt) < 10*time.Second && c.activeModelIdx == -1
 	if finishedSpeaking {
@@ -1553,9 +1606,12 @@ func (c *Controller) onMeterTick() {
 	}
 
 	c.broadcast("meters", map[string]any{
-		"state":         st,
-		"mic_level":     micLvl,
-		"speaker_level": spkLvl,
+		"state":            st,
+		"mic_level":        micLvl,
+		"speaker_level":    spkLvl,
+		"gemini_connected": sess != nil,
+		"idle": idleStatusAt(time.Now(), sess != nil, idleTimeoutSec,
+			lastActivityAt, lastActivitySource, playing),
 	})
 }
 
