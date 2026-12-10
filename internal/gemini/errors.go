@@ -22,6 +22,13 @@ const (
 	ErrKindSessionConflict
 	ErrKindInvalidRequest
 	ErrKindTransient
+	// ErrKindVoiceUnavailable means the server rejected the session
+	// setup because the requested voice is not offered for the
+	// requested model (older Live models only accept the classic
+	// voices; extended-catalog voices need newer models). It is a
+	// recoverable config mismatch: retrying setup with a classic
+	// voice succeeds.
+	ErrKindVoiceUnavailable
 )
 
 // Error is a structured Gemini Live client error.
@@ -70,6 +77,10 @@ func errorKind(err error) ErrorKind {
 	return ErrKindUnknown
 }
 
+// KindOf returns the ErrorKind of err, or ErrKindUnknown when err is
+// not a structured Gemini error.
+func KindOf(err error) ErrorKind { return errorKind(err) }
+
 // IsSessionConflict reports whether err indicates a stale/conflicting session
 // resumption handle that should be cleared before reconnecting fresh.
 func IsSessionConflict(err error) bool {
@@ -81,12 +92,24 @@ func IsQuotaError(err error) bool {
 	return errorKind(err) == ErrKindQuota
 }
 
+// IsAuthError reports whether err indicates an API-key/auth rejection.
+func IsAuthError(err error) bool {
+	return errorKind(err) == ErrKindAuth
+}
+
+// IsVoiceUnavailable reports whether err indicates the requested
+// voice is not available for the requested model, so setup should be
+// retried with a classic fallback voice.
+func IsVoiceUnavailable(err error) bool {
+	return errorKind(err) == ErrKindVoiceUnavailable
+}
+
 // IsTransient reports whether err is a transient network/server drop worth
 // auto-reconnecting. Configuration, auth, quota, and invalid-request errors
 // are non-transient.
 func IsTransient(err error) bool {
 	switch errorKind(err) {
-	case ErrKindConfig, ErrKindAuth, ErrKindQuota, ErrKindInvalidRequest:
+	case ErrKindConfig, ErrKindAuth, ErrKindQuota, ErrKindInvalidRequest, ErrKindVoiceUnavailable:
 		return false
 	default:
 		return true
@@ -111,6 +134,12 @@ func classifyDialError(resp *http.Response, err error) error {
 		}
 	}
 	return ge
+}
+
+// isVoiceUnavailableText matches the server's setup rejection for a
+// voice the model does not offer. lower must already be lowercased.
+func isVoiceUnavailableText(lower string) bool {
+	return strings.Contains(lower, "voice") && strings.Contains(lower, "not available")
 }
 
 func classifyWSError(op string, err error, resuming bool) error {
@@ -140,7 +169,16 @@ func classifyWSError(op string, err error, resuming bool) error {
 			// mid-stream (e.g. CONTENT_TYPE_AUDIO quirk); allow reconnect on
 			// active reads while treating handshake/setup 1007 as non-transient.
 			if op != "read" {
-				ge.Kind = ErrKindInvalidRequest
+				if isVoiceUnavailableText(lower) {
+					// e.g. "Requested voice api_name
+					// 'zh-cn-techagent-1' is not available for model
+					// models/gemini-2.5-flash-native-audio-latest" —
+					// the voice/model pair is incompatible, but a
+					// classic voice will work.
+					ge.Kind = ErrKindVoiceUnavailable
+				} else {
+					ge.Kind = ErrKindInvalidRequest
+				}
 			}
 		case websocket.CloseInternalServerErr: // 1011
 			if strings.Contains(lower, "quota") || strings.Contains(lower, "resource_exhausted") {

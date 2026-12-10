@@ -524,3 +524,27 @@ func (s *Store) save(c Catalog) error {
 	}
 	return os.Rename(tmp, s.path)
 }
+
+// LookupVoiceDisplayName resolves a voice ID to its human display
+// name (e.g. "zh-cn-techagent-1" -> "Tech Advisor 1") from the
+// catalog cache in dir, falling back to the built-in defaults. The
+// cache file is read fresh on every call: this serves rare
+// user-facing notices, not a hot path, and a long-lived Store could
+// hold a stale copy. Matching is case-insensitive (config stores
+// classic voices capitalized, the API lists them lowercase). When no
+// display name is known, the ID itself is returned.
+func LookupVoiceDisplayName(dir, id string) string {
+	cat := Defaults()
+	if data, err := os.ReadFile(filepath.Join(dir, CacheFileName)); err == nil {
+		var cached Catalog
+		if json.Unmarshal(data, &cached) == nil && len(cached.Voices) > 0 {
+			cat = cached
+		}
+	}
+	for _, v := range cat.Voices {
+		if strings.EqualFold(v.ID, id) && v.DisplayName != "" {
+			return v.DisplayName
+		}
+	}
+	return id
+}

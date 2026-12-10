@@ -14,6 +14,7 @@ import (
 	"xiaoya-ai/internal/airquality"
 	"xiaoya-ai/internal/audio"
 	"xiaoya-ai/internal/bluetooth"
+	"xiaoya-ai/internal/catalog"
 	"xiaoya-ai/internal/config"
 	"xiaoya-ai/internal/decider"
 	"xiaoya-ai/internal/forex"
@@ -104,6 +105,10 @@ type StatusSnapshot struct {
 	Transcripts     []TranscriptEntry `json:"transcripts"`
 	Alarming        bool              `json:"alarming"`
 	AlarmTitle      string            `json:"alarm_title,omitempty"`
+	// LastErrorDetail carries the raw underlying error text behind
+	// LastError (shown as the banner tooltip); LastError itself is
+	// the plain-language version.
+	LastErrorDetail string `json:"last_error_detail,omitempty"`
 }
 
 type SSEEvent struct {
@@ -150,7 +155,22 @@ type Controller struct {
 	resumeHandle        string
 	reconnectAttempts   int
 	connectedAt         time.Time
-	lastError           string
+	// lastError is the current-state banner text (plain language);
+	// lastErrorDetail is the raw underlying error behind it. Both
+	// are cleared whenever the condition resolves: a session
+	// connects successfully, or the user saves config.
+	lastError       string
+	lastErrorDetail string
+	// voiceFallbackModel/voiceFallbackVoice remember a (model,
+	// voice) pair the server rejected as incompatible, so later
+	// wakes substitute the classic fallback voice immediately
+	// instead of failing setup first every time. The user's saved
+	// config is never rewritten. Forgotten when model or voice
+	// config changes. voiceFallbackDetail keeps the raw server
+	// message for the banner tooltip.
+	voiceFallbackModel  string
+	voiceFallbackVoice  string
+	voiceFallbackDetail string
 	lastActivityAt      time.Time
 	lastActivitySource  string
 	micGate             turen.ActivityGate // adaptive mic-activity detector (guarded by mu)
@@ -352,6 +372,98 @@ func (c *Controller) bumpActivityLocked(source string) {
 	c.lastActivitySource = source
 }
 
+// setLastErrorLocked records the banner text and the raw detail
+// behind it. Caller must hold c.mu.
+func (c *Controller) setLastErrorLocked(msg, detail string) {
+	c.lastError = msg
+	c.lastErrorDetail = detail
+}
+
+// clearLastErrorLocked drops the banner: it reflects current state,
+// never history. Called when a session connects successfully and
+// when config is saved. Caller must hold c.mu.
+func (c *Controller) clearLastErrorLocked() {
+	c.lastError = ""
+	c.lastErrorDetail = ""
+}
+
+// setErrorLocked surfaces err on the banner in plain language,
+// keeping the raw text as detail (tooltip) — it is also in the log
+// at every call site. Caller must hold c.mu.
+func (c *Controller) setErrorLocked(err error) {
+	c.setLastErrorLocked(userFacingError(err), err.Error())
+}
+
+// userFacingError maps a structured Gemini error to a plain-Chinese
+// banner line. Unknown or unclassified errors keep their raw text.
+func userFacingError(err error) string {
+	switch gemini.KindOf(err) {
+	case gemini.ErrKindVoiceUnavailable:
+		return "所选音色不适用于当前模型，请改选经典音色或更换模型"
+	case gemini.ErrKindAuth:
+		return "Gemini API Key 无效或无权限，请在后台检查 API Key 配置"
+	case gemini.ErrKindQuota:
+		return "Gemini API 配额不足或请求过于频繁，请稍后再试"
+	case gemini.ErrKindSessionConflict:
+		return "Gemini 会话冲突，请重新唤醒再试"
+	case gemini.ErrKindTransient:
+		return "网络连接异常，暂时无法连接 Gemini，请检查网络后重试"
+	default:
+		return err.Error()
+	}
+}
+
+// classicFallbackVoice is substituted when the configured voice is
+// not available for the configured model. It is the seed default
+// voice, one of the classic catalog voices every Live model
+// accepts.
+var classicFallbackVoice = config.DefaultConfig().Gemini.Voice
+
+// effectiveVoiceLocked returns the voice to dial with for the
+// configured (model, voice) pair: the classic fallback when that
+// exact pair was previously rejected by the server, otherwise the
+// configured voice. Caller must hold c.mu.
+func (c *Controller) effectiveVoiceLocked(model, voice string) (effective string, substituted bool) {
+	if c.voiceFallbackVoice != "" && c.voiceFallbackModel == model && c.voiceFallbackVoice == voice && voice != classicFallbackVoice {
+		return classicFallbackVoice, true
+	}
+	return voice, false
+}
+
+// rememberVoiceFallbackLocked records a server-rejected (model,
+// voice) pair. Caller must hold c.mu.
+func (c *Controller) rememberVoiceFallbackLocked(model, voice, detail string) {
+	c.voiceFallbackModel = model
+	c.voiceFallbackVoice = voice
+	c.voiceFallbackDetail = detail
+}
+
+// noteConfigSavedLocked applies the banner/fallback-memory side of
+// a config save: the banner clears (the user may have just fixed
+// whatever it described — a stale error must not survive), and the
+// remembered incompatible pair is forgotten when model or voice
+// changed, so the new pair gets a fair trial. Caller must hold c.mu.
+func (c *Controller) noteConfigSavedLocked(oldCfg, newCfg config.Config) {
+	c.clearLastErrorLocked()
+	if oldCfg.Gemini.Model != newCfg.Gemini.Model || oldCfg.Gemini.Voice != newCfg.Gemini.Voice {
+		c.voiceFallbackModel = ""
+		c.voiceFallbackVoice = ""
+		c.voiceFallbackDetail = ""
+	}
+}
+
+// voiceFallbackNotice is the banner line shown while a classic
+// voice is being substituted for an incompatible configured voice.
+func (c *Controller) voiceFallbackNotice(model, voice string) string {
+	dir := ""
+	if c.cfgMgr != nil {
+		dir = filepath.Dir(c.cfgMgr.Path())
+	}
+	name := catalog.LookupVoiceDisplayName(dir, voice)
+	return fmt.Sprintf("音色 %s 不适用于模型 %s，已临时改用经典音色 %s；换回支持该音色的模型或改选经典音色可恢复",
+		name, model, classicFallbackVoice)
+}
+
 func idleStatusAt(now time.Time, connected bool, timeoutSec int, lastActivityAt time.Time, source string, playing bool) IdleStatus {
 	status := IdleStatus{
 		TimeoutSec:         timeoutSec,
@@ -387,6 +499,7 @@ func (c *Controller) Snapshot() StatusSnapshot {
 	lastActivityAt := c.lastActivityAt
 	lastActivitySource := c.lastActivitySource
 	lastErr := c.lastError
+	lastErrDetail := c.lastErrorDetail
 	alarming := c.alarming
 	alarmTitle := c.alarmTitle
 	tx := make([]TranscriptEntry, len(c.transcripts))
@@ -425,6 +538,7 @@ func (c *Controller) Snapshot() StatusSnapshot {
 		Transcripts:     tx,
 		Alarming:        alarming,
 		AlarmTitle:      alarmTitle,
+		LastErrorDetail: lastErrDetail,
 	}
 }
 
@@ -445,7 +559,7 @@ func (c *Controller) StartConversation() error {
 		}
 		c.state = StateListening
 		c.bumpActivityLocked("start")
-		c.lastError = ""
+		c.clearLastErrorLocked()
 		c.mu.Unlock()
 		c.syncLEDState()
 		c.broadcastStatus()
@@ -453,7 +567,7 @@ func (c *Controller) StartConversation() error {
 	}
 	c.state = StateConnecting
 	c.reconnectAttempts = 0
-	c.lastError = ""
+	c.clearLastErrorLocked()
 	pauseMusic := c.musicPlayer != nil && c.musicPlayer.IsActive()
 	if pauseMusic {
 		c.musicPausedByConv = true
@@ -474,7 +588,7 @@ func (c *Controller) StartConversation() error {
 	if err := c.connectSession(); err != nil {
 		c.mu.Lock()
 		c.state = StateIdle
-		c.lastError = err.Error()
+		c.setErrorLocked(err)
 		c.mu.Unlock()
 		c.ledCtrl.TriggerError()
 		c.syncLEDState()
@@ -569,7 +683,7 @@ func (c *Controller) SpeakText(text string) error {
 
 	if err := sess.SendText(text); err != nil {
 		c.mu.Lock()
-		c.lastError = err.Error()
+		c.setErrorLocked(err)
 		c.mu.Unlock()
 		c.broadcastStatus()
 		return err
@@ -649,7 +763,7 @@ func (c *Controller) SetBluetooth(enabled bool) error {
 		}
 		if err := c.btMgr.Enable(); err != nil {
 			c.mu.Lock()
-			c.lastError = err.Error()
+			c.setLastErrorLocked(err.Error(), "")
 			c.mu.Unlock()
 			c.ledCtrl.TriggerError()
 			c.broadcastStatus()
@@ -657,7 +771,7 @@ func (c *Controller) SetBluetooth(enabled bool) error {
 		}
 		c.mu.Lock()
 		c.state = StateBluetooth
-		c.lastError = ""
+		c.clearLastErrorLocked()
 		c.musicPausedByConv = false
 		c.mu.Unlock()
 		c.musicPlayer.Stop()
@@ -684,6 +798,13 @@ func (c *Controller) SetBluetooth(enabled bool) error {
 
 // ApplyConfig applies updated configuration to live subsystems and resets Gemini session if needed.
 func (c *Controller) ApplyConfig(oldCfg, newCfg config.Config) {
+	// A config save clears the error banner (the user may have just
+	// fixed what it described; with no session active nothing else
+	// would ever clear it) and forgets any remembered incompatible
+	// voice/model pair the save superseded.
+	c.mu.Lock()
+	c.noteConfigSavedLocked(oldCfg, newCfg)
+	c.mu.Unlock()
 	if newCfg.Audio.Volume != oldCfg.Audio.Volume {
 		_, _ = c.SetVolume(newCfg.Audio.Volume, false)
 	}
@@ -860,7 +981,7 @@ func (c *Controller) connectSession() error {
 	}
 	sysPrompt += "\n\n[语言：与用户交流一律使用简体中文。你的回复文字与转写文本都必须是简体中文，不要使用繁体字。]"
 
-	dial := func(googleSearch bool, resume string) (*gemini.Session, error) {
+	dial := func(voice string, googleSearch bool, resume string) (*gemini.Session, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		return gemini.Connect(ctx, gemini.ClientConfig{
@@ -868,7 +989,7 @@ func (c *Controller) connectSession() error {
 			BaseURL:       cfg.Gemini.APIBaseURL,
 			ProxyURL:      cfg.Gemini.ProxyURL,
 			Model:         cfg.Gemini.Model,
-			Voice:         cfg.Gemini.Voice,
+			Voice:         voice,
 			SystemPrompt:  sysPrompt,
 			GoogleSearch:  googleSearch,
 			ThinkingLevel: cfg.Gemini.ThinkingLevel,
@@ -887,27 +1008,62 @@ func (c *Controller) connectSession() error {
 		})
 	}
 
-	var fallbackNote string
+	// Session setup can be rejected for recoverable config
+	// mismatches, each with a one-step downgrade: a stale resume
+	// handle (drop it), Google Search beyond the key's quota (turn
+	// search off), and a voice the model does not offer — older
+	// Live models accept only the classic voices, so an
+	// extended-catalog voice is substituted with a classic one
+	// instead of muting the speaker. Each downgrade applies at
+	// most once, so the loop is bounded. The configured voice is
+	// never rewritten in config; a remembered incompatible pair
+	// goes straight to the substitute on later wakes.
+	c.mu.Lock()
+	voice, substituted := c.effectiveVoiceLocked(cfg.Gemini.Model, cfg.Gemini.Voice)
+	voiceDetail := c.voiceFallbackDetail
+	c.mu.Unlock()
 	useSearch := cfg.Gemini.GoogleSearch
-	sess, err := dial(useSearch, handle)
-	if err != nil && handle != "" && gemini.IsSessionConflict(err) {
-		log.Printf("gemini session resume conflict (%v), clearing resume handle and reconnecting fresh", err)
-		c.mu.Lock()
-		c.resumeHandle = ""
-		c.mu.Unlock()
-		handle = ""
-		sess, err = dial(useSearch, "")
+	var notes []string
+	if substituted {
+		log.Printf("gemini voice %q is not available for model %s (remembered), using classic voice %s",
+			cfg.Gemini.Voice, cfg.Gemini.Model, classicFallbackVoice)
+		notes = append(notes, c.voiceFallbackNotice(cfg.Gemini.Model, cfg.Gemini.Voice))
+	} else {
+		voiceDetail = ""
 	}
-	if err != nil && useSearch && gemini.IsQuotaError(err) {
-		log.Printf("gemini quota error with googleSearch=true (%v), retrying with googleSearch=false", err)
-		sess, err = dial(false, handle)
+	var sess *gemini.Session
+	for {
+		var err error
+		sess, err = dial(voice, useSearch, handle)
 		if err == nil {
-			fallbackNote = "当前 API Key 不支持此模型的 Google Search 免费配额，已自动降级为不带搜索连接（可在后台关闭联网搜索或改用 gemini-2.5-flash-native-audio-latest）"
+			break
 		}
-	}
-	if err != nil {
-		log.Printf("gemini connect failed: %v", err)
-		return err
+		switch {
+		case handle != "" && gemini.IsSessionConflict(err):
+			log.Printf("gemini session resume conflict (%v), clearing resume handle and reconnecting fresh", err)
+			c.mu.Lock()
+			c.resumeHandle = ""
+			c.mu.Unlock()
+			handle = ""
+		case useSearch && gemini.IsQuotaError(err):
+			log.Printf("gemini quota error with googleSearch=true (%v), retrying with googleSearch=false", err)
+			useSearch = false
+			notes = append(notes, "当前 API Key 不支持此模型的 Google Search 免费配额，已自动降级为不带搜索连接（可在后台关闭联网搜索或改用 gemini-2.5-flash-native-audio-latest）")
+		case voice != classicFallbackVoice && gemini.IsVoiceUnavailable(err):
+			log.Printf("gemini voice %q not available for model %s (%v), retrying with classic voice %s",
+				voice, cfg.Gemini.Model, err, classicFallbackVoice)
+			c.mu.Lock()
+			c.rememberVoiceFallbackLocked(cfg.Gemini.Model, cfg.Gemini.Voice, err.Error())
+			c.resumeHandle = ""
+			c.mu.Unlock()
+			voiceDetail = err.Error()
+			voice = classicFallbackVoice
+			handle = ""
+			notes = append(notes, c.voiceFallbackNotice(cfg.Gemini.Model, cfg.Gemini.Voice))
+		default:
+			log.Printf("gemini connect failed: %v", err)
+			return err
+		}
 	}
 
 	log.Printf("gemini connected successfully")
@@ -916,7 +1072,9 @@ func (c *Controller) connectSession() error {
 		c.session.Close()
 	}
 	c.session = sess
-	c.lastError = fallbackNote
+	// A successful connect replaces whatever the banner showed:
+	// nothing, or the downgrade notice(s) still in effect.
+	c.setLastErrorLocked(strings.Join(notes, "；"), voiceDetail)
 	c.connectedAt = time.Now()
 	c.bumpActivityLocked("connect")
 	c.mu.Unlock()
@@ -1209,7 +1367,7 @@ func (c *Controller) onGeminiDisconnect(err error) {
 				c.reconnectAttempts++
 				attempt := c.reconnectAttempts
 				c.state = StateConnecting
-				c.lastError = "网络波动，正在自动恢复对话..."
+				c.setLastErrorLocked("网络波动，正在自动恢复对话...", "")
 				c.mu.Unlock()
 				c.syncLEDState()
 				c.broadcastStatus()
@@ -1227,7 +1385,7 @@ func (c *Controller) onGeminiDisconnect(err error) {
 				// as an error.
 				log.Printf("gemini disconnect after session end was requested (treated as clean end): %v", err)
 			} else {
-				c.lastError = err.Error()
+				c.setErrorLocked(err)
 			}
 		}
 		if c.muted {
@@ -1260,7 +1418,7 @@ func (c *Controller) autoReconnect(attempt int) {
 		c.mu.Lock()
 		if c.state == StateConnecting {
 			c.state = StateIdle
-			c.lastError = err.Error()
+			c.setErrorLocked(err)
 		}
 		c.mu.Unlock()
 		c.ledCtrl.TriggerError()
@@ -1272,7 +1430,9 @@ func (c *Controller) autoReconnect(attempt int) {
 	c.mu.Lock()
 	if c.state == StateConnecting {
 		c.state = StateListening
-		c.lastError = ""
+		// No banner clear here: connectSession already set it to
+		// the current state (empty, or a downgrade notice still in
+		// effect such as the voice substitution).
 	}
 	c.bumpActivityLocked("reconnect")
 	c.mu.Unlock()

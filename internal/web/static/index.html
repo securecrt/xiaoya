@@ -157,7 +157,14 @@
     .err-banner {
       display: none; margin-bottom: 12px; padding: 10px 14px; border-radius: 10px;
       background: rgba(239,68,68,0.14); border: 1px solid rgba(239,68,68,0.45); color: #fecaca; font-size: 0.86rem;
+      align-items: flex-start; gap: 10px;
     }
+    .err-banner span { flex: 1; }
+    .err-banner button {
+      background: none; border: none; color: #fecaca; font-size: 1.05rem; line-height: 1;
+      padding: 0 2px; cursor: pointer; opacity: 0.75;
+    }
+    .err-banner button:hover { opacity: 1; }
     .toast {
       position: fixed; bottom: 18px; right: 18px; background: #10b981; color: #052e16;
       padding: 8px 14px; border-radius: 9px; font-weight: 700; font-size: 0.85rem;
@@ -182,7 +189,7 @@
     </div>
   </header>
 
-  <div id="errBanner" class="err-banner"></div>
+  <div id="errBanner" class="err-banner"><span id="errBannerText"></span><button type="button" aria-label="关闭提示" title="关闭" onclick="dismissErrBanner()">×</button></div>
 
   <div class="tabs">
     <button class="tab-btn active" onclick="switchTab('chat', this)">对话</button>
@@ -736,7 +743,7 @@ setInterval(renderGeminiBadge, 250);
 
 function applySnapshot(s) {
   currentSnap = s;
-  updateStateUI(s.state, s.gemini_connected, s.muted, s.bluetooth_active, s.last_error, s.idle);
+  updateStateUI(s.state, s.gemini_connected, s.muted, s.bluetooth_active, s.last_error, s.idle, s.last_error_detail);
   if (!volDragging) {
     document.getElementById('volSlider').value = s.volume;
     document.getElementById('volVal').textContent = s.volume;
@@ -756,7 +763,20 @@ function applySnapshot(s) {
   }
 }
 
-function updateStateUI(st, connected, muted, bt, lastErr, idle) {
+// The error banner reflects current state. The user can dismiss
+// the message currently shown; it stays hidden while the server
+// keeps reporting that same text, a different message shows again,
+// and once the server clears the error the dismissal resets so a
+// later recurrence is not silently swallowed.
+let currentErr = '';
+let dismissedErr = '';
+
+function dismissErrBanner() {
+  dismissedErr = currentErr;
+  document.getElementById('errBanner').style.display = 'none';
+}
+
+function updateStateUI(st, connected, muted, bt, lastErr, idle, lastErrDetail) {
   const [label, color] = STATE_MAP[st] || [st, '#64748b'];
   document.getElementById('stateBadge').textContent = label;
   const dot = document.getElementById('stateDot');
@@ -768,10 +788,13 @@ function updateStateUI(st, connected, muted, bt, lastErr, idle) {
   document.getElementById('btnMute').classList.toggle('danger', !!muted);
   document.getElementById('btnBT').classList.toggle('active', !!bt);
 
+  currentErr = lastErr || '';
+  if (!currentErr) dismissedErr = '';
   const errEl = document.getElementById('errBanner');
-  if (lastErr) {
-    errEl.style.display = 'block';
-    errEl.textContent = '提示: ' + lastErr;
+  if (currentErr && currentErr !== dismissedErr) {
+    errEl.style.display = 'flex';
+    document.getElementById('errBannerText').textContent = '提示: ' + currentErr;
+    errEl.title = lastErrDetail || '';
   } else {
     errEl.style.display = 'none';
   }
@@ -1247,7 +1270,7 @@ function startSSE() {
     updateMeters(m.mic_level, m.speaker_level);
     if (currentSnap) {
       const connected = typeof m.gemini_connected === 'boolean' ? m.gemini_connected : currentSnap.gemini_connected;
-      updateStateUI(m.state, connected, currentSnap.muted, currentSnap.bluetooth_active, currentSnap.last_error, m.idle);
+      updateStateUI(m.state, connected, currentSnap.muted, currentSnap.bluetooth_active, currentSnap.last_error, m.idle, currentSnap.last_error_detail);
     }
   });
   es.addEventListener('system', e => {

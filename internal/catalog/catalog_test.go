@@ -374,3 +374,40 @@ func TestRefreshRequiresAPIKey(t *testing.T) {
 		t.Fatalf("expected api-key error, got %v", err)
 	}
 }
+
+func TestLookupVoiceDisplayName(t *testing.T) {
+	dir := t.TempDir()
+	cached := Catalog{
+		Fetched:    true,
+		LiveModels: []Model{{Name: "gemini-4-live"}},
+		Voices: []Voice{
+			{ID: "zh-cn-techagent-1", DisplayName: "Tech Advisor 1", LanguageCode: "zh-CN"},
+			{ID: "leda", DisplayName: "Leda", LanguageCode: "en-US"},
+			{ID: "Aoede"},
+		},
+	}
+	if err := NewStore(dir).save(cached); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+
+	if got := LookupVoiceDisplayName(dir, "zh-cn-techagent-1"); got != "Tech Advisor 1" {
+		t.Errorf("zh voice display name = %q, want %q", got, "Tech Advisor 1")
+	}
+	// Config stores classics capitalized; the API lists them
+	// lowercase. Matching must ignore case.
+	if got := LookupVoiceDisplayName(dir, "Leda"); got != "Leda" {
+		t.Errorf("classic display name = %q, want %q", got, "Leda")
+	}
+	// No display name in catalog -> the ID itself.
+	if got := LookupVoiceDisplayName(dir, "Aoede"); got != "Aoede" {
+		t.Errorf("unnamed voice = %q, want ID %q", got, "Aoede")
+	}
+	// Unknown voice -> the ID itself.
+	if got := LookupVoiceDisplayName(dir, "no-such-voice"); got != "no-such-voice" {
+		t.Errorf("unknown voice = %q, want ID", got)
+	}
+	// No cache file at all -> defaults, still resolves to the ID.
+	if got := LookupVoiceDisplayName(t.TempDir(), "zh-cn-techagent-1"); got != "zh-cn-techagent-1" {
+		t.Errorf("no-cache lookup = %q, want ID", got)
+	}
+}
