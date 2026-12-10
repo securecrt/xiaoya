@@ -774,12 +774,31 @@ function fillModelSelect(current) {
   if (current) sel.value = current;
 }
 
+const VOICE_GENDER_LABELS = {female: '女声', male: '男声'};
+const VOICE_PITCH_LABELS = {high: '高音', medium: '中音', low: '低音'};
+
+// 音色的可见标签：名字 + 性别/音高（中文）+ 人设，
+// 让 en-us-advisor-1 这类生成音色也看得懂是谁。
+function voiceLabel(v) {
+  const parts = [v.display_name || v.id];
+  if (v.gender) parts.push(VOICE_GENDER_LABELS[v.gender] || v.gender);
+  if (v.pitch) parts.push(VOICE_PITCH_LABELS[v.pitch] || v.pitch);
+  if (v.persona) parts.push(v.persona);
+  return parts.join(' · ');
+}
+
+// 悬停提示：完整描述 + 口音 + 适用场景。
 function voiceTitle(v) {
   const parts = [];
-  if (v.display_name && v.display_name !== v.id) parts.push(v.display_name);
-  if (v.style) parts.push(v.style);
   if (v.description) parts.push(v.description);
+  if (v.accent) parts.push(v.accent);
+  if (v.context) parts.push(v.context);
   return parts.join(' · ');
+}
+
+// 生成音色的 id 以「-数字」结尾（如 en-us-advisor-1）；其余是命名音色。
+function isGeneratedVoice(v) {
+  return /-\d+$/.test(v.id);
 }
 
 function fillVoiceSelect(current, snapshotVoices) {
@@ -791,8 +810,29 @@ function fillVoiceSelect(current, snapshotVoices) {
     // 目录不可用时的兜底：用状态快照里的内置音色名单（纯字符串）。
     list = (snapshotVoices || []).map(id => ({id}));
   }
-  if (current && !list.some(v => v.id === current)) list.push({id: current});
-  sel.innerHTML = list.map(v => `<option value="${escapeHtml(v.id)}" title="${escapeHtml(voiceTitle(v))}">${escapeHtml(v.id)}</option>`).join('');
+  const opt = v => `<option value="${escapeHtml(v.id)}" title="${escapeHtml(voiceTitle(v))}">${escapeHtml(voiceLabel(v))}</option>`;
+  let html = '';
+  if (current && !list.some(v => v.id === current)) {
+    // 当前配置的音色必须永远在选项里，避免保存时被静默改掉。
+    html += `<optgroup label="当前使用">${opt({id: current})}</optgroup>`;
+  }
+  // 按语言分组：zh-* 在前、en-* 次之、其余按语言代码字母序，
+  // 没有语言代码的归入最后的「其他」组。
+  const groups = new Map();
+  for (const v of list) {
+    const key = v.language_code || '';
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(v);
+  }
+  const rank = code => code === '' ? 3 : code.startsWith('zh') ? 0 : code.startsWith('en') ? 1 : 2;
+  const codes = [...groups.keys()].sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
+  for (const code of codes) {
+    // 组内：命名音色在前、生成音色在后，各自按 id 字母序。
+    const vs = groups.get(code).slice().sort((a, b) =>
+      (isGeneratedVoice(a) - isGeneratedVoice(b)) || a.id.localeCompare(b.id));
+    html += `<optgroup label="${escapeHtml(code || '其他')}">` + vs.map(opt).join('') + '</optgroup>';
+  }
+  sel.innerHTML = html;
   if (current) sel.value = current;
 }
 

@@ -34,11 +34,39 @@ const listModelsFixture = `{
   ]
 }`
 
+// Fixture shaped like a real ListVoices response (captured from the
+// live API): snake_case fields, one classic named voice with full
+// metadata, one generated lang-region-role voice, and one entry
+// carrying only a resource name.
 const listVoicesFixture = `{
   "voices": [
-    {"id": "Puck", "displayName": "Puck", "description": "Upbeat, youthful", "style": "energetic", "languageCodes": ["en-US", "zh-CN"]},
-    {"name": "voices/Leda", "displayName": "Leda", "description": "Warm, gentle", "style": "soft"},
-    {"id": "Aoede", "displayName": "Aoede"}
+    {
+      "id": "achernar",
+      "type": "prebuilt",
+      "display_name": "Achernar",
+      "language_code": "en-US",
+      "region_code": "US",
+      "accent": "General American",
+      "persona": "Storyteller & Narrator",
+      "context": "Content & Media",
+      "gender": "female",
+      "pitch": "high",
+      "description": "Soft, calm, and soothing voice with a higher pitch. Recommended for quiet or personal storytelling."
+    },
+    {
+      "id": "en-us-advisor-1",
+      "type": "prebuilt",
+      "display_name": "Advisor 1",
+      "language_code": "en-US",
+      "region_code": "US",
+      "accent": "General American",
+      "persona": "Advisor",
+      "context": "Customer Service",
+      "gender": "male",
+      "pitch": "medium",
+      "description": "Clear, professional advisory voice."
+    },
+    {"name": "voices/Leda", "display_name": "Leda", "description": "Warm, gentle"}
   ],
   "nextPageToken": "tok123"
 }`
@@ -102,16 +130,30 @@ func TestParseVoices(t *testing.T) {
 	if next != "tok123" {
 		t.Errorf("nextPageToken = %q, want tok123", next)
 	}
-	// Sorted by ID; Leda's ID is derived from its resource name.
-	if got, want := voiceIDs(voices), []string{"Aoede", "Leda", "Puck"}; !reflect.DeepEqual(got, want) {
+	// Sorted by ID (byte order: "Leda" < "achernar" < "en-us-...");
+	// Leda's ID is derived from its resource name.
+	if got, want := voiceIDs(voices), []string{"Leda", "achernar", "en-us-advisor-1"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("voice IDs = %v, want %v", got, want)
 	}
+	byID := make(map[string]Voice, len(voices))
 	for _, v := range voices {
-		if v.ID == "Puck" {
-			if v.Description != "Upbeat, youthful" || v.Style != "energetic" || len(v.LanguageCodes) != 2 {
-				t.Errorf("Puck metadata lost: %+v", v)
-			}
-		}
+		byID[v.ID] = v
+	}
+	// The full metadata of the real captured entry must land intact.
+	a := byID["achernar"]
+	if a.DisplayName != "Achernar" || a.LanguageCode != "en-US" || a.RegionCode != "US" ||
+		a.Accent != "General American" || a.Persona != "Storyteller & Narrator" ||
+		a.Context != "Content & Media" || a.Gender != "female" || a.Pitch != "high" ||
+		!strings.Contains(a.Description, "Soft, calm, and soothing") {
+		t.Errorf("achernar metadata lost: %+v", a)
+	}
+	// The generated voice keeps its own metadata too.
+	g := byID["en-us-advisor-1"]
+	if g.LanguageCode != "en-US" || g.Persona != "Advisor" || g.Gender != "male" || g.Pitch != "medium" {
+		t.Errorf("generated voice metadata lost: %+v", g)
+	}
+	if byID["Leda"].DisplayName != "Leda" {
+		t.Errorf("Leda display name lost: %+v", byID["Leda"])
 	}
 }
 
@@ -155,7 +197,7 @@ func TestStoreCacheRoundTrip(t *testing.T) {
 		FetchedAt:  "2026-12-09T23:50:00-08:00",
 		Fetched:    true,
 		LiveModels: []Model{{Name: "gemini-4-live", DisplayName: "Gemini 4 Live", InputTokenLimit: 131072, OutputTokenLimit: 65536}},
-		Voices:     []Voice{{ID: "Leda", DisplayName: "Leda", Style: "soft"}, {ID: "Aoede"}},
+		Voices:     []Voice{{ID: "Leda", DisplayName: "Leda", Gender: "female", Pitch: "medium", LanguageCode: "en-US"}, {ID: "Aoede"}},
 	}
 	s := NewStore(dir)
 	if err := s.save(want); err != nil {

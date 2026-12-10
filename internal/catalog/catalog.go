@@ -48,12 +48,16 @@ type Model struct {
 // Live API expects in the session config (e.g. "Puck", "Leda"); the
 // remaining fields are descriptive metadata from the Voices API.
 type Voice struct {
-	ID            string   `json:"id"`
-	DisplayName   string   `json:"display_name,omitempty"`
-	Description   string   `json:"description,omitempty"`
-	Style         string   `json:"style,omitempty"`
-	Gender        string   `json:"gender,omitempty"`
-	LanguageCodes []string `json:"language_codes,omitempty"`
+	ID           string `json:"id"`
+	DisplayName  string `json:"display_name,omitempty"`
+	Description  string `json:"description,omitempty"`
+	Gender       string `json:"gender,omitempty"`
+	Pitch        string `json:"pitch,omitempty"`
+	Persona      string `json:"persona,omitempty"`
+	Context      string `json:"context,omitempty"`
+	Accent       string `json:"accent,omitempty"`
+	LanguageCode string `json:"language_code,omitempty"`
+	RegionCode   string `json:"region_code,omitempty"`
 }
 
 // Catalog is the full dropdown data set served to the Web UI.
@@ -154,15 +158,21 @@ func ParseListModels(data []byte) ([]Model, error) {
 
 // --- ListVoices parsing ---
 
+// The Voices API speaks snake_case (display_name, language_code, ...),
+// unlike ListModels' camelCase.
 type listVoicesResponse struct {
 	Voices []struct {
-		ID            string   `json:"id"`
-		Name          string   `json:"name"`
-		DisplayName   string   `json:"displayName"`
-		Description   string   `json:"description"`
-		Style         string   `json:"style"`
-		Gender        string   `json:"gender"`
-		LanguageCodes []string `json:"languageCodes"`
+		ID           string `json:"id"`
+		Name         string `json:"name"`
+		DisplayName  string `json:"display_name"`
+		Description  string `json:"description"`
+		Gender       string `json:"gender"`
+		Pitch        string `json:"pitch"`
+		Persona      string `json:"persona"`
+		Context      string `json:"context"`
+		Accent       string `json:"accent"`
+		LanguageCode string `json:"language_code"`
+		RegionCode   string `json:"region_code"`
 	} `json:"voices"`
 	NextPageToken string    `json:"nextPageToken,omitempty"`
 	Error         *apiError `json:"error,omitempty"`
@@ -190,12 +200,16 @@ func ParseVoices(data []byte) (voices []Voice, nextPageToken string, err error) 
 			continue
 		}
 		voices = append(voices, Voice{
-			ID:            id,
-			DisplayName:   v.DisplayName,
-			Description:   v.Description,
-			Style:         v.Style,
-			Gender:        v.Gender,
-			LanguageCodes: v.LanguageCodes,
+			ID:           id,
+			DisplayName:  v.DisplayName,
+			Description:  v.Description,
+			Gender:       v.Gender,
+			Pitch:        v.Pitch,
+			Persona:      v.Persona,
+			Context:      v.Context,
+			Accent:       v.Accent,
+			LanguageCode: v.LanguageCode,
+			RegionCode:   v.RegionCode,
 		})
 	}
 	sort.Slice(voices, func(i, j int) bool { return voices[i].ID < voices[j].ID })
