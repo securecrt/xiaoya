@@ -163,6 +163,9 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		c.Gemini.GoogleSearch = incoming.Gemini.GoogleSearch
 		c.Gemini.ThinkingLevel = incoming.Gemini.ThinkingLevel
 		c.Gemini.SessionIdleTimeoutSec = incoming.Gemini.SessionIdleTimeoutSec
+		if incoming.Gemini.ResumeTTLMinutes != nil {
+			c.Gemini.ResumeTTLMinutes = incoming.Gemini.ResumeTTLMinutes
+		}
 		c.Gemini.AgentMode = incoming.Gemini.AgentMode
 		c.Gemini.AgentModel = incoming.Gemini.AgentModel
 		c.Gemini.AgentFallbackModels = incoming.Gemini.AgentFallbackModels

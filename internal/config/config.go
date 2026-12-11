@@ -31,6 +31,13 @@ type GeminiConfig struct {
 	GoogleSearch          bool   `json:"google_search"`
 	ThinkingLevel         string `json:"thinking_level"`
 	SessionIdleTimeoutSec int    `json:"session_idle_timeout_sec"`
+	// ResumeTTLMinutes bounds how long a Gemini session-resumption
+	// handle (server-side conversation context) is reused after it
+	// was issued. nil means unset and normalizes to the default
+	// (10); an explicit 0 disables context retention entirely.
+	// Values are clamped to 0..120 (handles die server-side ~2h
+	// after the session ends).
+	ResumeTTLMinutes *int `json:"resume_ttl_minutes"`
 	// AgentMode selects the tool architecture: "delegate" (the
 	// Live model only talks and delegates; a backend model makes
 	// all tool decisions — see internal/app/delegate.go) or
@@ -179,6 +186,7 @@ func DefaultConfig() Config {
 			GoogleSearch:          false,
 			ThinkingLevel:         "low",
 			SessionIdleTimeoutSec: 120,
+			ResumeTTLMinutes:      intPtr(10),
 			AgentMode:             "delegate",
 			AgentModel:            "gemini-3-flash-preview",
 		},
@@ -213,6 +221,18 @@ func DefaultConfig() Config {
 	}
 }
 
+func intPtr(v int) *int { return &v }
+
+// ResumeTTLMinutesOrDefault returns the configured context
+// retention in minutes, defaulting unset to 10. Zero means the
+// resume handle is never reused (no retained context).
+func (g GeminiConfig) ResumeTTLMinutesOrDefault() int {
+	if g.ResumeTTLMinutes == nil {
+		return 10
+	}
+	return *g.ResumeTTLMinutes
+}
+
 func (c *Config) normalize() {
 	def := DefaultConfig()
 	if strings.TrimSpace(c.Gemini.APIBaseURL) == "" {
@@ -244,6 +264,13 @@ func (c *Config) normalize() {
 	}
 	if c.Gemini.SessionIdleTimeoutSec > 3600 {
 		c.Gemini.SessionIdleTimeoutSec = 3600
+	}
+	if c.Gemini.ResumeTTLMinutes == nil {
+		c.Gemini.ResumeTTLMinutes = intPtr(10)
+	} else if *c.Gemini.ResumeTTLMinutes < 0 {
+		*c.Gemini.ResumeTTLMinutes = 0
+	} else if *c.Gemini.ResumeTTLMinutes > 120 {
+		*c.Gemini.ResumeTTLMinutes = 120
 	}
 
 	if c.Audio.Frontend != "wake" {

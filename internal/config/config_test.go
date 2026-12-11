@@ -65,3 +65,27 @@ func TestAudioFrontendNormalize(t *testing.T) {
 		t.Fatalf("wake frontend lost: %+v", cfg.Audio)
 	}
 }
+
+func TestResumeTTLMinutesDefaultZeroAndClamp(t *testing.T) {
+	cfg := DefaultConfig()
+	if got := cfg.Gemini.ResumeTTLMinutesOrDefault(); got != 10 {
+		t.Fatalf("default resume TTL = %d, want 10", got)
+	}
+	zero := 0
+	cfg.Gemini.ResumeTTLMinutes = &zero
+	cfg.normalize()
+	if got := cfg.Gemini.ResumeTTLMinutesOrDefault(); got != 0 {
+		t.Fatalf("explicit zero resume TTL = %d, want 0 (disabled)", got)
+	}
+	cfg.Gemini.ResumeTTLMinutes = nil
+	cfg.normalize()
+	if got := cfg.Gemini.ResumeTTLMinutesOrDefault(); got != 10 {
+		t.Fatalf("unset resume TTL = %d, want default 10", got)
+	}
+	over := 999
+	cfg.Gemini.ResumeTTLMinutes = &over
+	cfg.normalize()
+	if got := cfg.Gemini.ResumeTTLMinutesOrDefault(); got != 120 {
+		t.Fatalf("over-range resume TTL = %d, want clamp 120", got)
+	}
+}

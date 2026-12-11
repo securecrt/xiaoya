@@ -284,6 +284,12 @@
           <input id="idleTimeout" type="number" min="15" max="3600" />
         </div>
         <div>
+          <label>上下文保留时间 (分钟，0=不保留)</label>
+          <input id="resumeTtlMinutes" type="number" min="0" max="120" step="1" />
+        </div>
+      </div>
+      <div class="row2">
+        <div>
           <label>思考深度 (Extended Thinking)</label>
           <select id="thinkingLevel">
             <option value="minimal">minimal</option>
@@ -1218,6 +1224,7 @@ function populateForm(s) {
   document.getElementById('proxyUrl').value = g.proxy_url || '';
   document.getElementById('systemPrompt').value = g.system_prompt;
   document.getElementById('idleTimeout').value = g.session_idle_timeout_sec;
+  document.getElementById('resumeTtlMinutes').value = (g.resume_ttl_minutes ?? 10);
   document.getElementById('thinkingLevel').value = g.thinking_level || 'low';
   document.getElementById('googleSearch').checked = !!g.google_search;
   document.getElementById('agentDelegate').checked = g.agent_mode !== 'direct';
@@ -1251,6 +1258,7 @@ function populateForm(s) {
 
 async function saveConfig() {
   const idleTimeoutSec = parseInt(document.getElementById('idleTimeout').value, 10);
+  const resumeTtlMinutes = parseInt(document.getElementById('resumeTtlMinutes').value, 10);
   const payload = {
     gemini: {
       api_key: document.getElementById('apiKey').value.trim(),
@@ -1269,7 +1277,10 @@ async function saveConfig() {
       thinking_level: document.getElementById('thinkingLevel').value,
       session_idle_timeout_sec: Number.isNaN(idleTimeoutSec)
         ? ((currentSnap && currentSnap.config && currentSnap.config.gemini && currentSnap.config.gemini.session_idle_timeout_sec) || 0)
-        : idleTimeoutSec
+        : idleTimeoutSec,
+      resume_ttl_minutes: Number.isNaN(resumeTtlMinutes)
+        ? ((currentSnap && currentSnap.config && currentSnap.config.gemini && currentSnap.config.gemini.resume_ttl_minutes) ?? 10)
+        : Math.min(120, Math.max(0, resumeTtlMinutes))
     },
     audio: {
       volume: volActual !== null ? volActual : parseInt(document.getElementById('volSlider').value, 10),

@@ -201,3 +201,37 @@ func TestConfigSavePreservesDeploymentAudioFields(t *testing.T) {
 		t.Fatal("wake_ack_enabled should have saved as false")
 	}
 }
+
+func TestConfigSaveResumeTTLMinutes(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	cfgMgr, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	ctrl := app.NewController(cfgMgr, false)
+	srv := NewServer(ctrl, cfgMgr)
+	zero := 0
+	cfg := config.DefaultConfig()
+	cfg.Gemini.ResumeTTLMinutes = &zero
+	body, _ := json.Marshal(cfg)
+	req := httptest.NewRequest(http.MethodPost, "/api/config", bytes.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/config expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if got := cfgMgr.Get().Gemini.ResumeTTLMinutesOrDefault(); got != 0 {
+		t.Fatalf("resume_ttl_minutes=0 not saved, got %d", got)
+	}
+	cfg.Gemini.ResumeTTLMinutes = nil
+	body, _ = json.Marshal(cfg)
+	req = httptest.NewRequest(http.MethodPost, "/api/config", bytes.NewReader(body))
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/config (omitted) expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if got := cfgMgr.Get().Gemini.ResumeTTLMinutesOrDefault(); got != 0 {
+		t.Fatalf("omitted resume_ttl_minutes reset stored value, got %d", got)
+	}
+}

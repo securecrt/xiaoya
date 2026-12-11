@@ -1560,10 +1560,17 @@ func (c *Controller) closeAfterPlayback(sess *gemini.Session) {
 // be before we stop offering it. Handles left overnight are dead
 // server-side; offering one wastes a full dial+setup on a 1008
 // "session expired" before the fresh reconnect (observed
-// 2026-12-11 07:46, dial 2.18s over 2 attempts). Ten minutes is
-// conservative: resumption only matters for quick reconnects
-// (GoAway, brief drops), not for the next wake hours later.
-const resumeHandleTTL = 10 * time.Minute
+// 2026-12-11 07:46, dial 2.18s over 2 attempts). The bound is
+// user-configurable (gemini.resume_ttl_minutes, default 10,
+// 0 = never retain context): speaker queries are bursty and
+// mostly independent, so a short window for follow-ups is enough.
+func (c *Controller) resumeHandleTTL() time.Duration {
+	minutes := 10
+	if c.cfgMgr != nil {
+		minutes = c.cfgMgr.Get().Gemini.ResumeTTLMinutesOrDefault()
+	}
+	return time.Duration(minutes) * time.Minute
+}
 
 func (c *Controller) onGeminiSessionHandle(handle string) {
 	c.mu.Lock()
@@ -1578,9 +1585,10 @@ func (c *Controller) freshResumeHandleLocked() string {
 	if c.resumeHandle == "" {
 		return ""
 	}
-	if time.Since(c.resumeHandleAt) > resumeHandleTTL {
-		log.Printf("gemini resume handle expired locally (age %s > %s), connecting fresh",
-			time.Since(c.resumeHandleAt).Round(time.Second), resumeHandleTTL)
+	ttl := c.resumeHandleTTL()
+	if ttl <= 0 || time.Since(c.resumeHandleAt) > ttl {
+		log.Printf("gemini resume handle not reused (age %s, retention %s), connecting fresh",
+			time.Since(c.resumeHandleAt).Round(time.Second), ttl)
 		c.resumeHandle = ""
 		c.resumeHandleAt = time.Time{}
 		return ""
