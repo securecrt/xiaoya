@@ -1,6 +1,7 @@
 package app
 
 import (
+	"log"
 	"time"
 
 	"xiaoya-ai/internal/gemini"
@@ -68,6 +69,21 @@ func (c *Controller) flushPrerollLocked(sess *gemini.Session) {
 	}
 	buf := c.preroll
 	c.preroll = nil
+	if c.wakeDiscardPreroll {
+		c.wakeDiscardPreroll = false
+		log.Printf("wake strip: discarded %d preroll frames (%dms) buffered before session ready; only live audio after the beep reaches gemini",
+			buf.len(), buf.durationMs())
+		if tr := c.activeLatencyTraceLocked(); tr != nil {
+			c.lastLatency.BufferedMs = 0
+			c.lastLatency.BufferedFrames = 0
+			c.lastLatency.BufferedDropped = buf.len()
+			c.lastLatency.PrerollFlushMs = tr.since(time.Now())
+			if c.lastLatency.MicOpenMs < 0 {
+				c.lastLatency.MicOpenMs = c.lastLatency.PrerollFlushMs
+			}
+		}
+		return
+	}
 	bufferedMs := buf.durationMs()
 	frames := buf.drain()
 	if tr := c.activeLatencyTraceLocked(); tr != nil {
@@ -90,6 +106,7 @@ func (c *Controller) flushPrerollLocked(sess *gemini.Session) {
 // discardPrerollLocked drops the buffer without sending (connect
 // failure, mute, stop): the speech it held has nowhere to go.
 func (c *Controller) discardPrerollLocked() {
+	c.wakeDiscardPreroll = false
 	if c.preroll == nil {
 		return
 	}

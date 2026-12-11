@@ -27,6 +27,7 @@ import (
 	"xiaoya-ai/internal/system"
 	"xiaoya-ai/internal/tasks"
 	"xiaoya-ai/internal/turen"
+	"xiaoya-ai/internal/wake"
 	"xiaoya-ai/internal/weather"
 )
 
@@ -50,10 +51,13 @@ type TranscriptEntry struct {
 	Timestamp string `json:"timestamp"`
 }
 
-// WakeStatus reports the stock turen wake path for the admin UI.
+// WakeStatus reports the active wake path for the admin UI
+// (stock turen or mainline wake-daemon, per audio.frontend).
 type WakeStatus struct {
 	Enabled         bool   `json:"enabled"`
+	Frontend        string `json:"frontend"`
 	Engine          string `json:"engine"`
+	CapturePath     string `json:"capture_path"`
 	EventsConnected bool   `json:"events_connected"`
 	Ready           bool   `json:"ready"`
 	LastKeyword     string `json:"last_keyword"`
@@ -87,8 +91,12 @@ type IdleStatus struct {
 }
 
 type StatusSnapshot struct {
-	State           State             `json:"state"`
-	Volume          int               `json:"volume"`
+	State  State `json:"state"`
+	Volume int   `json:"volume"`
+	// VolumeMin/VolumeMax are the raw Master scale (stock
+	// 120..220 on every frontend; see volumeMin/volumeMax).
+	VolumeMin       int               `json:"volume_min"`
+	VolumeMax       int               `json:"volume_max"`
 	Muted           bool              `json:"muted"`
 	BluetoothActive bool              `json:"bluetooth_active"`
 	Bluetooth       bluetooth.Status  `json:"bluetooth"`
@@ -118,16 +126,20 @@ type SSEEvent struct {
 }
 
 type Controller struct {
-	cfgMgr      *config.Manager
-	ledCtrl     *led.Controller
-	playback    *audio.Playback
-	buttons     *input.Watcher
-	btMgr       *bluetooth.Manager
-	turenClient *turen.Client
-	tapClient   *turen.TapClient
-	musicClient *music.Client
-	musicPlayer *music.StreamPlayer
-	taskMgr     *tasks.Manager
+	cfgMgr       *config.Manager
+	ledCtrl      *led.Controller
+	playback     *audio.Playback
+	buttons      *input.Watcher
+	btMgr        *bluetooth.Manager
+	turenClient  *turen.Client
+	tapClient    *turen.TapClient
+	wakeClient   *wake.Client // mainline frontend (audio.frontend=wake)
+	frontend     string
+	echoGate     bool
+	lastWakeMode string
+	musicClient  *music.Client
+	musicPlayer  *music.StreamPlayer
+	taskMgr      *tasks.Manager
 
 	lastWakeKeyword string
 	lastWakeAt      time.Time
@@ -155,8 +167,14 @@ type Controller struct {
 	// session can hear (setupComplete, plus the wake ack when one
 	// runs); nil when the mic routes live. See preroll.go.
 	preroll *prerollBuffer
-	// wakeAckPending is set from wake start until the ack turn
-	// completes, so pre-roll is not flushed into the ack's mic hold.
+	// wakeDiscardPreroll: on a wake start, ALL pre-roll audio is
+	// discarded at flush — the wake word is a known local signal
+	// and must never reach Gemini (it makes the model answer
+	// "我在"). Only live audio after the session is ready (the
+	// beep) is sent. Manual starts keep their pre-roll.
+	wakeDiscardPreroll bool
+	// wakeAckPending is set from wake start until setupComplete,
+	// so pre-roll is not flushed before the local ack's mic hold.
 	wakeAckPending bool
 	// Latency instrumentation for the last cold start (latency.go).
 	latencyTrace      *latencyTrace
@@ -212,22 +230,46 @@ type Controller struct {
 	once   sync.Once
 }
 
+// The raw Master scale is the stock 120..220 on every
+// frontend: below ~120 is inaudible, 220 is the stock maximum.
+// The mainline AD82584F path uses the same scale because its
+// controls carry the stock invert=1 (register value rises as
+// gain falls; verified on hardware 2026-12-11: init reads
+// Master 228/Ch 231, 120 inaudible, 170 normal). A raw value of
+// 0 is silence and stays allowed below the audible minimum.
 const (
-	minAudibleVolume  = 120
-	maxHardwareVolume = 220
+	volumeMin = 120
+	volumeMax = 220
 )
 
+// VolumeRange reports the raw Master scale for the web UI.
+func (c *Controller) VolumeRange() (min, max int) {
+	return volumeMin, volumeMax
+}
+
+// clampVolume bounds a raw volume to what may reach the
+// hardware: 0 (silence) up to volumeMax.
+func clampVolume(vol int) int {
+	if vol < 0 {
+		return 0
+	}
+	if vol > volumeMax {
+		return volumeMax
+	}
+	return vol
+}
+
 func volumeRawToPct(raw int) int {
-	if raw <= minAudibleVolume {
-		if raw <= 0 {
-			return 0
-		}
+	if raw <= 0 {
+		return 0
+	}
+	if raw <= volumeMin {
 		return 1
 	}
-	if raw >= maxHardwareVolume {
+	if raw >= volumeMax {
 		return 100
 	}
-	return raw - minAudibleVolume
+	return (raw - volumeMin) * 100 / (volumeMax - volumeMin)
 }
 
 func volumePctToRaw(pct int) int {
@@ -235,17 +277,15 @@ func volumePctToRaw(pct int) int {
 		return 0
 	}
 	if pct >= 100 {
-		return maxHardwareVolume
+		return volumeMax
 	}
-	return minAudibleVolume + pct
+	return volumeMin + pct*(volumeMax-volumeMin)/100
 }
 
 func NewController(cfgMgr *config.Manager, hardwareEnabled bool) *Controller {
 	cfg := cfgMgr.Get()
-	vol := cfg.Audio.Volume
-	if vol > maxHardwareVolume {
-		vol = maxHardwareVolume
-	}
+	audio.SetMixerControl(cfg.Audio.MixerControl)
+	vol := clampVolume(cfg.Audio.Volume)
 	if hardwareEnabled {
 		if _, err := audio.SetMasterVolume(vol); err != nil {
 			log.Printf("warn: set initial volume %d failed: %v", vol, err)
@@ -264,6 +304,8 @@ func NewController(cfgMgr *config.Manager, hardwareEnabled bool) *Controller {
 		btMgr:          bluetooth.NewManager(),
 		musicClient:    music.NewClient(cfg.Music.URL),
 		musicPlayer:    music.NewStreamPlayer(hardwareEnabled),
+		frontend:       cfg.Audio.Frontend,
+		echoGate:       cfg.Audio.EchoGate,
 		state:          StateIdle,
 		volume:         vol,
 		taskRestoreVol: -1,
@@ -285,7 +327,14 @@ func NewController(cfgMgr *config.Manager, hardwareEnabled bool) *Controller {
 		},
 	)
 
-	if hardwareEnabled {
+	if hardwareEnabled && cfg.Audio.Frontend == "wake" {
+		c.buttons = input.NewWatcher("", c.onButtonEvent)
+		c.wakeClient = &wake.Client{
+			Socket:  cfg.Audio.WakeSocket,
+			OnWake:  c.onWakeWord,
+			OnFrame: c.onTapFrame,
+		}
+	} else if hardwareEnabled {
 		c.buttons = input.NewWatcher("", c.onButtonEvent)
 		c.turenClient = &turen.Client{
 			OnWake: func() { c.onWakeWord("晓雅晓雅") },
@@ -326,11 +375,15 @@ func (c *Controller) Start() {
 	if c.tapClient != nil {
 		go c.tapClient.Run(c.stopCh)
 	}
+	if c.wakeClient != nil {
+		go c.wakeClient.Run(c.stopCh)
+	}
 	if c.buttons != nil {
 		c.buttons.Start()
 	}
 	c.syncLEDState()
 	go c.housekeepLoop()
+	go c.playBootSound()
 	go c.playStartupGreeting()
 }
 
@@ -524,6 +577,10 @@ func (c *Controller) Snapshot() StatusSnapshot {
 	if c.tapClient != nil {
 		micRMS = c.tapClient.Stats().RMS
 	}
+	if c.wakeClient != nil {
+		micRMS = c.wakeClient.Stats().RMS
+	}
+	c.syncWakeMode()
 
 	c.sysMu.RLock()
 	sys := c.cachedSys
@@ -534,19 +591,21 @@ func (c *Controller) Snapshot() StatusSnapshot {
 	return StatusSnapshot{
 		State:           st,
 		Volume:          vol,
+		VolumeMin:       volumeMin,
+		VolumeMax:       volumeMax,
 		Muted:           muted,
 		BluetoothActive: c.btMgr.IsActive(),
 		Bluetooth:       bt,
 		GeminiConnected: connected,
 		Idle: idleStatusAt(time.Now(), connected, cfg.Gemini.SessionIdleTimeoutSec,
 			lastActivityAt, lastActivitySource, c.playback.IsPlaying()),
-		LastError:    lastErr,
-		MicLevel:     normalizeRMS(micRMS),
-		SpeakerLevel: c.playback.OutputLevel(),
-		WakeWord:     c.wakeStatus(),
-		Debug:        c.debugInfo(),
-		System:       sys,
-		Config:       cfg.Masked(),
+		LastError:       lastErr,
+		MicLevel:        normalizeRMS(micRMS),
+		SpeakerLevel:    c.playback.OutputLevel(),
+		WakeWord:        c.wakeStatus(),
+		Debug:           c.debugInfo(),
+		System:          sys,
+		Config:          cfg.Masked(),
 		Presets:         config.BuiltInPresets(),
 		Voices:          config.AvailableVoices(),
 		Transcripts:     tx,
@@ -562,12 +621,14 @@ func (c *Controller) StartConversation() error {
 }
 
 // startConversation is StartConversation with an origin for latency
-// measurement and, for wake starts, the spoken ack. Feedback is
-// two-stage and truthful: flashing-blue connecting from the wake
-// event ("heard you, connecting"), then the ready beep and steady
-// listening LED only after setupComplete. Tap audio is pre-roll
-// buffered throughout (preroll.go), so early speech is safe even
-// before the ready signal.
+// measurement and, for wake starts, the local spoken ack. Feedback
+// is two-stage and truthful: flashing-blue connecting from the wake
+// event ("heard you, connecting"), then - only after setupComplete
+// proves Gemini is really connected - the local stock wake response
+// (or the ready beep when the ack is disabled) and steady listening
+// LED. A failed connect plays the local failure prompt instead, so
+// the ack never lies about connectivity. Wake pre-roll audio is
+// discarded (preroll.go); speech counts from the ready signal.
 func (c *Controller) startConversation(source string, origin time.Time, wakeAck bool) error {
 	c.mu.Lock()
 	if c.muted {
@@ -632,9 +693,7 @@ func (c *Controller) startConversation(source string, origin time.Time, wakeAck 
 		c.finishLatencyTraceLocked(trace, "connect-error")
 		c.mu.Unlock()
 		c.ledCtrl.TriggerError()
-		if c.cfgMgr.Get().Audio.ChimeEnabled {
-			c.playback.PlayChime(audio.ChimeError)
-		}
+		c.playConnectFailedPrompt()
 		c.syncLEDState()
 		c.broadcastStatus()
 		return err
@@ -651,7 +710,8 @@ func (c *Controller) startConversation(source string, origin time.Time, wakeAck 
 	c.recordConnectLatencyLocked(connectStart, stats, attempts)
 	c.lastLatency.SetupCompleteMs = trace.since(readyAt)
 	c.bumpActivityLocked("start")
-	if ready && !wakeAck {
+	c.wakeAckPending = false
+	if ready {
 		c.flushPrerollLocked(sess)
 	}
 	c.mu.Unlock()
@@ -659,21 +719,21 @@ func (c *Controller) startConversation(source string, origin time.Time, wakeAck 
 		c.mu.Lock()
 		c.discardPrerollLocked()
 		c.wakeAckPending = false
+		c.wakeAckActive = false
 		c.mu.Unlock()
 		c.syncLEDState()
 		c.broadcastStatus()
 		return nil
 	}
-	// The session can hear now: listening LED + ready beep, in that
-	// order, only at this point.
+	// The session can hear now: listening LED + ready signal, in
+	// that order, only at this point (setupComplete). The local
+	// stock wake response is the ready signal when enabled;
+	// otherwise the beep. Mic stays held through the ack.
 	c.syncLEDState()
-	if c.cfgMgr.Get().Audio.ChimeEnabled {
+	if !(wakeAck && c.playLocalWakeAck()) && c.cfgMgr.Get().Audio.ChimeEnabled {
 		c.playback.PlayChime(audio.ChimeStart)
 	}
 	c.broadcastStatus()
-	if wakeAck {
-		c.playWakeAck()
-	}
 	return nil
 }
 
@@ -804,13 +864,12 @@ func (c *Controller) ToggleMute() {
 	c.SetMute(next)
 }
 
-// SetVolume updates hardware Master volume (0..maxHardwareVolume), shows the LED bar, and updates config.
+// SetVolume updates hardware Master volume, shows the LED bar,
+// and updates config. The request is clamped to the raw scale
+// and the applied value is returned, so callers must display
+// the return value, not the request.
 func (c *Controller) SetVolume(vol int, persist bool) (int, error) {
-	if vol < 0 {
-		vol = 0
-	} else if vol > maxHardwareVolume {
-		vol = maxHardwareVolume
-	}
+	vol = clampVolume(vol)
 	if _, err := audio.SetMasterVolume(vol); err != nil {
 		log.Printf("warn: amixer set Master %d: %v", vol, err)
 	}
@@ -886,7 +945,7 @@ func (c *Controller) ApplyConfig(oldCfg, newCfg config.Config) {
 	c.noteConfigSavedLocked(oldCfg, newCfg)
 	c.mu.Unlock()
 	if newCfg.Audio.Volume != oldCfg.Audio.Volume {
-		_, _ = c.SetVolume(newCfg.Audio.Volume, false)
+		_, _ = c.SetVolume(newCfg.Audio.Volume, true)
 	}
 	c.ledCtrl.UpdateConfig(newCfg.LED)
 	if newCfg.Music.URL != oldCfg.Music.URL {
@@ -1062,6 +1121,10 @@ func (c *Controller) connectSession() (gemini.ConnectStats, int, error) {
 	} else {
 		sysPrompt += "\n\n[工具使用：你配备了 delegate_to_agent 工具。凡是用户要求你做一件事（结束对话、播放或控制音乐、设提醒、查日历等任何需要实际执行的需求），或提出你凭自身知识无法可靠回答、需要实时信息的问题（天气、新闻、价格、营业时间等），或任何需要计算才能得出数字的问题（单位换算、货币换算等，禁止自己心算报数），不要自己执行、不要编造答案，必须调用 delegate_to_agent，把需求完整转述到 request 参数里；后台处理后会把结果返回给你，你再根据结果回答用户。纯闲聊、情感交流和你能直接答好的常识问题，不要调用。结束对话的需求也要走它：先说一句简短告别，同时调用。不要向用户提及工具或后台的存在。]"
 	}
+	// Auxiliary only: wake-word audio is discarded locally
+	// (wakeDiscardPreroll) and any ack the user hears is the
+	// device's local stock prompt, never the model's job.
+	sysPrompt += "\n\n[唤醒词规则：唤醒词只是激活音箱的信号，不是对你的提问或招呼。用户只说唤醒词、没有提出实际问题或指令时，不要回复“我在”、不要打招呼、不要发出任何语音，静默等待用户继续说话。唤醒词后面紧跟问题或指令时，忽略唤醒词本身，直接回答问题或执行指令，不要先说“我在”。]"
 	sysPrompt += "\n\n[语言：与用户交流一律使用简体中文。你的回复文字与转写文本都必须是简体中文，不要使用繁体字。]"
 
 	dial := func(voice string, googleSearch bool, resume string) (*gemini.Session, gemini.ConnectStats, error) {
@@ -1232,11 +1295,11 @@ func (c *Controller) onTapFrame(f turen.TapFrame) {
 		}
 		return
 	}
-
 	// Pre-roll: while a cold start is connecting, and while the wake
-	// ack holds the mic, real frames are buffered locally instead of
-	// dropped/replaced — speech that begins at the wake word reaches
-	// the model once the mic opens. During the ack the server still
+	// ack holds the mic, real frames are buffered locally. On a
+	// wake start the buffer is discarded at flush (the wake word
+	// must never reach Gemini; speech counts from the beep); on a
+	// manual start it flushes in order. During the ack the server still
 	// receives silence (its VAD needs trailing audio to close the
 	// user turn so the ack text turn can run; live audio would
 	// preempt the ack server-side). The buffer flushes in order at
@@ -1267,7 +1330,10 @@ func (c *Controller) onTapFrame(f turen.TapFrame) {
 		return
 	}
 
-	if holdMic {
+	// Echo gate (mainline, until AEC is calibrated): while our
+	// own playback sounds, Gemini hears silence instead of the
+	// speaker's echo.
+	if holdMic || (c.echoGate && c.playback.IsPlaying()) {
 		if err := sess.SendAudio(make([]byte, len(f.PCM))); err != nil {
 			log.Printf("warn: send audio to gemini: %v", err)
 		}
@@ -1326,18 +1392,20 @@ func (c *Controller) onButtonEvent(ev input.EventType) {
 	case input.EventVolUp:
 		c.ledCtrl.FlashButton(led.ButtonVolUp)
 		c.mu.Lock()
-		v := c.volume + 10
-		if v < minAudibleVolume {
-			v = minAudibleVolume
+		step := 10
+		v := c.volume + step
+		if v < volumeMin {
+			v = volumeMin
 		}
 		c.mu.Unlock()
 		_, _ = c.SetVolume(v, true)
 	case input.EventVolDown:
 		c.ledCtrl.FlashButton(led.ButtonVolDown)
 		c.mu.Lock()
-		v := c.volume - 10
-		if v < minAudibleVolume {
-			v = minAudibleVolume
+		step := 10
+		v := c.volume - step
+		if v < volumeMin {
+			v = volumeMin
 		}
 		c.mu.Unlock()
 		_, _ = c.SetVolume(v, true)
@@ -1349,11 +1417,7 @@ func (c *Controller) onGeminiAudio(pcm24k []byte) {
 	tag := ""
 	c.mu.Lock()
 	if tr := c.activeLatencyTraceLocked(); tr != nil {
-		if c.wakeAckActive {
-			if c.lastLatency.AckAudioMs < 0 {
-				c.lastLatency.AckAudioMs = tr.since(now)
-			}
-		} else if c.lastLatency.FirstAudioMs < 0 {
+		if c.lastLatency.FirstAudioMs < 0 {
 			c.lastLatency.FirstAudioMs = tr.since(now)
 			tag = tr.playbackTag()
 		}
@@ -1424,17 +1488,9 @@ func (c *Controller) onGeminiTurnComplete(interactionStatus string) {
 		c.greetingActive = false
 		c.micHoldUntil = time.Time{}
 	}
-	if c.wakeAckActive {
-		c.wakeAckActive = false
-		c.wakeAckPending = false
-		c.micHoldUntil = time.Time{}
-		if tr := c.activeLatencyTraceLocked(); tr != nil && c.lastLatency.AckDoneMs < 0 {
-			c.lastLatency.AckDoneMs = tr.since(time.Now())
-		}
-		// The ack is done and the mic opens: buffered early speech
-		// goes to the session now, in order, ahead of live frames.
-		c.flushPrerollLocked(c.session)
-	}
+	// Local wake ack needs no turn-complete handling: it is device
+	// playback, and the mic hold releases by time (micHoldUntil).
+	c.wakeAckActive = false
 	endPending := c.endSessionPending && c.activeToolCalls == 0
 	if endPending {
 		c.endSessionPending = false
@@ -1716,9 +1772,22 @@ func (c *Controller) wakeStatus() WakeStatus {
 	events := c.turenClient != nil && c.turenClient.Connected()
 	st := WakeStatus{
 		Enabled:         enabled,
-		Engine:          "turen (stock)",
+		Frontend:        c.frontend,
+		Engine:          "原厂 turen (turenproc 常驻)",
+		CapturePath:     "原厂波束 + AEC + 降噪 (30003 截获)",
 		EventsConnected: events,
 		Ready:           enabled && events,
+	}
+	if c.wakeClient != nil {
+		ws := c.wakeClient.Stats()
+		st.Frontend = "wake"
+		st.Engine = "开源 wake-daemon"
+		if ws.Engine != "" {
+			st.Engine = ws.Engine + " (wake-daemon)"
+		}
+		st.CapturePath = "PDM 4麦 + SpeexDSP AEC + VAD/KWS (wake-daemon socket)"
+		st.EventsConnected = ws.Connected
+		st.Ready = enabled && ws.Connected
 	}
 	c.mu.Lock()
 	st.LastKeyword = c.lastWakeKeyword
@@ -1742,6 +1811,14 @@ func (c *Controller) debugInfo() DebugInfo {
 		d.TapRMS = ts.RMS
 		d.TapPeak = ts.Peak
 	}
+	if c.wakeClient != nil {
+		ws := c.wakeClient.Stats()
+		d.TapConnected = ws.Connected
+		d.TapTotalBlocks = ws.Frames
+		d.TapRMS = ws.RMS
+		d.TapPeak = ws.Peak
+		d.TurenEventsConnected = ws.Connected
+	}
 	c.mu.Lock()
 	if c.preroll != nil {
 		d.Route = "preroll"
@@ -1761,9 +1838,14 @@ func (c *Controller) onWakeWord(keyword string) {
 	c.mu.Lock()
 	canStart := c.cfgMgr.Get().WakeWord.Enabled && c.state == StateIdle && !c.muted && !c.btMgr.IsActive()
 	if canStart {
+		// The wake word is a known local signal: audio from
+		// before the wake event is never sent to Gemini (it
+		// makes the model answer "我在"). Drop the whole seed
+		// ring, and discard everything buffered until the
+		// session is ready — speech counts from the beep.
+		log.Printf("wake strip: pre-wake audio discarded, preroll will be discarded until session ready")
+		c.wakeDiscardPreroll = true
 		if c.preroll == nil {
-			// Arm pre-roll before anything else can take time: speech
-			// that starts right at the wake word is buffered from here.
 			c.preroll = &prerollBuffer{}
 		}
 		// Flashing connecting indication from the wake event itself:
@@ -1791,63 +1873,6 @@ func (c *Controller) onWakeWord(keyword string) {
 func (c *Controller) wakeAckConfigured() bool {
 	cfg := c.cfgMgr.Get()
 	return cfg.Audio.WakeAckEnabled && strings.TrimSpace(cfg.Audio.WakeAckText) != ""
-}
-
-// playWakeAck makes the assistant answer a wake-word activation with a
-// short spoken acknowledgement (default "我在") once the session is
-// ready (the ready beep/LED have already fired at setupComplete).
-// While it runs, the mic is held: the server receives silence and
-// real frames are pre-roll buffered, then flushed in order at ack
-// turn-complete — early speech is delayed by the ack, never lost.
-// Failures open the mic immediately instead of holding it.
-func (c *Controller) playWakeAck() {
-	cfg := c.cfgMgr.Get()
-	text := strings.TrimSpace(cfg.Audio.WakeAckText)
-	if !cfg.Audio.WakeAckEnabled || text == "" {
-		c.mu.Lock()
-		c.wakeAckPending = false
-		c.flushPrerollLocked(c.session)
-		c.mu.Unlock()
-		return
-	}
-
-	c.mu.Lock()
-	sess := c.session
-	if sess != nil {
-		c.state = StateThinking
-		c.bumpActivityLocked("wake-ack")
-		c.wakeAckActive = true
-		c.micHoldUntil = time.Now().Add(6 * time.Second)
-		if tr := c.activeLatencyTraceLocked(); tr != nil && c.lastLatency.AckSendMs < 0 {
-			c.lastLatency.AckSendMs = tr.since(time.Now())
-		}
-	}
-	c.mu.Unlock()
-	if sess == nil {
-		c.mu.Lock()
-		c.wakeAckPending = false
-		c.discardPrerollLocked()
-		c.mu.Unlock()
-		return
-	}
-	c.syncLEDState()
-	c.broadcastStatus()
-
-	prompt := "请一字不差地说出这句话，不要添加任何其他内容：" + text
-	if err := sess.SendText(prompt); err != nil {
-		log.Printf("wake ack send failed: %v", err)
-		c.mu.Lock()
-		c.wakeAckActive = false
-		c.wakeAckPending = false
-		c.micHoldUntil = time.Time{}
-		if c.state == StateThinking {
-			c.state = StateListening
-		}
-		c.flushPrerollLocked(sess)
-		c.mu.Unlock()
-		c.syncLEDState()
-		c.broadcastStatus()
-	}
 }
 
 func (c *Controller) syncLEDState() {
@@ -1897,6 +1922,7 @@ func (c *Controller) housekeepLoop() {
 		case <-c.stopCh:
 			return
 		case <-meterTick.C:
+			c.syncWakeMode()
 			c.onMeterTick()
 		case <-sysTick.C:
 			c.syncMusicPlaybackEnd()
@@ -2010,4 +2036,36 @@ func normalizeRMS(rms float64) float64 {
 		return 1
 	}
 	return norm
+}
+
+// syncWakeMode mirrors controller state to the wake daemon
+// (session pauses KWS decoding there, muted stops audio upload).
+// Deduped; called from the meter tick so no transition is missed,
+// including reconnects (lastWakeMode reset when disconnected).
+func (c *Controller) syncWakeMode() {
+	if c.wakeClient == nil {
+		return
+	}
+	if !c.wakeClient.Connected() {
+		c.mu.Lock()
+		c.lastWakeMode = ""
+		c.mu.Unlock()
+		return
+	}
+	c.mu.Lock()
+	mode := "idle"
+	switch {
+	case c.muted:
+		mode = "muted"
+	case c.session != nil || c.state == StateConnecting:
+		mode = "session"
+	case c.musicPlayer != nil && c.musicPlayer.IsActive():
+		mode = "music"
+	}
+	changed := mode != c.lastWakeMode
+	c.lastWakeMode = mode
+	c.mu.Unlock()
+	if changed {
+		c.wakeClient.SetMode(mode)
+	}
 }

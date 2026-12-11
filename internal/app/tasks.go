@@ -86,6 +86,7 @@ func (c *Controller) restoreTaskVolume() {
 // without disturbing task-restore state; the task volume machinery
 // (boost, fade-in) manages levels itself.
 func (c *Controller) setVolumeRaw(raw int) {
+	raw = clampVolume(raw)
 	if _, err := audio.SetMasterVolume(raw); err != nil {
 		log.Printf("warn: amixer set Master %d: %v", raw, err)
 	}
