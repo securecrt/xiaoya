@@ -187,7 +187,7 @@ func DefaultConfig() Config {
 			ThinkingLevel:         "low",
 			SessionIdleTimeoutSec: 120,
 			ResumeTTLMinutes:      intPtr(10),
-			AgentMode:             "delegate",
+			AgentMode:             "direct",
 			AgentModel:            "gemini-3-flash-preview",
 		},
 		Audio: AudioConfig{
@@ -253,9 +253,11 @@ func (c *Config) normalize() {
 	if c.Gemini.ThinkingLevel == "" {
 		c.Gemini.ThinkingLevel = def.Gemini.ThinkingLevel
 	}
-	if c.Gemini.AgentMode != "delegate" && c.Gemini.AgentMode != "direct" {
-		c.Gemini.AgentMode = def.Gemini.AgentMode
-	}
+	// Single-model decision (user, 2026-12-11): the Live model
+	// makes its own tool decisions. Force direct so a migrated
+	// or web-saved "delegate" can never silently re-enable the
+	// second-model path and its multi-second decision latency.
+	c.Gemini.AgentMode = "direct"
 	if strings.TrimSpace(c.Gemini.AgentModel) == "" {
 		c.Gemini.AgentModel = def.Gemini.AgentModel
 	}

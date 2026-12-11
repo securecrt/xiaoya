@@ -130,7 +130,7 @@ func (c *Controller) toolDelegate(args map[string]any) (string, gemini.ToolResul
 		userText = fmt.Sprintf("用户原话：「%s」\n音箱转述的需求：「%s」", orig, request)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
 	return c.decideAndExecute(ctx, userText, request)
 }

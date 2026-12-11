@@ -236,8 +236,8 @@ func (c *Client) candidateModels() []string {
 // attemptTimeout divides the remaining ctx deadline proportionally across the
 // remaining model attempts so a single slow model cannot starve fallbacks.
 func attemptTimeout(ctx context.Context, remainingAttempts int) time.Duration {
-	const defaultAttempt = 10 * time.Second
-	const minAttempt = 3 * time.Second
+	const defaultAttempt = 4 * time.Second
+	const minAttempt = 2 * time.Second
 	if remainingAttempts < 1 {
 		remainingAttempts = 1
 	}
