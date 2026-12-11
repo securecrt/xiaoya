@@ -220,8 +220,8 @@
         <div class="kv" style="margin-top:8px;"><span>扬声器播报电平</span><span id="spkPct">0%</span></div>
         <div class="meter-bar"><div id="spkFill" class="meter-fill" style="background:linear-gradient(90deg,#10d876,#38bdf8)"></div></div>
       </div>
-      <label>硬件主音量 (amixer Master: <span id="volVal">170</span> / 120~220)</label>
-      <input id="volSlider" type="range" min="120" max="220" value="170" onpointerdown="volDragging=true" onpointerup="volDragging=false" onpointercancel="volDragging=false" onblur="volDragging=false" oninput="onVolSlide(this.value)" onchange="volDragging=false;sendVol(this.value)" style="width:100%" />
+      <label>硬件主音量 (amixer Master: <span id="volVal">–</span> / <span id="volRange">…</span>)</label>
+      <input id="volSlider" type="range" min="0" max="0" value="0" disabled onpointerdown="volDragging=true" onpointerup="volDragging=false" onpointercancel="volDragging=false" onblur="volDragging=false" oninput="onVolSlide(this.value)" onchange="volDragging=false;sendVol(this.value)" style="width:100%" />
     </div>
 
     <!-- Live Transcript & Text Speak -->
@@ -392,10 +392,10 @@
         <input id="greetingEnabled" type="checkbox" />
       </div>
       <div class="switch-row">
-        <span>唤醒应答 (唤醒后先回一句)</span>
+        <span>唤醒本地应答 (原厂提示音，Gemini 连接成功后播放，替代滴声)</span>
         <input id="wakeAckEnabled" type="checkbox" />
       </div>
-      <div><label>唤醒应答内容</label><input id="wakeAckText" type="text" /></div>
+      <div><label>唤醒应答内容 (原厂 awake 提示音，本地播放不经 Gemini；连接失败播原厂失败提示)</label><input id="wakeAckText" type="text" /></div>
       <div style="margin-top:10px;">
         <label>闹钟铃声</label>
         <div style="display:flex;gap:8px;align-items:center;">
@@ -419,8 +419,8 @@
         <span>启用语音唤醒 (待机时监听)</span>
         <input id="wakeEnabled" type="checkbox" />
       </div>
-      <div class="kv" style="margin-top:8px;"><span>唤醒引擎</span><span>原厂 turen (turenproc 常驻)</span></div>
-      <div class="kv"><span>收音链路</span><span>原厂波束 + AEC + 降噪 (30003 截获)</span></div>
+      <div class="kv" style="margin-top:8px;"><span>唤醒引擎</span><span id="wakeEngine">检测中</span></div>
+      <div class="kv"><span>收音链路</span><span id="wakeCapture">检测中</span></div>
       <div class="kv"><span>最近唤醒</span><span id="wakeLast">暂无</span></div>
     </div>
 
@@ -591,8 +591,8 @@
 
     <!-- Audio pipeline debug -->
     <div class="card full">
-      <h2>收音管线调试 (原厂 turen)</h2>
-      <div class="kv"><span>处理后音频截获 (30003)</span><span id="dbgTapConn">--</span></div>
+      <h2 id="dbgTitle">收音管线调试</h2>
+      <div class="kv"><span id="dbgTapLabel">处理后音频</span><span id="dbgTapConn">--</span></div>
       <div class="kv"><span>截获流速率</span><span id="dbgTapRate">--</span></div>
       <div class="kv"><span>截获累计块数</span><span id="dbgTapTotal">--</span></div>
       <div class="kv"><span>当前电平 RMS / 峰值 (s16)</span><span id="dbgTapLevel">--</span></div>
@@ -631,6 +631,12 @@ const userPicked = {model: '', voice: '', agentModel: ''};
 let fallbackPicked = null;
 let formLoaded = false;
 let volDragging = false;
+// Last actual hardware volume reported by the backend. Config
+// saves send this, not the slider position: the slider is
+// clamped to its range for display, so its value can differ
+// from the actual volume (e.g. actual 0 under a 120 minimum),
+// and saving the slider value would silently raise the volume.
+let volActual = null;
 // Idle 倒计时的最近一次服务端同步点。meters 事件约 350ms 推一次，
 // 本地再按真实流逝时间插值，活动刷新时数字会立刻跳回去；每次
 // 服务端同步都覆盖本地推算，标签页休眠造成的漂移以服务端为准。
@@ -658,16 +664,46 @@ async function postJSON(url, body) {
     } else {
       toast('操作成功');
     }
+    return data;
   } catch (e) {
     toast('网络错误: ' + e.message, true);
+    return null;
   }
 }
 
 function onVolSlide(v) {
   document.getElementById('volVal').textContent = v;
 }
-function sendVol(v) {
-  postJSON('/api/volume', {volume: parseInt(v, 10)});
+// The raw Master scale is the stock 120~220 on every frontend;
+// the backend reports it as volume_min/volume_max and the
+// slider spans exactly that range.
+function applyVolRange(s) {
+  const slider = document.getElementById('volSlider');
+  const effMin = Number.isFinite(s.volume_min) ? s.volume_min : 120;
+  const effMax = Number.isFinite(s.volume_max) ? s.volume_max : 220;
+  slider.min = effMin;
+  slider.max = effMax;
+  slider.disabled = false;
+  document.getElementById('volRange').textContent = effMin + '~' + effMax;
+  return {effMin, effMax};
+}
+function showVol(actual, range) {
+  const slider = document.getElementById('volSlider');
+  const effMin = range ? range.effMin : parseInt(slider.min, 10);
+  const effMax = range ? range.effMax : parseInt(slider.max, 10);
+  slider.value = Math.min(Math.max(actual, effMin), effMax);
+  // Label shows the actual value even when it sits below the
+  // slider minimum (e.g. silenced to 0 under a 120 minimum).
+  document.getElementById('volVal').textContent = actual;
+  volActual = actual;
+}
+async function sendVol(v) {
+  // The backend clamps to the raw scale; display the applied
+  // value it returns, not the requested one.
+  const data = await postJSON('/api/volume', {volume: parseInt(v, 10)});
+  if (data && Number.isFinite(data.volume)) {
+    showVol(data.volume, applyVolRange(data));
+  }
 }
 function toggleBT() {
   const next = !(currentSnap && currentSnap.bluetooth_active);
@@ -746,9 +782,11 @@ setInterval(renderGeminiBadge, 250);
 function applySnapshot(s) {
   currentSnap = s;
   updateStateUI(s.state, s.gemini_connected, s.muted, s.bluetooth_active, s.last_error, s.idle, s.last_error_detail);
+  const volRange = applyVolRange(s);
   if (!volDragging) {
-    document.getElementById('volSlider').value = s.volume;
-    document.getElementById('volVal').textContent = s.volume;
+    showVol(s.volume, volRange);
+  } else {
+    volActual = s.volume;
   }
   updateMeters(s.mic_level, s.speaker_level);
   updateSystem(s.system, s.bluetooth, s.wake_word, s.debug);
@@ -831,6 +869,11 @@ function updateSystem(sys, bt, wake, dbg) {
       kb.textContent = '异常';
       kb.style.borderColor = '#ef4444';
     }
+    document.getElementById('wakeEngine').textContent = wake.engine || '--';
+    document.getElementById('wakeCapture').textContent = wake.capture_path || '--';
+    const isWake = wake.frontend === 'wake';
+    document.getElementById('dbgTitle').textContent = isWake ? '收音管线调试 (wake-daemon)' : '收音管线调试 (原厂 turen)';
+    document.getElementById('dbgTapLabel').textContent = isWake ? '处理后音频 (daemon socket)' : '处理后音频截获 (30003)';
     document.getElementById('wakeLast').textContent = wake.last_keyword
       ? `${wake.last_keyword} (${wake.last_triggered_at || ''})`
       : '暂无';
@@ -1229,7 +1272,7 @@ async function saveConfig() {
         : idleTimeoutSec
     },
     audio: {
-      volume: parseInt(document.getElementById('volSlider').value, 10),
+      volume: volActual !== null ? volActual : parseInt(document.getElementById('volSlider').value, 10),
       chime_enabled: document.getElementById('chimeEnabled').checked,
       greeting_enabled: document.getElementById('greetingEnabled').checked,
       greeting_text: currentSnap ? (currentSnap.config.audio.greeting_text || '') : '',

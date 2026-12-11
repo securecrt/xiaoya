@@ -74,3 +74,130 @@ func TestWebServerStatusAndConfigMaskPreservation(t *testing.T) {
 		t.Fatal("GET /api/status leaked unmasked API key")
 	}
 }
+
+// The status snapshot must carry the raw scale
+// (volume_min/volume_max, stock 120..220 on every frontend),
+// and /api/volume must clamp out-of-range requests and return
+// the applied value.
+func TestWebVolumeRangeAndClamp(t *testing.T) {
+	tests := []struct {
+		name        string
+		frontend    string
+		cfgVolume   int
+		wantVolume  int // snapshot volume after startup clamp
+		postVolume  int
+		wantApplied int
+	}{
+		{"stock scale", "turen", 170, 170, 999, 220},
+		{"wake stock scale", "wake", 120, 120, 220, 220},
+		{"wake silence", "wake", 3, 3, -5, 0},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfgPath := filepath.Join(t.TempDir(), "config.json")
+			cfgMgr, err := config.Load(cfgPath)
+			if err != nil {
+				t.Fatalf("load config: %v", err)
+			}
+			if _, err := cfgMgr.Update(func(c *config.Config) {
+				c.Audio.Frontend = tc.frontend
+				c.Audio.Volume = tc.cfgVolume
+				// Nonexistent mixer control: SetVolume must not
+				// touch the test machine's real sound card.
+				c.Audio.MixerControl = "XiaoyaNoSuchControl"
+			}); err != nil {
+				t.Fatalf("update config: %v", err)
+			}
+			ctrl := app.NewController(cfgMgr, false)
+			srv := NewServer(ctrl, cfgMgr)
+
+			req := httptest.NewRequest(http.MethodGet, "/api/status", nil)
+			rec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET /api/status expected 200, got %d", rec.Code)
+			}
+			var snap struct {
+				Volume    int `json:"volume"`
+				VolumeMin int `json:"volume_min"`
+				VolumeMax int `json:"volume_max"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &snap); err != nil {
+				t.Fatalf("decode status: %v", err)
+			}
+			if snap.VolumeMin != 120 || snap.VolumeMax != 220 {
+				t.Errorf("final scale = %d..%d; want 120..220", snap.VolumeMin, snap.VolumeMax)
+			}
+			if snap.Volume != tc.wantVolume {
+				t.Errorf("snapshot volume = %d; want %d", snap.Volume, tc.wantVolume)
+			}
+
+			body, _ := json.Marshal(map[string]int{"volume": tc.postVolume})
+			req = httptest.NewRequest(http.MethodPost, "/api/volume", bytes.NewReader(body))
+			rec = httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("POST /api/volume expected 200, got %d: %s", rec.Code, rec.Body.String())
+			}
+			var resp struct {
+				Volume    int `json:"volume"`
+				VolumeMin int `json:"volume_min"`
+				VolumeMax int `json:"volume_max"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("decode volume response: %v", err)
+			}
+			if resp.Volume != tc.wantApplied {
+				t.Errorf("applied volume = %d; want %d (request %d)",
+					resp.Volume, tc.wantApplied, tc.postVolume)
+			}
+			if resp.VolumeMin != 120 || resp.VolumeMax != 220 {
+				t.Errorf("response range = %d..%d; want 120..220",
+					resp.VolumeMin, resp.VolumeMax)
+			}
+			if got := cfgMgr.Get().Audio.Volume; got != tc.wantApplied {
+				t.Errorf("persisted config volume = %d; want applied %d", got, tc.wantApplied)
+			}
+		})
+	}
+}
+
+// A web config save must not wipe deployment-only audio fields
+// (frontend/wake_socket/mixer_control/echo_gate/preroll_seed_ms):
+// the UI payload omits them, and zero values silently reverted a
+// mainline box to the stock frontend on restart.
+func TestConfigSavePreservesDeploymentAudioFields(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	cfgMgr, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if _, err := cfgMgr.Update(func(c *config.Config) {
+		c.Audio.Frontend = "wake"
+		c.Audio.WakeSocket = "/run/xiaoya-audio.sock"
+		c.Audio.MixerControl = "AD82584F Master"
+		c.Audio.EchoGate = true
+		c.Audio.PrerollSeedMs = 800
+	}); err != nil {
+		t.Fatalf("seed config: %v", err)
+	}
+	ctrl := app.NewController(cfgMgr, false)
+	srv := NewServer(ctrl, cfgMgr)
+	cfg := config.DefaultConfig() // UI-like payload: deployment fields zero/stock
+	cfg.Audio.WakeAckEnabled = false
+	body, _ := json.Marshal(cfg)
+	req := httptest.NewRequest(http.MethodPost, "/api/config", bytes.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/config expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	got := cfgMgr.Get().Audio
+	if got.Frontend != "wake" || got.MixerControl != "AD82584F Master" ||
+		got.WakeSocket != "/run/xiaoya-audio.sock" || !got.EchoGate || got.PrerollSeedMs != 800 {
+		t.Fatalf("deployment audio fields wiped: %+v", got)
+	}
+	if got.WakeAckEnabled {
+		t.Fatal("wake_ack_enabled should have saved as false")
+	}
+}

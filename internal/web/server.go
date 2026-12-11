@@ -169,7 +169,15 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		c.Gemini.SearchCooldownSec = incoming.Gemini.SearchCooldownSec
 		c.Gemini.SearchURL = strings.TrimSpace(incoming.Gemini.SearchURL)
 
+		// Deployment fields are not editable in the web UI and
+		// must survive a save: overwriting them with zero values
+		// silently reverted a mainline box to frontend=turen /
+		// mixer=Master / echo_gate=false on the next restart.
+		frontend, wakeSocket, mixer := c.Audio.Frontend, c.Audio.WakeSocket, c.Audio.MixerControl
+		echoGate, seedMs := c.Audio.EchoGate, c.Audio.PrerollSeedMs
 		c.Audio = incoming.Audio
+		c.Audio.Frontend, c.Audio.WakeSocket, c.Audio.MixerControl = frontend, wakeSocket, mixer
+		c.Audio.EchoGate, c.Audio.PrerollSeedMs = echoGate, seedMs
 		c.LED = incoming.LED
 		c.WakeWord = incoming.WakeWord
 		c.Music.URL = strings.TrimSpace(incoming.Music.URL)
@@ -300,7 +308,11 @@ func (s *Server) handleVolume(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "volume": vol})
+	volMin, volMax := s.ctrl.VolumeRange()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "volume": vol,
+		"volume_min": volMin, "volume_max": volMax,
+	})
 }
 
 func (s *Server) handleBluetooth(w http.ResponseWriter, r *http.Request) {

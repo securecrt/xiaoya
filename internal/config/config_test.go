@@ -16,7 +16,7 @@ func TestDefaultsAndPersistence(t *testing.T) {
 	if cfg.Gemini.Model != "gemini-3.8-live" {
 		t.Fatalf("unexpected default model: %s", cfg.Gemini.Model)
 	}
-	if cfg.Audio.Volume != 160 {
+	if cfg.Audio.Volume != 170 {
 		t.Fatalf("unexpected audio defaults: %+v", cfg.Audio)
 	}
 	if !cfg.WakeWord.Enabled {
@@ -44,5 +44,24 @@ func TestDefaultsAndPersistence(t *testing.T) {
 	}
 	if m2.Get().Gemini.APIKey != "AIzaSyTestKey1234567890" {
 		t.Fatalf("persisted API key mismatch: %s", m2.Get().Gemini.APIKey)
+	}
+}
+
+func TestAudioFrontendNormalize(t *testing.T) {
+	cfg := DefaultConfig()
+	if cfg.Audio.Frontend != "turen" || cfg.Audio.WakeSocket == "" ||
+		cfg.Audio.MixerControl != "Master" || cfg.Audio.PrerollSeedMs != 800 {
+		t.Fatalf("defaults %+v", cfg.Audio)
+	}
+	cfg.Audio.Frontend = "bogus"
+	cfg.Audio.PrerollSeedMs = 5000
+	cfg.normalize()
+	if cfg.Audio.Frontend != "turen" || cfg.Audio.PrerollSeedMs != 1000 {
+		t.Fatalf("normalize %+v", cfg.Audio)
+	}
+	cfg.Audio.Frontend = "wake"
+	cfg.normalize()
+	if cfg.Audio.Frontend != "wake" {
+		t.Fatalf("wake frontend lost: %+v", cfg.Audio)
 	}
 }
