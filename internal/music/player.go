@@ -7,16 +7,17 @@ import (
 	"log"
 	"math"
 	"net/http"
-	"os/exec"
 	"strings"
 	"sync"
 	"time"
 
-	"xiaoya-ai/internal/executil"
+	"xiaoya-ai/internal/audio"
 )
 
 // StreamPlayer pulls the 48kHz stereo S16_LE PCM stream from sodam-svc's
-// /stream.pcm endpoint and pipes it to a dedicated PulseAudio pacat process.
+// /stream.pcm endpoint and pipes it to a dedicated playback sink process
+// (pacat on stock firmware, aplay hw:0,2 on the mainline rootfs — see
+// audio.ResolveSink). The stream is already PCM: zero decoding on-device.
 // Keeping this separate from audio.Playback (24kHz mono Gemini TTS) lets music
 // and voice playback stay completely decoupled.
 type StreamPlayer struct {
@@ -87,7 +88,7 @@ func (p *StreamPlayer) Start(baseURL string) {
 	go p.run(ctx, u, done)
 }
 
-// Stop terminates the HTTP stream and kills pacat immediately.
+// Stop terminates the HTTP stream and kills the sink immediately.
 func (p *StreamPlayer) Stop() {
 	p.mu.Lock()
 	wasActive := p.active
@@ -157,14 +158,7 @@ func (p *StreamPlayer) streamOnce(ctx context.Context, client *http.Client, stre
 	}
 	defer resp.Body.Close()
 
-	pacatPath := executil.Resolve("pacat")
-	cmd := exec.CommandContext(ctx, pacatPath,
-		"--playback",
-		"--format=s16le",
-		"--rate=48000",
-		"--channels=2",
-		"--latency-msec=120",
-	)
+	cmd := audio.SinkCommand(ctx, audio.SinkSpec{Rate: 48000, Channels: 2, LatencyMs: 120})
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return err

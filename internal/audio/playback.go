@@ -27,11 +27,12 @@ const (
 	ChimeError ChimeKind = "error"
 )
 
-// Playback streams 24kHz S16_LE mono PCM to PulseAudio via pacat,
+// Playback streams 24kHz S16_LE mono PCM to the playback sink (pacat
+// on stock firmware, aplay on the mainline rootfs — see ResolveSink),
 // keeping it idle-suspended when not speaking and killing immediately on Flush().
 // queueItem is one queued PCM chunk. tag is empty for ordinary
 // audio; a tagged chunk reports back through OnTaggedWrite once it
-// has actually been written to pacat (latency instrumentation uses
+// has actually been written to the sink (latency instrumentation uses
 // this to tell queueing apart from playback start).
 type queueItem struct {
 	pcm []byte
@@ -40,7 +41,7 @@ type queueItem struct {
 
 type Playback struct {
 	// OnTaggedWrite, when set, is called from the playback loop
-	// after a tagged chunk is written to pacat's stdin. It must be
+	// after a tagged chunk is written to the sink's stdin. It must be
 	// fast: it runs between chunk writes.
 	OnTaggedWrite func(tag string, writtenAt time.Time)
 
@@ -83,7 +84,7 @@ func (p *Playback) WritePCM(pcm []byte) {
 }
 
 // WritePCMTagged is WritePCM with a tag reported through
-// OnTaggedWrite when the chunk reaches pacat.
+// OnTaggedWrite when the chunk reaches the sink.
 func (p *Playback) WritePCMTagged(pcm []byte, tag string) {
 	p.writePCM(pcm, tag)
 }
@@ -206,7 +207,7 @@ func (p *Playback) loop() {
 			p.closeProcess()
 			return
 		case item := <-p.queue:
-			if err := p.writeToPacat(item.pcm); err != nil {
+			if err := p.writeToSink(item.pcm); err != nil {
 				p.closeProcess()
 			} else if item.tag != "" && p.OnTaggedWrite != nil {
 				p.OnTaggedWrite(item.tag, time.Now())
@@ -232,15 +233,15 @@ func (p *Playback) ensureProcess() (io.WriteCloser, error) {
 	if p.stdin != nil && p.cmd != nil {
 		return p.stdin, nil
 	}
-	cmd := executil.Command(
-		"pacat",
-		"--playback",
-		"--rate=24000",
-		"--format=s16le",
-		"--channels=1",
-		"--latency-msec=40",
-		"--process-time-msec=20",
-	)
+	// Mainline: the AEC loopback capture locks the TDM clock at
+	// 48 kHz, so a 24 kHz playback open fails EINVAL while
+	// wake-demo holds the reference. The aplay sink therefore
+	// runs at 48 kHz and writeToSink upsamples 24k->48k.
+	rate := PlaybackSampleRate
+	if ResolveSink() == SinkAplay {
+		rate = PlaybackSampleRate * 2
+	}
+	cmd := SinkCommand(context.Background(), SinkSpec{Rate: rate, Channels: 1, LatencyMs: 40, ProcessMs: 20})
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -254,13 +255,34 @@ func (p *Playback) ensureProcess() (io.WriteCloser, error) {
 	return stdin, nil
 }
 
-func (p *Playback) writeToPacat(chunk []byte) error {
+func (p *Playback) writeToSink(chunk []byte) error {
 	stdin, err := p.ensureProcess()
 	if err != nil {
 		return err
 	}
+	if ResolveSink() == SinkAplay {
+		chunk = upsample2x(chunk)
+	}
 	_, err = stdin.Write(chunk)
 	return err
+}
+
+// upsample2x linearly interpolates s16le mono 24 kHz -> 48 kHz.
+// TTS bandwidth makes linear interpolation inaudible here.
+func upsample2x(pcm []byte) []byte {
+	n := len(pcm) / 2
+	if n == 0 {
+		return pcm
+	}
+	out := make([]byte, n*4)
+	prev := int32(int16(binary.LittleEndian.Uint16(pcm)))
+	for i := 0; i < n; i++ {
+		cur := int32(int16(binary.LittleEndian.Uint16(pcm[i*2:])))
+		binary.LittleEndian.PutUint16(out[i*4:], uint16(int16((prev+cur)/2)))
+		binary.LittleEndian.PutUint16(out[i*4+2:], uint16(int16(cur)))
+		prev = cur
+	}
+	return out
 }
 
 func (p *Playback) closeProcess() {
@@ -330,15 +352,29 @@ func clampInt16(v float64) int16 {
 	return int16(math.Round(v))
 }
 
-// PlayFile plays a local audio file via PulseAudio (direct paplay for .wav,
-// or ffmpeg -> paplay for compressed formats such as .ogg/.mp3).
+// PlayFile plays a local audio file via the playback sink (direct
+// paplay/aplay for .wav, or ffmpeg -> sink for compressed formats
+// such as .ogg/.mp3).
 func PlayFile(path string) error {
 	return PlayFileContext(context.Background(), path)
 }
 
-// PlayFileContext plays a local audio file via PulseAudio and terminates
+// PlayFileContext plays a local audio file via the sink and terminates
 // playback immediately if ctx is canceled.
 func PlayFileContext(ctx context.Context, path string) error {
+	// aplay backend (mainline rootfs): wav files play directly, other
+	// formats go through ffmpeg to wav on aplay stdin (aplay parses the
+	// wav header itself). No paplay/PulseAudio involved.
+	if ResolveSink() == SinkAplay {
+		aplayPath := executil.Resolve("aplay")
+		if strings.EqualFold(filepath.Ext(path), ".wav") {
+			return exec.CommandContext(ctx, aplayPath, "-q", "-D", ALSADevice(), path).Run()
+		}
+		ffmpegPath := executil.Resolve("ffmpeg")
+		ff := exec.CommandContext(ctx, ffmpegPath, "-v", "error", "-i", path, "-f", "wav", "-")
+		pa := exec.CommandContext(ctx, aplayPath, "-q", "-D", ALSADevice())
+		return pipeThrough(ctx, ff, pa)
+	}
 	paplayPath := executil.Resolve("paplay")
 	if strings.EqualFold(filepath.Ext(path), ".wav") {
 		return exec.CommandContext(ctx, paplayPath, path).Run()
@@ -346,6 +382,12 @@ func PlayFileContext(ctx context.Context, path string) error {
 	ffmpegPath := executil.Resolve("ffmpeg")
 	ff := exec.CommandContext(ctx, ffmpegPath, "-v", "error", "-i", path, "-f", "wav", "-")
 	pa := exec.CommandContext(ctx, paplayPath)
+	return pipeThrough(ctx, ff, pa)
+}
+
+// pipeThrough runs ff with its stdout feeding pa stdin, returning the
+// first failure (pa first: a dead sink is the root cause).
+func pipeThrough(ctx context.Context, ff, pa *exec.Cmd) error {
 	pipe, err := ff.StdoutPipe()
 	if err != nil {
 		return err
