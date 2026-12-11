@@ -183,6 +183,7 @@ type Controller struct {
 	volume            int
 	session           *gemini.Session
 	resumeHandle      string
+	resumeHandleAt    time.Time
 	reconnectAttempts int
 	connectedAt       time.Time
 	// lastError is the current-state banner text (plain language);
@@ -742,6 +743,10 @@ func (c *Controller) startConversation(source string, origin time.Time, wakeAck 
 func (c *Controller) recordConnectLatencyLocked(connectStart time.Time, stats gemini.ConnectStats, attempts int) {
 	c.lastLatency.ConnectMs = time.Since(connectStart).Milliseconds()
 	c.lastLatency.DialMs = stats.DialDuration.Milliseconds()
+	c.lastLatency.DNSMs = stats.DNSDuration.Milliseconds()
+	c.lastLatency.TCPMs = stats.TCPDuration.Milliseconds()
+	c.lastLatency.TLSMs = stats.TLSDuration.Milliseconds()
+	c.lastLatency.TLSResumed = stats.TLSResumed
 	c.lastLatency.SetupMs = stats.SetupDuration.Milliseconds()
 	c.lastLatency.SetupBytes = stats.SetupBytes
 	c.lastLatency.ConnectAttempts = attempts
@@ -978,6 +983,7 @@ func (c *Controller) ApplyConfig(oldCfg, newCfg config.Config) {
 	if geminiChanged {
 		c.mu.Lock()
 		c.resumeHandle = ""
+		c.resumeHandleAt = time.Time{}
 		wasActive := c.session != nil
 		c.mu.Unlock()
 		if wasActive {
@@ -996,6 +1002,7 @@ func (c *Controller) ClearHistory() {
 	c.activeUserIdx = -1
 	c.activeModelIdx = -1
 	c.resumeHandle = ""
+	c.resumeHandleAt = time.Time{}
 	c.mu.Unlock()
 	c.broadcast("transcripts", []TranscriptEntry{})
 }
@@ -1091,7 +1098,7 @@ func (c *Controller) tryStartupSound() bool {
 func (c *Controller) connectSession() (gemini.ConnectStats, int, error) {
 	cfg := c.cfgMgr.Get()
 	c.mu.Lock()
-	handle := c.resumeHandle
+	handle := c.freshResumeHandleLocked()
 	c.mu.Unlock()
 
 	log.Printf("gemini connecting (model=%s voice=%s googleSearch=%v)", cfg.Gemini.Model, cfg.Gemini.Voice, cfg.Gemini.GoogleSearch)
@@ -1187,6 +1194,10 @@ func (c *Controller) connectSession() (gemini.ConnectStats, int, error) {
 		attempts++
 		totalStats.DialDuration += stats.DialDuration
 		totalStats.SetupDuration += stats.SetupDuration
+		totalStats.DNSDuration += stats.DNSDuration
+		totalStats.TCPDuration += stats.TCPDuration
+		totalStats.TLSDuration += stats.TLSDuration
+		totalStats.TLSResumed = totalStats.TLSResumed || stats.TLSResumed
 		if stats.SetupBytes > 0 {
 			totalStats.SetupBytes = stats.SetupBytes
 		}
@@ -1198,6 +1209,7 @@ func (c *Controller) connectSession() (gemini.ConnectStats, int, error) {
 			log.Printf("gemini session resume conflict (%v), clearing resume handle and reconnecting fresh", err)
 			c.mu.Lock()
 			c.resumeHandle = ""
+			c.resumeHandleAt = time.Time{}
 			c.mu.Unlock()
 			handle = ""
 		case useSearch && gemini.IsQuotaError(err):
@@ -1210,6 +1222,7 @@ func (c *Controller) connectSession() (gemini.ConnectStats, int, error) {
 			c.mu.Lock()
 			c.rememberVoiceFallbackLocked(cfg.Gemini.Model, cfg.Gemini.Voice, err.Error())
 			c.resumeHandle = ""
+			c.resumeHandleAt = time.Time{}
 			c.mu.Unlock()
 			voiceDetail = err.Error()
 			voice = classicFallbackVoice
@@ -1221,7 +1234,10 @@ func (c *Controller) connectSession() (gemini.ConnectStats, int, error) {
 		}
 	}
 
-	log.Printf("gemini connected successfully")
+	log.Printf("gemini connected successfully (dial=%dms dns=%dms tcp=%dms tls=%dms resumed=%v setup=%dms attempts=%d)",
+		totalStats.DialDuration.Milliseconds(), totalStats.DNSDuration.Milliseconds(),
+		totalStats.TCPDuration.Milliseconds(), totalStats.TLSDuration.Milliseconds(),
+		totalStats.TLSResumed, totalStats.SetupDuration.Milliseconds(), attempts)
 	c.mu.Lock()
 	if c.session != nil {
 		c.session.Close()
@@ -1540,10 +1556,36 @@ func (c *Controller) closeAfterPlayback(sess *gemini.Session) {
 	}
 }
 
+// resumeHandleTTL bounds how old a session-resumption handle may
+// be before we stop offering it. Handles left overnight are dead
+// server-side; offering one wastes a full dial+setup on a 1008
+// "session expired" before the fresh reconnect (observed
+// 2026-12-11 07:46, dial 2.18s over 2 attempts). Ten minutes is
+// conservative: resumption only matters for quick reconnects
+// (GoAway, brief drops), not for the next wake hours later.
+const resumeHandleTTL = 10 * time.Minute
+
 func (c *Controller) onGeminiSessionHandle(handle string) {
 	c.mu.Lock()
 	c.resumeHandle = handle
+	c.resumeHandleAt = time.Now()
 	c.mu.Unlock()
+}
+
+// freshResumeHandleLocked returns the stored handle if it is
+// still within its TTL, clearing it otherwise. Caller holds c.mu.
+func (c *Controller) freshResumeHandleLocked() string {
+	if c.resumeHandle == "" {
+		return ""
+	}
+	if time.Since(c.resumeHandleAt) > resumeHandleTTL {
+		log.Printf("gemini resume handle expired locally (age %s > %s), connecting fresh",
+			time.Since(c.resumeHandleAt).Round(time.Second), resumeHandleTTL)
+		c.resumeHandle = ""
+		c.resumeHandleAt = time.Time{}
+		return ""
+	}
+	return c.resumeHandle
 }
 
 func (c *Controller) onGeminiGoAway(timeLeft string) {

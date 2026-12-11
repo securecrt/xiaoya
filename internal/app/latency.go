@@ -23,7 +23,11 @@ type SessionLatency struct {
 	PreconnectMs      int64  `json:"preconnect_ms"`
 	ConnectMs         int64  `json:"connect_ms"` // connect start -> setupComplete, all attempts
 	DialMs            int64  `json:"dial_ms"`    // DNS/TCP/TLS/WebSocket, summed over attempts
-	SetupMs           int64  `json:"setup_ms"`   // setup write -> setupComplete, summed
+	DNSMs             int64  `json:"dns_ms"`     // dial segment: name resolution
+	TCPMs             int64  `json:"tcp_ms"`     // dial segment: TCP connect
+	TLSMs             int64  `json:"tls_ms"`     // dial segment: TLS handshake
+	TLSResumed        bool   `json:"tls_resumed"`
+	SetupMs           int64  `json:"setup_ms"` // setup write -> setupComplete, summed
 	SetupBytes        int    `json:"setup_bytes"`
 	ConnectAttempts   int    `json:"connect_attempts"`
 	SetupCompleteMs   int64  `json:"setup_complete_ms"`

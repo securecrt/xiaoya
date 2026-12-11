@@ -2,6 +2,7 @@ package gemini
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -66,6 +67,13 @@ type ConnectStats struct {
 	DialDuration  time.Duration
 	SetupDuration time.Duration
 	SetupBytes    int
+	// Dial segment breakdown (direct connections only; zero when a
+	// proxy is in use). WSDuration is the remainder of DialDuration
+	// after DNS+TCP+TLS, i.e. the WebSocket upgrade round trip.
+	DNSDuration time.Duration
+	TCPDuration time.Duration
+	TLSDuration time.Duration
+	TLSResumed  bool
 }
 
 type Session struct {
@@ -95,7 +103,7 @@ func Connect(ctx context.Context, cfg ClientConfig, cb Callbacks) (*Session, Con
 		return nil, stats, &Error{Kind: ErrKindConfig, Op: "build ws url", Err: err}
 	}
 
-	dialer, err := buildDialer(cfg.ProxyURL)
+	dialer, err := buildDialer(cfg.ProxyURL, &stats)
 	if err != nil {
 		return nil, stats, &Error{Kind: ErrKindConfig, Op: "build dialer", Err: err}
 	}
@@ -433,7 +441,7 @@ func buildWSURL(base, apiKey string) (string, error) {
 	return u.String(), nil
 }
 
-func buildDialer(proxyURL string) (*websocket.Dialer, error) {
+func buildDialer(proxyURL string, stats *ConnectStats) (*websocket.Dialer, error) {
 	netDialer := &net.Dialer{
 		Timeout:   15 * time.Second,
 		KeepAlive: 15 * time.Second,
@@ -442,10 +450,73 @@ func buildDialer(proxyURL string) (*websocket.Dialer, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &websocket.Dialer{
+	d := &websocket.Dialer{
 		HandshakeTimeout: 15 * time.Second,
 		Proxy:            proxyFn,
 		NetDialContext:   dialFn,
 		TLSClientConfig:  netutil.TLSConfig(),
-	}, nil
+	}
+	if proxyFn == nil && strings.TrimSpace(proxyURL) == "" {
+		// Direct connection: dial TCP+TLS ourselves so the dial
+		// segments (DNS/TCP/TLS) are measurable, resolving IPv4
+		// first via netutil's cache. The home router's AAAA path
+		// costs ~850ms; IPv4 answers in ~10ms (2026-12-11).
+		d.NetDialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			t0 := time.Now()
+			var raw net.Conn
+			if ip := net.ParseIP(host); ip != nil {
+				raw, err = netDialer.DialContext(ctx, network, addr)
+				stats.TCPDuration = time.Since(t0)
+			} else {
+				ips, lerr := netutil.LookupIPv4(ctx, host)
+				stats.DNSDuration = time.Since(t0)
+				if lerr == nil && len(ips) > 0 {
+					t1 := time.Now()
+					for _, ip := range ips {
+						raw, err = netDialer.DialContext(ctx, "tcp4", net.JoinHostPort(ip.String(), port))
+						if err == nil {
+							break
+						}
+						if ctx.Err() != nil {
+							break
+						}
+					}
+					stats.TCPDuration = time.Since(t1)
+					if raw == nil {
+						netutil.InvalidateDNS(host)
+					}
+				} else {
+					err = lerr
+				}
+				if raw == nil {
+					// IPv4 path failed: standard dual-stack dial.
+					t1 := time.Now()
+					raw, err = netDialer.DialContext(ctx, network, addr)
+					stats.TCPDuration += time.Since(t1)
+					if err != nil {
+						return nil, err
+					}
+				}
+			}
+			if err != nil {
+				return nil, err
+			}
+			tlsCfg := netutil.TLSConfig()
+			tlsCfg.ServerName = host
+			tconn := tls.Client(raw, tlsCfg)
+			t2 := time.Now()
+			if err := tconn.HandshakeContext(ctx); err != nil {
+				_ = raw.Close()
+				return nil, err
+			}
+			stats.TLSDuration = time.Since(t2)
+			stats.TLSResumed = tconn.ConnectionState().DidResume
+			return tconn, nil
+		}
+	}
+	return d, nil
 }
