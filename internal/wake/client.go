@@ -28,7 +28,6 @@ const (
 	magic         = 0x5841
 	version       = 1
 	headerLen     = 16
-	maxPayload    = 64 * 1024
 
 	msgHello   = 1
 	msgWake    = 2
@@ -101,6 +100,25 @@ func (c *Client) SetMode(mode string) {
 	c.writeFrame(msgControl, 0, payload)
 }
 
+// encodeFrame builds one wire frame (16-byte header + payload) in
+// a single buffer, shared by writeFrame and the tests' fake daemon.
+// A payload longer than the uint16 length field can express is
+// truncated, so the declared length always matches the bytes sent
+// and the stream stays framed.
+func encodeFrame(typ byte, seq uint32, payload []byte) []byte {
+	if len(payload) > 0xFFFF {
+		payload = payload[:0xFFFF]
+	}
+	buf := make([]byte, headerLen+len(payload))
+	binary.LittleEndian.PutUint16(buf[0:], magic)
+	buf[2] = version
+	buf[3] = typ
+	binary.LittleEndian.PutUint16(buf[4:], uint16(len(payload)))
+	binary.LittleEndian.PutUint32(buf[8:], seq)
+	copy(buf[headerLen:], payload)
+	return buf
+}
+
 func (c *Client) writeFrame(typ byte, seq uint32, payload []byte) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
@@ -110,17 +128,11 @@ func (c *Client) writeFrame(typ byte, seq uint32, payload []byte) {
 	if conn == nil {
 		return
 	}
-	var hdr [headerLen]byte
-	binary.LittleEndian.PutUint16(hdr[0:], magic)
-	hdr[2] = version
-	hdr[3] = typ
-	binary.LittleEndian.PutUint16(hdr[4:], uint16(len(payload)))
-	binary.LittleEndian.PutUint32(hdr[8:], seq)
 	_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
-	if _, err := conn.Write(hdr[:]); err != nil {
-		return
-	}
-	_, _ = conn.Write(payload)
+	// One Write for header+payload: a frame can never be split by
+	// a failed or partial header write leaving the daemon to parse
+	// payload bytes as the next header.
+	_, _ = conn.Write(encodeFrame(typ, seq, payload))
 }
 
 // Run maintains the connection until stopCh closes.
@@ -165,10 +177,8 @@ func (c *Client) session(sock string, stopCh <-chan struct{}) error {
 		}
 		c.mu.Unlock()
 	}()
-	go func() {
-		<-stopCh
-		conn.Close()
-	}()
+	stopWatching := closeOnStop(stopCh, conn)
+	defer stopWatching()
 
 	hello, _ := json.Marshal(map[string]any{"role": "ai", "version": version})
 	c.writeFrame(msgHello, 0, hello)
@@ -178,10 +188,8 @@ func (c *Client) session(sock string, stopCh <-chan struct{}) error {
 	hdr := make([]byte, headerLen)
 	for {
 		if _, err := io.ReadFull(conn, hdr); err != nil {
-			select {
-			case <-stopCh:
+			if stopped(stopCh) {
 				return nil
-			default:
 			}
 			return fmt.Errorf("read header: %w", err)
 		}
@@ -191,12 +199,12 @@ func (c *Client) session(sock string, stopCh <-chan struct{}) error {
 		typ := hdr[3]
 		n := int(binary.LittleEndian.Uint16(hdr[4:]))
 		seq := binary.LittleEndian.Uint32(hdr[8:])
-		if n > maxPayload {
-			return fmt.Errorf("payload too large %d", n)
-		}
 		payload := make([]byte, n)
 		if n > 0 {
 			if _, err := io.ReadFull(conn, payload); err != nil {
+				if stopped(stopCh) {
+					return nil
+				}
 				return fmt.Errorf("read payload: %w", err)
 			}
 		}
@@ -273,4 +281,30 @@ func pcmLevels(pcm []byte) (rms, peak float64) {
 		}
 	}
 	return math.Sqrt(sq / float64(n)), peak
+}
+
+func stopped(stopCh <-chan struct{}) bool {
+	select {
+	case <-stopCh:
+		return true
+	default:
+		return false
+	}
+}
+
+// closeOnStop closes conn as soon as stopCh closes, unblocking a
+// pending read or write immediately. The returned func ends the
+// watcher goroutine and must be called when the session ends: a
+// bare "<-stopCh; conn.Close()" goroutine leaks one watcher per
+// reconnect for as long as stopCh stays open.
+func closeOnStop(stopCh <-chan struct{}, conn net.Conn) func() {
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-stopCh:
+			_ = conn.Close()
+		case <-done:
+		}
+	}()
+	return func() { close(done) }
 }

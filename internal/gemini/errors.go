@@ -92,11 +92,6 @@ func IsQuotaError(err error) bool {
 	return errorKind(err) == ErrKindQuota
 }
 
-// IsAuthError reports whether err indicates an API-key/auth rejection.
-func IsAuthError(err error) bool {
-	return errorKind(err) == ErrKindAuth
-}
-
 // IsVoiceUnavailable reports whether err indicates the requested
 // voice is not available for the requested model, so setup should be
 // retried with a classic fallback voice.

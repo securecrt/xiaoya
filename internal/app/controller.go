@@ -3,6 +3,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"math"
@@ -144,10 +145,25 @@ type Controller struct {
 	lastWakeKeyword string
 	lastWakeAt      time.Time
 
-	mu                  sync.Mutex
+	mu sync.Mutex
+	// connectMu single-flights connectSession: only one dial (with
+	// its downgrade retries) runs at a time, so two starters can
+	// never race two sessions into c.session. It is never held
+	// together with mu across a dial; closeSession does not take
+	// it — stopping during a dial works by bumping sessionGen,
+	// which makes the in-flight connect discard its session at
+	// install time instead of resurrecting a stopped conversation.
+	connectMu sync.Mutex
+	// sessionGen identifies the current (installed or dialing)
+	// Gemini session. Every connectSession run claims a fresh
+	// generation and its callbacks capture it; closeSession and
+	// onGeminiDisconnect bump it. A callback whose generation no
+	// longer matches is from a superseded session and must not
+	// touch shared state (the same identity check latency.go
+	// applies to its trace). Guarded by mu.
+	sessionGen          uint64
 	state               State
 	muted               bool
-	greetingActive      bool
 	wakeAckActive       bool
 	endSessionPending   bool               // end_conversation / one-shot task; close at turn end (see tools.go)
 	activeToolCalls     int                // in-flight tool calls; defers endSessionPending close until tool reply completes
@@ -574,13 +590,7 @@ func (c *Controller) Snapshot() StatusSnapshot {
 	copy(tx, c.transcripts)
 	c.mu.Unlock()
 
-	var micRMS float64
-	if c.tapClient != nil {
-		micRMS = c.tapClient.Stats().RMS
-	}
-	if c.wakeClient != nil {
-		micRMS = c.wakeClient.Stats().RMS
-	}
+	micLevel := normalizeRMS(c.micRMS())
 	c.syncWakeMode()
 
 	c.sysMu.RLock()
@@ -601,7 +611,7 @@ func (c *Controller) Snapshot() StatusSnapshot {
 		Idle: idleStatusAt(time.Now(), connected, cfg.Gemini.SessionIdleTimeoutSec,
 			lastActivityAt, lastActivitySource, c.playback.IsPlaying()),
 		LastError:       lastErr,
-		MicLevel:        normalizeRMS(micRMS),
+		MicLevel:        micLevel,
 		SpeakerLevel:    c.playback.OutputLevel(),
 		WakeWord:        c.wakeStatus(),
 		Debug:           c.debugInfo(),
@@ -685,6 +695,28 @@ func (c *Controller) startConversation(source string, origin time.Time, wakeAck 
 
 	stats, attempts, err := c.connectSession()
 	if err != nil {
+		if errors.Is(err, errConnectSuperseded) {
+			// The connect was overtaken while dialing (stop/mute/
+			// Bluetooth, or the new session died before install).
+			// If the user intervened, their state already stands:
+			// no idle overwrite, no error banner, no failure
+			// prompt for a conversation they deliberately ended.
+			c.mu.Lock()
+			intervened := c.state != StateConnecting || c.muted
+			c.wakeAckPending = false
+			c.discardPrerollLocked()
+			c.recordConnectLatencyLocked(connectStart, stats, attempts)
+			c.finishLatencyTraceLocked(trace, "connect-superseded")
+			c.mu.Unlock()
+			if intervened {
+				c.syncLEDState()
+				c.broadcastStatus()
+				return nil
+			}
+			// Still connecting and nobody intervened: the session
+			// died before it could be installed. That is a plain
+			// connect failure; fall through to the error path.
+		}
 		c.mu.Lock()
 		c.state = StateIdle
 		c.wakeAckPending = false
@@ -875,8 +907,9 @@ func (c *Controller) ToggleMute() {
 // the return value, not the request.
 func (c *Controller) SetVolume(vol int, persist bool) (int, error) {
 	vol = clampVolume(vol)
-	if _, err := audio.SetMasterVolume(vol); err != nil {
-		log.Printf("warn: amixer set Master %d: %v", vol, err)
+	_, hwErr := audio.SetMasterVolume(vol)
+	if hwErr != nil {
+		log.Printf("warn: amixer set Master %d: %v", vol, hwErr)
 	}
 	c.mu.Lock()
 	c.volume = vol
@@ -885,13 +918,20 @@ func (c *Controller) SetVolume(vol int, persist bool) (int, error) {
 	c.mu.Unlock()
 
 	c.ledCtrl.ShowVolumeOverlay((volumeRawToPct(vol)*255 + 50) / 100)
+	var persistErr error
 	if persist {
-		_, _ = c.cfgMgr.Update(func(cfg *config.Config) {
+		_, persistErr = c.cfgMgr.Update(func(cfg *config.Config) {
 			cfg.Audio.Volume = vol
 		})
+		if persistErr != nil {
+			log.Printf("warn: persist volume %d: %v", vol, persistErr)
+		}
 	}
 	c.broadcastStatus()
-	return vol, nil
+	// The applied value stands even when a leg failed (the UI must
+	// show what was requested of the hardware); the joined error
+	// tells the caller which leg(s) did not take.
+	return vol, errors.Join(hwErr, persistErr)
 }
 
 // SetBluetooth enables or disables A2DP Sink speaker mode.
@@ -1015,16 +1055,17 @@ func (c *Controller) PlayTestChime() {
 	c.playback.PlayChime(audio.ChimeStart)
 }
 
-// playStartupGreeting speaks the configured greeting line once, shortly
-// after boot, in a throwaway Gemini session that is closed as soon as
-// the line has been spoken (see onGeminiTurnComplete). It is skipped
-// when the speaker is muted, in Bluetooth mode, or already in a
-// conversation, and it gives up quietly if the session cannot connect.
+// playStartupGreeting runs the boot readiness check once, shortly
+// after boot: it verifies Gemini Live is reachable and then plays
+// the stock boot sound locally (tryStartupSound) — no spoken AI
+// turn is opened. It is skipped when the speaker is muted, in
+// Bluetooth mode, or already in a conversation, and it gives up
+// quietly if the session cannot connect.
 //
 // The speaker has no RTC battery: until NTP syncs, the clock sits in
 // 2019 and every TLS handshake fails ("certificate has expired or is
-// not yet valid"). The greeting therefore waits for a sane clock
-// before connecting, and retries the connect once after a short delay.
+// not yet valid"). The check therefore waits for a sane clock
+// before connecting, and retries a bounded number of times.
 const stockStartupSound = "/etc/activation/custom/res/startup0.ogg"
 
 func (c *Controller) playStartupGreeting() {
@@ -1080,6 +1121,12 @@ func (c *Controller) tryStartupSound() bool {
 	}
 
 	if _, _, err := c.connectSession(); err != nil {
+		if errors.Is(err, errConnectSuperseded) {
+			// Someone took the speaker over (or stopped it) while
+			// the check was dialing; do not retry against them.
+			log.Printf("startup gemini connectivity check superseded, skipping boot sound")
+			return true
+		}
 		log.Printf("startup gemini connectivity check failed: %v", err)
 		return false
 	}
@@ -1092,10 +1139,46 @@ func (c *Controller) tryStartupSound() bool {
 	return true
 }
 
+// errConnectSuperseded reports that a connectSession run was
+// overtaken while dialing — the conversation was stopped/muted, or
+// the new session disconnected before it could be installed — so
+// its session was discarded instead of installed. Callers treat it
+// as a quiet give-up when the user intervened, not as a connect
+// failure worth a banner and a failure prompt.
+var errConnectSuperseded = errors.New("gemini connect superseded")
+
+// sessionCurrent reports whether gen still identifies the current
+// session. Callback handlers check it under c.mu together with the
+// state they mutate; this lock-taking form is for checks that gate
+// work outside the lock (playback flush, transcript append).
+func (c *Controller) sessionCurrent(gen uint64) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return gen == c.sessionGen
+}
+
 // connectSession dials Gemini Live, applying the bounded downgrade
 // retries for recoverable setup rejections. It returns the summed
 // dial/setup timings and attempt count for latency accounting.
+//
+// Runs are single-flighted on connectMu: a concurrent caller waits,
+// then dials its own session and replaces the first, so c.session
+// is only ever written by one connect at a time. Each run claims a
+// fresh sessionGen up front; its callbacks capture that generation
+// and are dropped once it stops being current. Before installing,
+// the generation is re-checked: if closeSession or a disconnect
+// bumped it while dialing, the new session is discarded
+// (errConnectSuperseded) rather than resurrecting a conversation
+// that was already ended.
 func (c *Controller) connectSession() (gemini.ConnectStats, int, error) {
+	c.connectMu.Lock()
+	defer c.connectMu.Unlock()
+
+	c.mu.Lock()
+	c.sessionGen++
+	gen := c.sessionGen
+	c.mu.Unlock()
+
 	cfg := c.cfgMgr.Get()
 	c.mu.Lock()
 	handle := c.freshResumeHandleLocked()
@@ -1149,15 +1232,17 @@ func (c *Controller) connectSession() (gemini.ConnectStats, int, error) {
 			ResumeHandle:  resume,
 			Functions:     c.toolDeclarations(),
 		}, gemini.Callbacks{
-			OnAudio:            c.onGeminiAudio,
-			OnInputTranscript:  c.onGeminiInputTranscript,
-			OnOutputTranscript: c.onGeminiOutputTranscript,
-			OnInterrupted:      c.onGeminiInterrupted,
-			OnTurnComplete:     c.onGeminiTurnComplete,
-			OnSessionHandle:    c.onGeminiSessionHandle,
-			OnGoAway:           c.onGeminiGoAway,
-			OnDisconnect:       c.onGeminiDisconnect,
-			OnToolCall:         c.dispatchToolCall,
+			OnAudio:            func(pcm []byte) { c.onGeminiAudio(gen, pcm) },
+			OnInputTranscript:  func(text string, interim bool) { c.onGeminiInputTranscript(gen, text, interim) },
+			OnOutputTranscript: func(text string) { c.onGeminiOutputTranscript(gen, text) },
+			OnInterrupted:      func() { c.onGeminiInterrupted(gen) },
+			OnTurnComplete:     func(status string) { c.onGeminiTurnComplete(gen, status) },
+			OnSessionHandle:    func(handle string) { c.onGeminiSessionHandle(gen, handle) },
+			OnGoAway:           func(timeLeft string) { c.onGeminiGoAway(gen, timeLeft) },
+			OnDisconnect:       func(err error) { c.onGeminiDisconnect(gen, err) },
+			OnToolCall: func(id, name string, args map[string]any) gemini.ToolResult {
+				return c.dispatchToolCall(gen, id, name, args)
+			},
 		})
 	}
 
@@ -1204,6 +1289,13 @@ func (c *Controller) connectSession() (gemini.ConnectStats, int, error) {
 		if err == nil {
 			break
 		}
+		if !c.sessionCurrent(gen) {
+			// Overtaken while dialing: do not spend downgrade
+			// retries (or mutate resume/voice-fallback state) for
+			// a conversation that no longer wants this session.
+			log.Printf("gemini connect superseded during dial, abandoning retries")
+			return totalStats, attempts, errConnectSuperseded
+		}
 		switch {
 		case handle != "" && gemini.IsSessionConflict(err):
 			log.Printf("gemini session resume conflict (%v), clearing resume handle and reconnecting fresh", err)
@@ -1239,9 +1331,16 @@ func (c *Controller) connectSession() (gemini.ConnectStats, int, error) {
 		totalStats.TCPDuration.Milliseconds(), totalStats.TLSDuration.Milliseconds(),
 		totalStats.TLSResumed, totalStats.SetupDuration.Milliseconds(), attempts)
 	c.mu.Lock()
-	if c.session != nil {
-		c.session.Close()
+	if gen != c.sessionGen {
+		// Stopped/muted (or disconnected) while dialing: discard
+		// the new session instead of installing it over the
+		// state that superseded this connect.
+		c.mu.Unlock()
+		sess.Close()
+		log.Printf("gemini connect superseded before install, discarding new session")
+		return totalStats, attempts, errConnectSuperseded
 	}
+	oldSess := c.session
 	c.session = sess
 	// A successful connect replaces whatever the banner showed:
 	// nothing, or the downgrade notice(s) still in effect.
@@ -1249,6 +1348,11 @@ func (c *Controller) connectSession() (gemini.ConnectStats, int, error) {
 	c.connectedAt = time.Now()
 	c.bumpActivityLocked("connect")
 	c.mu.Unlock()
+	// Close the replaced session outside c.mu: its disconnect
+	// callback needs the lock (and is dropped as stale by gen).
+	if oldSess != nil {
+		oldSess.Close()
+	}
 	return totalStats, attempts, nil
 }
 
@@ -1256,11 +1360,17 @@ func (c *Controller) closeSession() {
 	c.mu.Lock()
 	sess := c.session
 	c.session = nil
-	c.greetingActive = false
+	// Invalidate the closed session's callbacks and any connect
+	// still dialing: late callbacks are dropped by generation,
+	// and the in-flight connect discards its session at install.
+	c.sessionGen++
 	c.wakeAckActive = false
 	c.wakeAckPending = false
 	c.endSessionPending = false
-	c.activeToolCalls = 0
+	// activeToolCalls is deliberately not zeroed here: in-flight
+	// tool calls own their decrement (dispatchToolCall's defer),
+	// and zeroing would let a later session's end-of-turn close
+	// fire while its tool reply is still outstanding.
 	c.micHoldUntil = time.Time{}
 	c.discardPrerollLocked()
 	if tr := c.latencyTrace; tr != nil && (tr.session == nil || tr.session == sess) {
@@ -1428,10 +1538,14 @@ func (c *Controller) onButtonEvent(ev input.EventType) {
 	}
 }
 
-func (c *Controller) onGeminiAudio(pcm24k []byte) {
+func (c *Controller) onGeminiAudio(gen uint64, pcm24k []byte) {
 	now := time.Now()
 	tag := ""
 	c.mu.Lock()
+	if gen != c.sessionGen {
+		c.mu.Unlock()
+		return // late audio from a superseded session: never play it
+	}
 	if tr := c.activeLatencyTraceLocked(); tr != nil {
 		if c.lastLatency.FirstAudioMs < 0 {
 			c.lastLatency.FirstAudioMs = tr.since(now)
@@ -1451,10 +1565,17 @@ func (c *Controller) onGeminiAudio(pcm24k []byte) {
 	c.syncLEDState()
 }
 
-func (c *Controller) onGeminiInputTranscript(text string, interim bool) {
+func (c *Controller) onGeminiInputTranscript(gen uint64, text string, interim bool) {
+	if !c.sessionCurrent(gen) {
+		return
+	}
 	now := time.Now()
 	c.appendTranscript("user", text, interim)
 	c.mu.Lock()
+	if gen != c.sessionGen {
+		c.mu.Unlock()
+		return
+	}
 	if tr := c.activeLatencyTraceLocked(); tr != nil && c.lastLatency.FirstTranscriptMs < 0 {
 		c.lastLatency.FirstTranscriptMs = tr.since(now)
 	}
@@ -1466,16 +1587,28 @@ func (c *Controller) onGeminiInputTranscript(text string, interim bool) {
 	c.syncLEDState()
 }
 
-func (c *Controller) onGeminiOutputTranscript(text string) {
+func (c *Controller) onGeminiOutputTranscript(gen uint64, text string) {
+	if !c.sessionCurrent(gen) {
+		return
+	}
 	c.appendTranscript("model", text, false)
 	c.mu.Lock()
-	c.bumpActivityLocked("transcript-out")
+	if gen == c.sessionGen {
+		c.bumpActivityLocked("transcript-out")
+	}
 	c.mu.Unlock()
 }
 
-func (c *Controller) onGeminiInterrupted() {
+func (c *Controller) onGeminiInterrupted(gen uint64) {
+	if !c.sessionCurrent(gen) {
+		return // must not flush the new session's playback
+	}
 	c.playback.Flush()
 	c.mu.Lock()
+	if gen != c.sessionGen {
+		c.mu.Unlock()
+		return
+	}
 	c.activeModelIdx = -1
 	if c.session != nil && !c.muted {
 		c.state = StateListening
@@ -1486,24 +1619,19 @@ func (c *Controller) onGeminiInterrupted() {
 	c.broadcastStatus()
 }
 
-func (c *Controller) onGeminiTurnComplete(interactionStatus string) {
+func (c *Controller) onGeminiTurnComplete(gen uint64, interactionStatus string) {
 	if interactionStatus == "IN_PROGRESS" {
 		return
 	}
 	c.mu.Lock()
+	if gen != c.sessionGen {
+		c.mu.Unlock()
+		return // a superseded session's turn end must not close the new one
+	}
 	c.activeUserIdx = -1
 	c.activeModelIdx = -1
 	c.lastTurnDoneAt = time.Now()
 	c.bumpActivityLocked("turn")
-	// The startup greeting is a one-shot: once its turn completes, close
-	// the throwaway session and fall back to idle. If the user took over
-	// the session in the meantime (state moved to Listening via a button
-	// press), leave it alone.
-	greetingDone := c.greetingActive && (c.state == StateSpeaking || c.state == StateThinking)
-	if greetingDone {
-		c.greetingActive = false
-		c.micHoldUntil = time.Time{}
-	}
 	// Local wake ack needs no turn-complete handling: it is device
 	// playback, and the mic hold releases by time (micHoldUntil).
 	c.wakeAckActive = false
@@ -1514,11 +1642,6 @@ func (c *Controller) onGeminiTurnComplete(interactionStatus string) {
 	sess := c.session
 	c.mu.Unlock()
 	c.broadcastStatus()
-	if greetingDone {
-		log.Printf("startup greeting finished; waiting for playback to drain before closing")
-		go c.closeAfterPlayback(sess)
-		return
-	}
 	if endPending {
 		// The model called end_conversation this turn ("退下"): its
 		// farewell has been spoken, so wait for playback to drain and
@@ -1529,7 +1652,7 @@ func (c *Controller) onGeminiTurnComplete(interactionStatus string) {
 }
 
 // closeAfterPlayback waits for any queued speaker audio to finish playing
-// before closing the session, so greeting/farewell audio isn't truncated by
+// before closing the session, so farewell audio isn't truncated by
 // StopConversation's playback.Flush().
 func (c *Controller) closeAfterPlayback(sess *gemini.Session) {
 	if sess == nil {
@@ -1572,8 +1695,12 @@ func (c *Controller) resumeHandleTTL() time.Duration {
 	return time.Duration(minutes) * time.Minute
 }
 
-func (c *Controller) onGeminiSessionHandle(handle string) {
+func (c *Controller) onGeminiSessionHandle(gen uint64, handle string) {
 	c.mu.Lock()
+	if gen != c.sessionGen {
+		c.mu.Unlock()
+		return // a superseded session's handle must not replace the current one
+	}
 	c.resumeHandle = handle
 	c.resumeHandleAt = time.Now()
 	c.mu.Unlock()
@@ -1596,7 +1723,10 @@ func (c *Controller) freshResumeHandleLocked() string {
 	return c.resumeHandle
 }
 
-func (c *Controller) onGeminiGoAway(timeLeft string) {
+func (c *Controller) onGeminiGoAway(gen uint64, timeLeft string) {
+	if !c.sessionCurrent(gen) {
+		return
+	}
 	d, err := time.ParseDuration(timeLeft)
 	if err == nil && d > 20*time.Second {
 		log.Printf("gemini GoAway notice: session expires in %s", timeLeft)
@@ -1604,19 +1734,37 @@ func (c *Controller) onGeminiGoAway(timeLeft string) {
 	}
 	log.Printf("gemini GoAway imminent (%s), reconnecting with session resumption...", timeLeft)
 	go func() {
+		// Re-check identity: if a newer session took over since
+		// the notice, this reconnect must not close it.
+		if !c.sessionCurrent(gen) {
+			return
+		}
 		c.closeSession()
 		_, _, _ = c.connectSession()
 		c.broadcastStatus()
 	}()
 }
 
-func (c *Controller) onGeminiDisconnect(err error) {
+func (c *Controller) onGeminiDisconnect(gen uint64, err error) {
+	c.mu.Lock()
+	if gen != c.sessionGen {
+		// Late disconnect from a superseded session: it must not
+		// nil out, error-banner, or auto-reconnect over the new
+		// session that replaced it.
+		c.mu.Unlock()
+		log.Printf("gemini disconnect from superseded session ignored (err=%v)", err)
+		return
+	}
+	// This session is dead either way; invalidate its remaining
+	// late callbacks. When it dies before install (hadSession
+	// false below), the bump is also what makes the in-flight
+	// connect discard the corpse instead of installing it.
+	c.sessionGen++
 	if err != nil {
 		log.Printf("gemini disconnected: %v", err)
 	} else {
 		log.Printf("gemini disconnected cleanly")
 	}
-	c.mu.Lock()
 	hadSession := c.session != nil
 	oldSess := c.session
 	c.session = nil
@@ -1688,12 +1836,20 @@ func (c *Controller) autoReconnect(attempt int) {
 
 	if _, _, err := c.connectSession(); err != nil {
 		c.mu.Lock()
-		if c.state == StateConnecting {
+		stillConnecting := c.state == StateConnecting
+		if stillConnecting {
 			c.state = StateIdle
 			c.setErrorLocked(err)
 		}
 		c.discardPrerollLocked()
 		c.mu.Unlock()
+		if errors.Is(err, errConnectSuperseded) && !stillConnecting {
+			// Stopped/muted while reconnecting: the user's state
+			// stands, no error chime for their own action.
+			c.syncLEDState()
+			c.broadcastStatus()
+			return
+		}
 		c.ledCtrl.TriggerError()
 		if c.cfgMgr.Get().Audio.ChimeEnabled {
 			c.playback.PlayChime(audio.ChimeError)
@@ -2023,12 +2179,23 @@ func (c *Controller) syncMusicPlaybackEnd() {
 	}
 }
 
-func (c *Controller) onMeterTick() {
-	var micRMS float64
+// micRMS is the active frontend's current mic level: the stock
+// tap on the turen frontend, the wake daemon on the mainline
+// frontend. Shared by Snapshot and the meter tick so both report
+// the same level on either frontend.
+func (c *Controller) micRMS() float64 {
+	var rms float64
 	if c.tapClient != nil {
-		micRMS = c.tapClient.Stats().RMS
+		rms = c.tapClient.Stats().RMS
 	}
-	micLvl := normalizeRMS(micRMS)
+	if c.wakeClient != nil {
+		rms = c.wakeClient.Stats().RMS
+	}
+	return rms
+}
+
+func (c *Controller) onMeterTick() {
+	micLvl := normalizeRMS(c.micRMS())
 	spkLvl := c.playback.OutputLevel()
 	playing := c.playback.IsPlaying()
 

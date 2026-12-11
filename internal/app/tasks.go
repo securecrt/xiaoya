@@ -547,16 +547,22 @@ func (c *Controller) toolManageTask(args map[string]any) (string, gemini.ToolRes
 
 	case "snooze":
 		c.mu.Lock()
+		alarming := c.alarming
 		title := c.alarmTitle
 		c.mu.Unlock()
+		if !alarming {
+			return "manage_task · 无响铃", gemini.ToolResult{Response: map[string]any{"message": "当前没有正在响的闹钟，无法贪睡。"}}
+		}
 		if title == "" {
 			title = "贪睡闹钟"
 		}
-		c.StopAlarm()
 		delay := argInt(args, "delay_seconds", 300)
 		if delay < 30 {
 			delay = 300
 		}
+		// Create the replacement alarm before silencing the
+		// current one: if creation fails, the alarm keeps ringing
+		// instead of being dismissed with nothing scheduled.
 		t, err := c.taskMgr.Create(tasks.CreateInput{
 			Title:        title,
 			ActionType:   tasks.ActionRing,
@@ -565,6 +571,7 @@ func (c *Controller) toolManageTask(args map[string]any) (string, gemini.ToolRes
 		if err != nil {
 			return "manage_task · 贪睡失败", gemini.ToolResult{Response: map[string]any{"error": err.Error()}}
 		}
+		c.StopAlarm()
 		return fmt.Sprintf("manage_task · 贪睡 %d 分钟", delay/60), gemini.ToolResult{
 			Response: map[string]any{
 				"task":    t,

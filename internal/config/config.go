@@ -345,8 +345,22 @@ func isHexColor(s string) bool {
 	return true
 }
 
+// cloneConfig deep-copies the reference-typed fields (fallback model
+// slice, resume-TTL pointer) so callers can never mutate the
+// manager's stored config through a returned value, or vice versa.
+func cloneConfig(c Config) Config {
+	if c.Gemini.AgentFallbackModels != nil {
+		c.Gemini.AgentFallbackModels = append([]string(nil), c.Gemini.AgentFallbackModels...)
+	}
+	if c.Gemini.ResumeTTLMinutes != nil {
+		c.Gemini.ResumeTTLMinutes = intPtr(*c.Gemini.ResumeTTLMinutes)
+	}
+	return c
+}
+
 // Masked returns a copy of Config with APIKey redacted for safe UI display.
 func (c Config) Masked() Config {
+	c = cloneConfig(c)
 	if c.Gemini.APIKey != "" {
 		c.Gemini.APIKey = maskSecret(c.Gemini.APIKey)
 	}
@@ -398,21 +412,26 @@ func (m *Manager) Path() string {
 func (m *Manager) Get() Config {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return m.cfg
+	return cloneConfig(m.cfg)
 }
 
 // Update applies a mutation function atomically and persists the result to disk.
 func (m *Manager) Update(fn func(*Config)) (Config, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	next := m.cfg
+	next := cloneConfig(m.cfg)
 	fn(&next)
+	// Detach any slice/pointer the mutation assigned from caller
+	// memory, then normalize (which clamps through the pointer).
+	next = cloneConfig(next)
 	next.normalize()
+	prev := m.cfg
 	m.cfg = next
 	if err := m.saveLocked(); err != nil {
-		return m.cfg, err
+		m.cfg = prev // roll back: memory must not diverge from disk
+		return cloneConfig(prev), err
 	}
-	return m.cfg, nil
+	return cloneConfig(m.cfg), nil
 }
 
 func (m *Manager) saveLocked() error {

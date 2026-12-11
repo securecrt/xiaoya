@@ -2,48 +2,39 @@
 package audio
 
 import (
-	"fmt"
-	"regexp"
 	"strconv"
+	"sync/atomic"
 
 	"xiaoya-ai/internal/executil"
 )
 
 // mixerControl is the amixer control name, set once at startup
-// from config (stock "Master", mainline "AD82584F Master").
-var mixerControl = "Master"
+// from config (stock "Master", mainline "AD82584F Master"). It is
+// atomic because SetMixerControl (startup) and SetMasterVolume
+// (controller/task goroutines) are not serialized with each other.
+var mixerControl atomic.Pointer[string]
+
+const defaultMixerControl = "Master"
 
 // SetMixerControl overrides the amixer control name. Empty keeps
 // the current value.
 func SetMixerControl(name string) {
 	if name != "" {
-		mixerControl = name
+		mixerControl.Store(&name)
 	}
 }
 
-var monoVolRe = regexp.MustCompile(`Mono:\s*(\d+)`)
-
-// GetMasterVolume reads the current hardware Master mixer volume (0..255).
-func GetMasterVolume() (int, error) {
-	out, err := executil.Command("amixer", "-c", "0", "get", mixerControl).Output()
-	if err != nil {
-		return 0, err
+func mixerControlName() string {
+	if p := mixerControl.Load(); p != nil {
+		return *p
 	}
-	m := monoVolRe.FindSubmatch(out)
-	if len(m) < 2 {
-		return 0, fmt.Errorf("unexpected amixer output")
-	}
-	v, err := strconv.Atoi(string(m[1]))
-	if err != nil {
-		return 0, err
-	}
-	return clampInt(v, 0, 255), nil
+	return defaultMixerControl
 }
 
 // SetMasterVolume sets the hardware Master mixer volume clamped to 0..255.
 func SetMasterVolume(vol int) (int, error) {
 	vol = clampInt(vol, 0, 255)
-	if err := executil.Command("amixer", "-c", "0", "set", mixerControl, strconv.Itoa(vol)).Run(); err != nil {
+	if err := executil.Command("amixer", "-c", "0", "set", mixerControlName(), strconv.Itoa(vol)).Run(); err != nil {
 		return vol, err
 	}
 	return vol, nil

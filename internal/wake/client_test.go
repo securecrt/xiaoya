@@ -11,13 +11,7 @@ import (
 )
 
 func frame(typ byte, seq uint32, payload []byte) []byte {
-	hdr := make([]byte, headerLen)
-	binary.LittleEndian.PutUint16(hdr[0:], magic)
-	hdr[2] = version
-	hdr[3] = typ
-	binary.LittleEndian.PutUint16(hdr[4:], uint16(len(payload)))
-	binary.LittleEndian.PutUint32(hdr[8:], seq)
-	return append(hdr, payload...)
+	return encodeFrame(typ, seq, payload)
 }
 
 func TestClientWakeAndAudio(t *testing.T) {
@@ -71,5 +65,38 @@ func TestClientWakeAndAudio(t *testing.T) {
 	}
 	if st := c.Stats(); st.DroppedSeq != 1 || st.Engine != "sherpa-kws" {
 		t.Fatalf("stats %+v", st)
+	}
+}
+
+// encodeFrame is shared with the fake daemon above, so pin the
+// wire layout independently here: magic, version, type, payload
+// length, seq, then payload — all little-endian.
+func TestEncodeFrameLayout(t *testing.T) {
+	got := encodeFrame(msgAudio, 0x01020304, []byte{0xAA, 0xBB})
+	want := []byte{
+		0x41, 0x58, // magic 0x5841 LE
+		1,        // version
+		msgAudio, // type
+		2, 0,     // payload len LE
+		0, 0, // flags
+		0x04, 0x03, 0x02, 0x01, // seq LE
+		0x00, 0x00, 0x00, 0x00, // t_ms
+		0xAA, 0xBB,
+	}
+	if len(got) != len(want) {
+		t.Fatalf("frame len = %d, want %d (% x)", len(got), len(want), got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("frame[%d] = %#x, want %#x (frame % x)", i, got[i], want[i], got)
+		}
+	}
+	// Oversize payload truncates to what the length field can say.
+	big := encodeFrame(msgControl, 0, make([]byte, 0x10000))
+	if len(big) != headerLen+0xFFFF {
+		t.Fatalf("oversize frame len = %d, want %d", len(big), headerLen+0xFFFF)
+	}
+	if n := int(binary.LittleEndian.Uint16(big[4:])); n != 0xFFFF {
+		t.Fatalf("oversize declared len = %d, want %d", n, 0xFFFF)
 	}
 }

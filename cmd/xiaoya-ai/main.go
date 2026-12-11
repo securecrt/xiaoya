@@ -18,9 +18,9 @@ import (
 
 func main() {
 	var (
-		addr     = flag.String("addr", ":8080", "Web admin HTTP listen address")
-		cfgPath  = flag.String("config", config.DefaultConfigPath, "Path to persistent JSON config")
-		noHW     = flag.Bool("no-hw", false, "Disable speaker hardware capture/LED/buttons (desktop dev mode)")
+		addr    = flag.String("addr", ":8080", "Web admin HTTP listen address")
+		cfgPath = flag.String("config", config.DefaultConfigPath, "Path to persistent JSON config")
+		noHW    = flag.Bool("no-hw", false, "Disable speaker hardware capture/LED/buttons (desktop dev mode)")
 	)
 	flag.Parse()
 

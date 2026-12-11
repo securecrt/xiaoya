@@ -3,6 +3,7 @@ package audio
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"math"
 	"os/exec"
@@ -33,11 +34,20 @@ const (
 // queueItem is one queued PCM chunk. tag is empty for ordinary
 // audio; a tagged chunk reports back through OnTaggedWrite once it
 // has actually been written to the sink (latency instrumentation uses
-// this to tell queueing apart from playback start).
+// this to tell queueing apart from playback start). gen is the
+// Flush generation the chunk was queued in; a chunk whose gen no
+// longer matches Playback.gen was flushed before it played and
+// must be dropped, never written to a fresh sink process.
 type queueItem struct {
 	pcm []byte
 	tag string
+	gen uint64
 }
+
+// errStaleChunk marks a chunk invalidated by Flush before the loop
+// wrote it. It is not a sink failure: the loop must not tear down
+// whatever (newer) process is current when it sees one.
+var errStaleChunk = errors.New("audio: chunk flushed before playback")
 
 type Playback struct {
 	// OnTaggedWrite, when set, is called from the playback loop
@@ -54,7 +64,12 @@ type Playback struct {
 	outputLevel float64
 	stopCh      chan struct{}
 	doneCh      chan struct{}
-	once        sync.Once
+	// gen is bumped by every Flush; see queueItem.gen.
+	gen uint64
+	// started/stopped make Start/Stop idempotent and order-safe:
+	// a Playback is single-use (no restart after Stop).
+	started bool
+	stopped bool
 }
 
 func NewPlayback() *Playback {
@@ -66,16 +81,37 @@ func NewPlayback() *Playback {
 	return p
 }
 
+// Start launches the playback loop. It is a no-op when already
+// started or after Stop.
 func (p *Playback) Start() {
+	p.mu.Lock()
+	if p.started || p.stopped {
+		p.mu.Unlock()
+		return
+	}
+	p.started = true
+	p.mu.Unlock()
 	go p.loop()
 }
 
+// Stop shuts the loop down and kills any active sink process. It
+// is safe to call more than once and before Start (a later Start
+// is then a no-op, and Stop does not wait for a loop that will
+// never run). It must not be called from OnTaggedWrite, which runs
+// on the loop goroutine Stop waits for.
 func (p *Playback) Stop() {
-	p.once.Do(func() {
+	p.mu.Lock()
+	already := p.stopped
+	p.stopped = true
+	started := p.started
+	p.mu.Unlock()
+	if !already {
 		close(p.stopCh)
-	})
+	}
 	p.Flush()
-	<-p.doneCh
+	if started {
+		<-p.doneCh
+	}
 }
 
 // WritePCM queues 24kHz S16_LE mono PCM audio for playback.
@@ -97,12 +133,17 @@ func (p *Playback) writePCM(pcm []byte, tag string) {
 	copy(cp, pcm)
 
 	p.mu.Lock()
+	if p.stopped {
+		p.mu.Unlock()
+		return
+	}
 	p.lastWriteAt = time.Now()
 	p.playing = true
 	p.outputLevel = computePCMLevel(cp)
+	gen := p.gen
 	p.mu.Unlock()
 
-	item := queueItem{pcm: cp, tag: tag}
+	item := queueItem{pcm: cp, tag: tag, gen: gen}
 	select {
 	case p.queue <- item:
 	case <-p.stopCh:
@@ -119,7 +160,14 @@ func (p *Playback) writePCM(pcm []byte, tag string) {
 	}
 }
 
-// Flush immediately stops active audio output and empties the queue (for barge-in).
+// Flush immediately stops active audio output and empties the
+// queue (for barge-in). Draining alone is not enough: a chunk the
+// loop already dequeued, or one a racing WritePCM enqueues after
+// the drain, would otherwise be written to a fresh sink process
+// after the kill and resurrect flushed audio. The generation bump
+// (under mu, atomic against ensureProcess's check) invalidates
+// every chunk queued up to now; chunks queued after Flush carry
+// the new generation and play normally.
 func (p *Playback) Flush() {
 	for {
 		select {
@@ -130,6 +178,7 @@ func (p *Playback) Flush() {
 	}
 drained:
 	p.mu.Lock()
+	p.gen++
 	cmd := p.cmd
 	stdin := p.stdin
 	p.cmd = nil
@@ -207,8 +256,10 @@ func (p *Playback) loop() {
 			p.closeProcess()
 			return
 		case item := <-p.queue:
-			if err := p.writeToSink(item.pcm); err != nil {
-				p.closeProcess()
+			if err := p.writeToSink(item); err != nil {
+				if !errors.Is(err, errStaleChunk) {
+					p.closeProcess()
+				}
 			} else if item.tag != "" && p.OnTaggedWrite != nil {
 				p.OnTaggedWrite(item.tag, time.Now())
 			}
@@ -227,9 +278,17 @@ func (p *Playback) loop() {
 	}
 }
 
-func (p *Playback) ensureProcess() (io.WriteCloser, error) {
+func (p *Playback) ensureProcess(gen uint64) (io.WriteCloser, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	// The generation check runs under mu, atomic against Flush's
+	// bump + process teardown: either this runs first and Flush
+	// kills the process handed out here (the write then fails into
+	// a dying pipe), or Flush ran first and the stale chunk never
+	// reaches a sink at all.
+	if gen != p.gen {
+		return nil, errStaleChunk
+	}
 	if p.stdin != nil && p.cmd != nil {
 		return p.stdin, nil
 	}
@@ -255,11 +314,12 @@ func (p *Playback) ensureProcess() (io.WriteCloser, error) {
 	return stdin, nil
 }
 
-func (p *Playback) writeToSink(chunk []byte) error {
-	stdin, err := p.ensureProcess()
+func (p *Playback) writeToSink(item queueItem) error {
+	stdin, err := p.ensureProcess(item.gen)
 	if err != nil {
 		return err
 	}
+	chunk := item.pcm
 	if ResolveSink() == SinkAplay {
 		chunk = upsample2x(chunk)
 	}
@@ -343,6 +403,9 @@ func synthTone(freqHz float64, durationMs int, amp float64) []byte {
 }
 
 func clampInt16(v float64) int16 {
+	if math.IsNaN(v) {
+		return 0
+	}
 	if v > 32767 {
 		return 32767
 	}

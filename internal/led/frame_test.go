@@ -20,9 +20,9 @@ func TestBlinkOn(t *testing.T) {
 
 func TestBuildPixelFrame(t *testing.T) {
 	var ring [numRingLEDs][3]uint8
-	ring[0] = [3]uint8{255, 0, 0}   // red
-	ring[1] = [3]uint8{0, 255, 0}   // green
-	ring[2] = [3]uint8{0, 0, 255}   // blue
+	ring[0] = [3]uint8{255, 0, 0} // red
+	ring[1] = [3]uint8{0, 255, 0} // green
+	ring[2] = [3]uint8{0, 0, 255} // blue
 	ring[3] = [3]uint8{255, 255, 255}
 
 	frame := buildPixelFrame(ring, 255)

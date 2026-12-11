@@ -106,13 +106,16 @@ func (c *Client) fetchOpenMeteo(ctx context.Context, location string) (Report, e
 		"%s/v1/forecast?latitude=%.5f&longitude=%.5f&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max&timezone=auto&forecast_days=3",
 		c.forecastBase, lat, lon,
 	)
+	// Pointer fields distinguish "absent" from a genuine zero
+	// reading: an empty/partial response must fail over to the
+	// next source instead of reporting 0°C and a guessed condition.
 	var raw struct {
-		Current struct {
-			Temp      float64 `json:"temperature_2m"`
-			FeelsLike float64 `json:"apparent_temperature"`
-			Humidity  int     `json:"relative_humidity_2m"`
-			Code      int     `json:"weather_code"`
-			WindSpeed float64 `json:"wind_speed_10m"`
+		Current *struct {
+			Temp      *float64 `json:"temperature_2m"`
+			FeelsLike *float64 `json:"apparent_temperature"`
+			Humidity  *int     `json:"relative_humidity_2m"`
+			Code      *int     `json:"weather_code"`
+			WindSpeed *float64 `json:"wind_speed_10m"`
 		} `json:"current"`
 		Daily struct {
 			Time       []string  `json:"time"`
@@ -125,19 +128,37 @@ func (c *Client) fetchOpenMeteo(ctx context.Context, location string) (Report, e
 	if err := c.getJSON(ctx, endpoint, &raw); err != nil {
 		return Report{}, err
 	}
-
+	if raw.Current == nil || raw.Current.Temp == nil || raw.Current.Code == nil {
+		return Report{}, fmt.Errorf("weather: open-meteo returned no current conditions for %q", label)
+	}
+	derefF := func(v *float64) float64 {
+		if v == nil {
+			return 0
+		}
+		return *v
+	}
+	derefI := func(v *int) int {
+		if v == nil {
+			return 0
+		}
+		return *v
+	}
+	feels := derefF(raw.Current.FeelsLike)
+	if raw.Current.FeelsLike == nil {
+		feels = *raw.Current.Temp
+	}
 	rep := Report{
 		Location:    label,
-		Condition:   wmoDescription(raw.Current.Code),
-		TempC:       int(math.Round(raw.Current.Temp)),
-		TempF:       cToF(raw.Current.Temp),
-		FeelsLikeC:  int(math.Round(raw.Current.FeelsLike)),
-		FeelsLikeF:  cToF(raw.Current.FeelsLike),
-		HumidityPct: raw.Current.Humidity,
-		WindKmh:     int(math.Round(raw.Current.WindSpeed)),
+		Condition:   wmoDescription(*raw.Current.Code),
+		TempC:       int(math.Round(*raw.Current.Temp)),
+		TempF:       cToF(*raw.Current.Temp),
+		FeelsLikeC:  int(math.Round(feels)),
+		FeelsLikeF:  cToF(feels),
+		HumidityPct: derefI(raw.Current.Humidity),
+		WindKmh:     int(math.Round(derefF(raw.Current.WindSpeed))),
 	}
 	for i := 0; i < len(raw.Daily.Time); i++ {
-		df := DayForecast{Date: raw.Daily.Time[i]}
+		df := DayForecast{Date: raw.Daily.Time[i], Condition: "未知"}
 		if i < len(raw.Daily.Code) {
 			df.Condition = wmoDescription(raw.Daily.Code[i])
 		}
@@ -199,7 +220,7 @@ func (c *Client) fetchWttr(ctx context.Context, location string) (Report, error)
 	if err := c.getJSON(ctx, endpoint, &raw); err != nil {
 		return Report{}, err
 	}
-	if len(raw.Current) == 0 {
+	if len(raw.Current) == 0 || strings.TrimSpace(raw.Current[0].TempC) == "" {
 		return Report{}, fmt.Errorf("weather: wttr.in returned no current conditions for %q", query)
 	}
 	atoi := func(s string) int {
@@ -426,6 +447,6 @@ func wmoDescription(code int) string {
 	case 96, 99:
 		return "雷暴伴冰雹"
 	default:
-		return "多云"
+		return "未知"
 	}
 }

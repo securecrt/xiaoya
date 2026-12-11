@@ -324,8 +324,16 @@ func (c *Controller) actionDeclarations() []gemini.FunctionDeclaration {
 }
 
 // dispatchToolCall is the gemini client's OnToolCall callback.
-func (c *Controller) dispatchToolCall(id, name string, args map[string]any) gemini.ToolResult {
+// gen identifies the session the call arrived on: a call from a
+// superseded session is answered with an error and never executed
+// against the new session's state.
+func (c *Controller) dispatchToolCall(gen uint64, id, name string, args map[string]any) gemini.ToolResult {
 	c.mu.Lock()
+	if gen != c.sessionGen {
+		c.mu.Unlock()
+		log.Printf("tool call from superseded session ignored: %s args=%v", name, args)
+		return gemini.ToolResult{Response: map[string]any{"error": "session superseded"}}
+	}
 	c.activeToolCalls++
 	c.mu.Unlock()
 	defer func() {
@@ -551,24 +559,27 @@ func matchBuiltinPersona(query string) (config.Preset, bool) {
 			return p, true
 		}
 	}
-	keywordMap := map[string]string{
-		"小雅": "xiaoya",
-		"晓雅": "xiaoya",
-		"管家": "xiaoya",
-		"默认": "xiaoya",
-		"百科": "teacher",
-		"老师": "teacher",
-		"幽默": "comedian",
-		"搭子": "comedian",
-		"英语": "english",
-		"外教": "english",
-		"故事": "storyteller",
-		"姐姐": "storyteller",
+	// Ordered keyword rules: the first keyword contained in the
+	// query wins. A map would make a query hitting several
+	// keywords (e.g. "幽默老师") resolve nondeterministically.
+	keywordRules := []struct{ keyword, presetID string }{
+		{"小雅", "xiaoya"},
+		{"晓雅", "xiaoya"},
+		{"管家", "xiaoya"},
+		{"默认", "xiaoya"},
+		{"百科", "teacher"},
+		{"老师", "teacher"},
+		{"幽默", "comedian"},
+		{"搭子", "comedian"},
+		{"英语", "english"},
+		{"外教", "english"},
+		{"故事", "storyteller"},
+		{"姐姐", "storyteller"},
 	}
-	for kw, id := range keywordMap {
-		if strings.Contains(q, kw) {
+	for _, rule := range keywordRules {
+		if strings.Contains(q, rule.keyword) {
 			for _, p := range presets {
-				if p.ID == id {
+				if p.ID == rule.presetID {
 					return p, true
 				}
 			}

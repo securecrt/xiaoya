@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"xiaoya-ai/internal/app"
 	"xiaoya-ai/internal/catalog"
@@ -24,6 +25,10 @@ type Server struct {
 	cfgMgr  *config.Manager
 	catalog *catalog.Store
 	mux     *http.ServeMux
+	// configMu serializes config saves end to end (read old, update,
+	// apply) so concurrent saves cannot pair one request's oldCfg
+	// with another's newCfg in ApplyConfig.
+	configMu sync.Mutex
 }
 
 func NewServer(ctrl *app.Controller, cfgMgr *config.Manager) *Server {
@@ -132,6 +137,8 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
 	var incoming config.Config
 	if err := json.NewDecoder(r.Body).Decode(&incoming); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
@@ -307,15 +314,19 @@ func (s *Server) handleVolume(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	vol, err := s.ctrl.SetVolume(req.Volume, true)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
 	volMin, volMax := s.ctrl.VolumeRange()
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"ok": true, "volume": vol,
 		"volume_min": volMin, "volume_max": volMax,
-	})
+	}
+	if err != nil {
+		// SetVolume still applied (and persisted) the clamped
+		// value; a hardware/persist leg failure is reported as a
+		// warning alongside the applied volume, not as a failed
+		// request the UI would roll back.
+		resp["warning"] = err.Error()
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleBluetooth(w http.ResponseWriter, r *http.Request) {

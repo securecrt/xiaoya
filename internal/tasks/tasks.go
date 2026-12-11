@@ -7,7 +7,9 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -84,7 +86,9 @@ func NewManager(path string, onTrigger func(Task) error, onChange func()) *Manag
 		stopCh:    make(chan struct{}),
 		doneCh:    make(chan struct{}),
 	}
-	_ = m.load()
+	if err := m.load(); err != nil && !errors.Is(err, os.ErrNotExist) {
+		log.Printf("tasks: load %s: %v (starting with no tasks)", path, err)
+	}
 	return m
 }
 
@@ -198,8 +202,12 @@ func (m *Manager) Create(in CreateInput) (Task, error) {
 	}
 
 	m.mu.Lock()
+	prev := append([]Task(nil), m.tasks...)
 	m.tasks = append(m.tasks, t)
 	err := m.saveLocked()
+	if err != nil {
+		m.tasks = prev // roll back: memory must not diverge from disk
+	}
 	m.mu.Unlock()
 	if err != nil {
 		return Task{}, err
@@ -218,6 +226,7 @@ func (m *Manager) Delete(idOrQuery string) (int, error) {
 	ql := strings.ToLower(q)
 
 	m.mu.Lock()
+	prev := append([]Task(nil), m.tasks...)
 	var kept []Task
 	removed := 0
 	if ql == "all" {
@@ -237,11 +246,18 @@ func (m *Manager) Delete(idOrQuery string) (int, error) {
 	if removed > 0 {
 		err = m.saveLocked()
 	}
+	if err != nil {
+		m.tasks = prev
+		removed = 0
+	}
 	m.mu.Unlock()
+	if err != nil {
+		return 0, err
+	}
 	if removed > 0 {
 		m.notifyChange()
 	}
-	return removed, err
+	return removed, nil
 }
 
 func (m *Manager) SetEnabled(id string, enabled bool) (Task, error) {
@@ -258,6 +274,7 @@ func (m *Manager) SetEnabled(id string, enabled bool) (Task, error) {
 		m.mu.Unlock()
 		return Task{}, fmt.Errorf("tasks: task %q not found", id)
 	}
+	prev := m.tasks[idx]
 	m.tasks[idx].Enabled = enabled
 	if enabled && !m.tasks[idx].FireAt.After(now) {
 		if m.tasks[idx].Repeat != "" && m.tasks[idx].TimeOfDay != "" {
@@ -268,11 +285,15 @@ func (m *Manager) SetEnabled(id string, enabled bool) (Task, error) {
 	}
 	t := m.tasks[idx]
 	err := m.saveLocked()
-	m.mu.Unlock()
-	if err == nil {
-		m.notifyChange()
+	if err != nil {
+		m.tasks[idx] = prev
 	}
-	return t, err
+	m.mu.Unlock()
+	if err != nil {
+		return Task{}, err
+	}
+	m.notifyChange()
+	return t, nil
 }
 
 func (m *Manager) RunNow(id string) error {
@@ -351,6 +372,14 @@ func (m *Manager) tick() {
 		if !t.Enabled || t.FireAt.After(now) {
 			continue
 		}
+		// Claim the running slot before any bookkeeping: a task
+		// already executing (e.g. via RunNow) must not be counted,
+		// disabled or rescheduled for a run that never happens.
+		// It stays due and fires on a later tick once free.
+		if m.running[t.ID] {
+			continue
+		}
+		m.running[t.ID] = true
 		due = append(due, *t)
 		t.LastRunAt = now
 		t.RunCount++
@@ -367,26 +396,19 @@ func (m *Manager) tick() {
 		changed = true
 	}
 	if changed {
-		_ = m.saveLocked()
+		if err := m.saveLocked(); err != nil {
+			log.Printf("tasks: save after tick: %v", err)
+		}
 	}
 	m.mu.Unlock()
 
 	if changed {
 		m.notifyChange()
 	}
-	startedAny := false
 	for _, t := range due {
-		m.mu.Lock()
-		if m.running[t.ID] {
-			m.mu.Unlock()
-			continue
-		}
-		m.running[t.ID] = true
-		startedAny = true
-		m.mu.Unlock()
 		go m.execute(t)
 	}
-	if startedAny {
+	if len(due) > 0 {
 		m.notifyChange()
 	}
 }
@@ -414,7 +436,9 @@ func (m *Manager) execute(t Task) {
 			break
 		}
 	}
-	_ = m.saveLocked()
+	if err := m.saveLocked(); err != nil {
+		log.Printf("tasks: save after execute %s: %v", t.ID, err)
+	}
 	m.mu.Unlock()
 	m.notifyChange()
 }
@@ -435,6 +459,14 @@ func (m *Manager) load() error {
 	}
 	var list []Task
 	if err := json.Unmarshal(data, &list); err != nil {
+		// Preserve the corrupt file for inspection instead of
+		// letting the next save silently overwrite it.
+		backup := m.path + ".corrupt-" + time.Now().Format("20060102-150405")
+		if rerr := os.Rename(m.path, backup); rerr != nil {
+			log.Printf("tasks: %s is corrupt (%v) and backup to %s failed: %v", m.path, err, backup, rerr)
+		} else {
+			log.Printf("tasks: %s is corrupt (%v); backed up to %s", m.path, err, backup)
+		}
 		return err
 	}
 	m.mu.Lock()

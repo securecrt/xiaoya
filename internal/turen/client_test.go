@@ -2,7 +2,10 @@ package turen
 
 import (
 	"encoding/binary"
+	"io"
+	"net"
 	"testing"
+	"time"
 )
 
 func frameWithType(raw int32) []byte {
@@ -31,5 +34,58 @@ func TestEventType(t *testing.T) {
 	}
 	if got := EventType([]byte{1, 2, 3}); got != -1 {
 		t.Errorf("EventType(short) = %d, want -1", got)
+	}
+}
+
+// timeoutError is a net.Error reporting a read timeout, as a
+// deadline-expired conn.Read returns.
+type timeoutError struct{}
+
+func (timeoutError) Error() string   { return "i/o timeout" }
+func (timeoutError) Timeout() bool   { return true }
+func (timeoutError) Temporary() bool { return true }
+
+// scriptConn replays scripted Read results: each step is either
+// bytes to return or an error.
+type scriptConn struct {
+	net.Conn
+	steps []any
+}
+
+func (c *scriptConn) Read(b []byte) (int, error) {
+	if len(c.steps) == 0 {
+		return 0, io.EOF
+	}
+	step := c.steps[0]
+	c.steps = c.steps[1:]
+	switch v := step.(type) {
+	case []byte:
+		return copy(b, v), nil
+	case error:
+		return 0, v
+	}
+	return 0, io.EOF
+}
+
+func (c *scriptConn) SetReadDeadline(time.Time) error { return nil }
+
+// A partial read followed by a deadline timeout must resume at the
+// offset, not restart at buf[0]: restarting consumes the frame's
+// tail as its head and misaligns every following frame.
+func TestReadFullResumesAfterTimeout(t *testing.T) {
+	conn := &scriptConn{steps: []any{
+		[]byte("ab"),
+		timeoutError{},
+		[]byte("c"),
+		timeoutError{},
+		[]byte("def"),
+	}}
+	buf := make([]byte, 6)
+	stop := make(chan struct{})
+	if err := readFull(conn, buf, stop); err != nil {
+		t.Fatalf("readFull: %v", err)
+	}
+	if string(buf) != "abcdef" {
+		t.Fatalf("buf = %q, want %q", buf, "abcdef")
 	}
 }

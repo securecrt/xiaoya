@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -53,8 +54,19 @@ func NewClient(proxyURL string) (*Client, error) {
 func (c *Client) Fetch(ctx context.Context, from, to string) (Rate, error) {
 	from = strings.ToUpper(strings.TrimSpace(from))
 	to = strings.ToUpper(strings.TrimSpace(to))
-	if len(from) != 3 || len(to) != 3 {
-		return Rate{}, fmt.Errorf("forex: currency codes must be 3 letters, got %q -> %q", from, to)
+	validCode := func(code string) bool {
+		if len(code) != 3 {
+			return false
+		}
+		for i := 0; i < len(code); i++ {
+			if code[i] < 'A' || code[i] > 'Z' {
+				return false
+			}
+		}
+		return true
+	}
+	if !validCode(from) || !validCode(to) {
+		return Rate{}, fmt.Errorf("forex: currency codes must be 3 letters A-Z, got %q -> %q", from, to)
 	}
 	if from == to {
 		return Rate{From: from, To: to, Rate: 1, Source: "—"}, nil
@@ -71,7 +83,7 @@ func (c *Client) Fetch(ctx context.Context, from, to string) (Rate, error) {
 }
 
 func (c *Client) fetchFrankfurter(ctx context.Context, from, to string) (Rate, error) {
-	endpoint := fmt.Sprintf("%s/v1/latest?from=%s&to=%s", strings.TrimRight(c.frankfurterBase, "/"), from, to)
+	endpoint := fmt.Sprintf("%s/v1/latest?from=%s&to=%s", strings.TrimRight(c.frankfurterBase, "/"), url.QueryEscape(from), url.QueryEscape(to))
 	var raw struct {
 		Date  string             `json:"date"`
 		Rates map[string]float64 `json:"rates"`
@@ -87,7 +99,7 @@ func (c *Client) fetchFrankfurter(ctx context.Context, from, to string) (Rate, e
 }
 
 func (c *Client) fetchErAPI(ctx context.Context, from, to string) (Rate, error) {
-	endpoint := fmt.Sprintf("%s/v6/latest/%s", strings.TrimRight(c.erAPIBase, "/"), from)
+	endpoint := fmt.Sprintf("%s/v6/latest/%s", strings.TrimRight(c.erAPIBase, "/"), url.PathEscape(from))
 	var raw struct {
 		Result  string             `json:"result"`
 		Rates   map[string]float64 `json:"rates"`

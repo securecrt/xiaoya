@@ -286,12 +286,3 @@ func BuildTextMessage(text string) RealtimeInputMessage {
 		},
 	}
 }
-
-// BuildAudioEndMessage creates a realtimeInput audioStreamEnd signal.
-func BuildAudioEndMessage() RealtimeInputMessage {
-	return RealtimeInputMessage{
-		RealtimeInput: RealtimeInput{
-			AudioStreamEnd: true,
-		},
-	}
-}

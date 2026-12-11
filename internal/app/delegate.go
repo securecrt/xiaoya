@@ -186,6 +186,15 @@ func (c *Controller) decideAndExecute(ctx context.Context, userText, searchFallb
 		if len(calls) == 0 && dec.ToolName != "" {
 			calls = []decider.ToolCall{{Name: dec.ToolName, Args: dec.Args}}
 		}
+		if len(calls) == 0 {
+			// A "tool" decision naming no tool executed nothing;
+			// report it instead of returning an empty SILENT
+			// success the model would relay as done.
+			log.Printf("delegate: decider returned tool decision with no tool calls")
+			return "delegate_to_agent · 后台未给出工具", gemini.ToolResult{Response: map[string]any{
+				"error": "后台未能执行这个需求，请向用户致歉。",
+			}}
+		}
 		actionMap := make(map[string]toolDef)
 		for _, d := range c.actionTools() {
 			actionMap[d.decl.Name] = d

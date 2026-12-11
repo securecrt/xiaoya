@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -75,7 +76,7 @@ func (c *Client) Fetch(ctx context.Context, symbol string) (Quote, error) {
 }
 
 func (c *Client) fetchYahoo(ctx context.Context, sym string) (Quote, error) {
-	endpoint := fmt.Sprintf("%s/v8/finance/chart/%s?interval=1d&range=1d", strings.TrimRight(c.yahooBase, "/"), sym)
+	endpoint := fmt.Sprintf("%s/v8/finance/chart/%s?interval=1d&range=1d", strings.TrimRight(c.yahooBase, "/"), url.PathEscape(sym))
 	var raw struct {
 		Chart struct {
 			Result []struct {
@@ -144,7 +145,7 @@ func (c *Client) fetchYahoo(ctx context.Context, sym string) (Quote, error) {
 }
 
 func (c *Client) fetchNasdaq(ctx context.Context, sym string) (Quote, error) {
-	endpoint := fmt.Sprintf("%s/api/quote/%s/info?assetclass=stocks", strings.TrimRight(c.nasdaqBase, "/"), sym)
+	endpoint := fmt.Sprintf("%s/api/quote/%s/info?assetclass=stocks", strings.TrimRight(c.nasdaqBase, "/"), url.PathEscape(sym))
 	var raw struct {
 		Data *struct {
 			Symbol      string `json:"symbol"`

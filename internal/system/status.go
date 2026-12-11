@@ -13,17 +13,17 @@ import (
 )
 
 type Status struct {
-	MemTotalMB   int     `json:"mem_total_mb"`
-	MemUsedMB    int     `json:"mem_used_mb"`
-	MemAvailMB   int     `json:"mem_avail_mb"`
-	DiskTotalMB  int     `json:"disk_total_mb"`
-	DiskFreeMB   int     `json:"disk_free_mb"`
-	UptimeSec    int64   `json:"uptime_sec"`
-	LoadAvg      string  `json:"load_avg"`
-	WifiSSID     string  `json:"wifi_ssid"`
-	WifiIP       string  `json:"wifi_ip"`
-	WifiMAC      string  `json:"wifi_mac"`
-	WifiSignalDB int     `json:"wifi_signal_dbm"`
+	MemTotalMB   int    `json:"mem_total_mb"`
+	MemUsedMB    int    `json:"mem_used_mb"`
+	MemAvailMB   int    `json:"mem_avail_mb"`
+	DiskTotalMB  int    `json:"disk_total_mb"`
+	DiskFreeMB   int    `json:"disk_free_mb"`
+	UptimeSec    int64  `json:"uptime_sec"`
+	LoadAvg      string `json:"load_avg"`
+	WifiSSID     string `json:"wifi_ssid"`
+	WifiIP       string `json:"wifi_ip"`
+	WifiMAC      string `json:"wifi_mac"`
+	WifiSignalDB int    `json:"wifi_signal_dbm"`
 }
 
 // Collect gathers current system telemetry.

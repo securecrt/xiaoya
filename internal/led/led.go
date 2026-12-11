@@ -61,9 +61,14 @@ const (
 )
 
 type Controller struct {
-	mu        sync.Mutex
-	sysfsDir  string
-	available bool
+	// lifecycleMu serializes Start/Stop so neither can be entered
+	// twice concurrently (double loop, double close of stopCh).
+	lifecycleMu sync.Mutex
+	started     bool
+	stopped     bool
+	mu          sync.Mutex
+	sysfsDir    string
+	available   bool
 	// ringNodes is the mainline backend: 36 single-channel
 	// brightness nodes ring:pos<N>:ch<M> (no rgb_global/pixel).
 	// Colour order per position is not yet verified on mainline,
@@ -73,7 +78,6 @@ type Controller struct {
 	ringCache  map[string]uint8
 	cfg        config.LEDConfig
 	state      State
-	audioLevel float64
 	musicBands [6]float64
 	musicHue   float64
 	volLevel   int
@@ -159,20 +163,31 @@ func scaleChannel(v, global uint8) uint8 {
 	return uint8((int(v)*int(global) + 127) / 255)
 }
 
-// Start begins the 20 FPS LED animation loop.
+// Start begins the 20 FPS LED animation loop. Repeated calls (and
+// calls after Stop, whose channels are closed) are no-ops.
 func (c *Controller) Start() {
+	c.lifecycleMu.Lock()
+	defer c.lifecycleMu.Unlock()
+	if c.started || c.stopped {
+		return
+	}
+	c.started = true
 	go c.loop()
 }
 
-// Stop stops the animation loop and turns off all LEDs.
+// Stop stops the animation loop and turns off all LEDs. It is safe
+// to call repeatedly and before Start.
 func (c *Controller) Stop() {
-	select {
-	case <-c.stopCh:
+	c.lifecycleMu.Lock()
+	defer c.lifecycleMu.Unlock()
+	if c.stopped {
 		return
-	default:
-		close(c.stopCh)
 	}
-	<-c.doneCh
+	c.stopped = true
+	if c.started {
+		close(c.stopCh)
+		<-c.doneCh
+	}
 	c.TurnOff()
 }
 
@@ -188,16 +203,10 @@ func (c *Controller) SetState(st State) {
 	c.mu.Unlock()
 }
 
-func (c *Controller) SetAudioLevel(level float64) {
-	if level < 0 {
-		level = 0
-	} else if level > 1 {
-		level = 1
-	}
-	c.mu.Lock()
-	c.audioLevel = level
-	c.mu.Unlock()
-}
+// SetAudioLevel is retained for callers that report playback/mic
+// levels; the fixed signal scheme renders steady state colours and
+// does not use the level, so it is intentionally a no-op.
+func (c *Controller) SetAudioLevel(level float64) {}
 
 // SetMusicSpectrum feeds real-time 6-band frequency amplitudes (0..1, bass to
 // treble) into the LED ring equalizer while StateMusic is active.
@@ -464,20 +473,24 @@ func (c *Controller) applyFrameLocked(ring [numRingLEDs][3]uint8, global uint8, 
 	// The pixel frame path is authoritative for the ring. Pin the legacy
 	// global brightness node at 255 once, so nothing downstream scales
 	// the frame a second time; all dimming happens in buildPixelFrame.
-	if !c.globalInit {
-		c.writeValue("rgb_global", 255)
+	// Caches are only updated after a successful write, so a
+	// transient sysfs failure is retried next frame instead of
+	// being remembered as already-displayed.
+	if !c.globalInit && c.writeValue("rgb_global", 255) == nil {
 		c.globalInit = true
 	}
 	frame := buildPixelFrame(ring, global)
 	if !c.frameInit || c.lastFrame != frame {
-		c.writePixelFrame(frame)
-		c.lastFrame = frame
-		c.frameInit = true
+		if c.writePixelFrame(frame) == nil {
+			c.lastFrame = frame
+			c.frameInit = true
+		}
 	}
 	for name, val := range status {
 		if prev, ok := c.lastStatus[name]; !c.cacheInit || !ok || prev != val {
-			c.writeValue(name, val)
-			c.lastStatus[name] = val
+			if c.writeValue(name, val) == nil {
+				c.lastStatus[name] = val
+			}
 		}
 	}
 	c.cacheInit = true
@@ -486,14 +499,14 @@ func (c *Controller) applyFrameLocked(ring [numRingLEDs][3]uint8, global uint8, 
 // writePixelFrame sends one whole frame to the ring in a single write.
 // The frame is what the driver's led_task then displays (and holds)
 // until the next frame arrives.
-func (c *Controller) writePixelFrame(frame [numRingLEDs * 3]byte) {
+func (c *Controller) writePixelFrame(frame [numRingLEDs * 3]byte) error {
 	p := filepath.Join(c.sysfsDir, "rgb_global", "pixel")
-	_ = os.WriteFile(p, frame[:], 0o644)
+	return os.WriteFile(p, frame[:], 0o644)
 }
 
-func (c *Controller) writeValue(ledName string, val uint8) {
+func (c *Controller) writeValue(ledName string, val uint8) error {
 	p := filepath.Join(c.sysfsDir, ledName, "brightness")
-	_ = os.WriteFile(p, []byte(strconv.Itoa(int(val))+"\n"), 0o644)
+	return os.WriteFile(p, []byte(strconv.Itoa(int(val))+"\n"), 0o644)
 }
 
 func isNightWindow(now time.Time, enabled bool, startStr, endStr string) bool {
@@ -537,19 +550,6 @@ func parseHexColor(s string, dr, dg, db uint8) (uint8, uint8, uint8) {
 		return dr, dg, db
 	}
 	return uint8(r), uint8(g), uint8(b)
-}
-
-func scaleRGB(r, g, b uint8, factor float64) [3]uint8 {
-	if factor < 0 {
-		factor = 0
-	} else if factor > 1 {
-		factor = 1
-	}
-	return [3]uint8{
-		uint8(math.Round(float64(r) * factor)),
-		uint8(math.Round(float64(g) * factor)),
-		uint8(math.Round(float64(b) * factor)),
-	}
 }
 
 func hsvToRGB(h, s, v float64) (uint8, uint8, uint8) {
@@ -634,7 +634,8 @@ func (c *Controller) applyRingLocked(ring [numRingLEDs][3]uint8, global uint8) {
 		if prev, ok := c.ringCache[n.name]; ok && prev == v {
 			continue
 		}
-		c.writeValue(n.name, v)
-		c.ringCache[n.name] = v
+		if c.writeValue(n.name, v) == nil {
+			c.ringCache[n.name] = v
+		}
 	}
 }

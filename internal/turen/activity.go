@@ -81,7 +81,10 @@ type ActivityGate struct {
 // caller should feed frames in every session state and apply its
 // own routing gates to the reported activity.
 func (g *ActivityGate) Observe(rms float64) bool {
-	if math.IsNaN(rms) || rms < 0 {
+	// NaN/±Inf must not reach the floor estimator: one Inf frame
+	// would pin floor at +Inf (then NaN) and blind the gate for
+	// good.
+	if math.IsNaN(rms) || math.IsInf(rms, 0) || rms < 0 {
 		return false
 	}
 	if !g.started {

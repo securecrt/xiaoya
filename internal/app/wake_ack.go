@@ -69,10 +69,16 @@ func decodeWAVToPlaybackPCM(raw []byte) ([]byte, time.Duration, error) {
 	var data []byte
 	for off := 12; off+8 <= len(raw); {
 		id := string(raw[off : off+4])
-		size := int(binary.LittleEndian.Uint32(raw[off+4 : off+8]))
 		body := off + 8
-		if body+size > len(raw) {
-			size = len(raw) - body
+		// Compare the declared size in uint64 before converting:
+		// on 32-bit int a size above 2 GiB would wrap negative
+		// and slip past the clamp into a panicking slice. A
+		// chunk claiming more than the file holds is clamped to
+		// what is actually there.
+		declared := binary.LittleEndian.Uint32(raw[off+4 : off+8])
+		size := len(raw) - body
+		if uint64(declared) < uint64(size) {
+			size = int(declared)
 		}
 		switch id {
 		case "fmt ":

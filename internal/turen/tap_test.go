@@ -21,6 +21,9 @@ func TestConvertSample(t *testing.T) {
 		{25.0, 32767},   // shout peak: 24000+(150000-24000)*0.1 = 36600, clamped
 		{1000.0, 32767}, // absurd input still clamps
 		{-1000.0, -32768},
+		{float32(math.NaN()), 0},        // NaN wire sample is silence
+		{float32(math.Inf(1)), 32767},   // +Inf clamps full-scale
+		{float32(math.Inf(-1)), -32768}, // -Inf clamps full-scale
 	}
 	for _, tc := range cases {
 		if got := ConvertSample(tc.in); got != tc.want {

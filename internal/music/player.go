@@ -3,9 +3,11 @@ package music
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"log"
 	"math"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -21,6 +23,11 @@ import (
 // Keeping this separate from audio.Playback (24kHz mono Gemini TTS) lets music
 // and voice playback stay completely decoupled.
 type StreamPlayer struct {
+	// lifecycleMu serializes whole Start/Stop transitions (including
+	// waiting for the previous stream goroutine to exit) so concurrent
+	// callers cannot interleave cancel/wait/replace steps and leak a
+	// stream or resurrect a stopped one. mu only guards the fields.
+	lifecycleMu   sync.Mutex
 	mu            sync.Mutex
 	active        bool
 	startedAt     time.Time
@@ -52,6 +59,8 @@ func (p *StreamPlayer) Start(baseURL string) {
 	if u == "" || !p.hardware {
 		return
 	}
+	p.lifecycleMu.Lock()
+	defer p.lifecycleMu.Unlock()
 	p.mu.Lock()
 	if p.active && p.baseURL == u {
 		p.mu.Unlock()
@@ -90,6 +99,8 @@ func (p *StreamPlayer) Start(baseURL string) {
 
 // Stop terminates the HTTP stream and kills the sink immediately.
 func (p *StreamPlayer) Stop() {
+	p.lifecycleMu.Lock()
+	defer p.lifecycleMu.Unlock()
 	p.mu.Lock()
 	wasActive := p.active
 	cancel := p.cancel
@@ -130,7 +141,14 @@ func (p *StreamPlayer) StartedAt() time.Time {
 func (p *StreamPlayer) run(ctx context.Context, baseURL string, done chan struct{}) {
 	defer close(done)
 	streamURL := baseURL + "/stream.pcm"
-	client := &http.Client{}
+	// No http.Client.Timeout: the PCM stream is indefinite. Bound the
+	// connect and response-header phases instead; streamOnce bounds
+	// stalls between body reads.
+	client := &http.Client{Transport: &http.Transport{
+		DialContext:           (&net.Dialer{Timeout: 10 * time.Second}).DialContext,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 10 * time.Second,
+	}}
 
 	for {
 		if ctx.Err() != nil {
@@ -147,8 +165,15 @@ func (p *StreamPlayer) run(ctx context.Context, baseURL string, done chan struct
 	}
 }
 
+// streamReadTimeout bounds a stall between PCM chunks: a healthy
+// stream delivers continuously (silence included), so no data for
+// this long means the connection is wedged and run should reconnect.
+const streamReadTimeout = 15 * time.Second
+
 func (p *StreamPlayer) streamOnce(ctx context.Context, client *http.Client, streamURL string) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, streamURL, nil)
+	reqCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, streamURL, nil)
 	if err != nil {
 		return err
 	}
@@ -157,6 +182,10 @@ func (p *StreamPlayer) streamOnce(ctx context.Context, client *http.Client, stre
 		return err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
+		return fmt.Errorf("music stream: HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(snippet)))
+	}
 
 	cmd := audio.SinkCommand(ctx, audio.SinkSpec{Rate: 48000, Channels: 2, LatencyMs: 120})
 	stdin, err := cmd.StdinPipe()
@@ -168,32 +197,77 @@ func (p *StreamPlayer) streamOnce(ctx context.Context, client *http.Client, stre
 		return err
 	}
 
-	buf := make([]byte, 8192)
+	// Read on a goroutine so a stalled body can time out instead of
+	// blocking forever; cancelling reqCtx unblocks the pending Read.
+	type readResult struct {
+		data []byte
+		err  error
+	}
+	reads := make(chan readResult, 1)
+	go func() {
+		buf := make([]byte, 8192)
+		for {
+			n, rerr := resp.Body.Read(buf)
+			var chunk []byte
+			if n > 0 {
+				chunk = append(chunk, buf[:n]...)
+			}
+			select {
+			case reads <- readResult{data: chunk, err: rerr}:
+			case <-reqCtx.Done():
+				return
+			}
+			if rerr != nil {
+				return
+			}
+		}
+	}()
+
 	var analyzer spectrumAnalyzer
 	var copyErr error
+	stall := time.NewTimer(streamReadTimeout)
+loop:
 	for {
-		n, rerr := resp.Body.Read(buf)
-		if n > 0 {
-			if _, werr := stdin.Write(buf[:n]); werr != nil {
-				copyErr = werr
-				break
-			}
-			p.mu.Lock()
-			specCb := p.onSpectrum
-			p.mu.Unlock()
-			if specCb != nil {
-				specCb(analyzer.analyzePCM48kStereo(buf[:n]))
+		if !stall.Stop() {
+			select {
+			case <-stall.C:
+			default:
 			}
 		}
-		if rerr != nil {
-			if rerr != io.EOF {
-				copyErr = rerr
+		stall.Reset(streamReadTimeout)
+		select {
+		case <-ctx.Done():
+			break loop
+		case <-stall.C:
+			copyErr = fmt.Errorf("music stream: no data for %s", streamReadTimeout)
+			break loop
+		case r := <-reads:
+			if len(r.data) > 0 {
+				if _, werr := stdin.Write(r.data); werr != nil {
+					copyErr = werr
+					break loop
+				}
+				p.mu.Lock()
+				specCb := p.onSpectrum
+				p.mu.Unlock()
+				if specCb != nil {
+					specCb(analyzer.analyzePCM48kStereo(r.data))
+				}
 			}
-			break
+			if r.err != nil {
+				if r.err != io.EOF {
+					copyErr = r.err
+				}
+				break loop
+			}
 		}
 	}
+	stall.Stop()
+	cancel() // unblock the reader goroutine
 	_ = stdin.Close()
-	_ = cmd.Wait()
+	if waitErr := cmd.Wait(); copyErr == nil && ctx.Err() == nil && waitErr != nil {
+		copyErr = fmt.Errorf("music sink: %w", waitErr)
+	}
 	return copyErr
 }
 

@@ -53,8 +53,16 @@ const (
 )
 
 // TapFrame is one aggregated chunk of processed mic audio.
+//
+// PCM is borrowed: it is valid only for the duration of the
+// OnFrame call. The tap reuses its backing array for the next
+// frame (the wake-daemon path allocates a fresh slice per frame,
+// but callers must not depend on which source delivered it), so a
+// receiver that retains the audio beyond the callback — pre-roll
+// buffering, an asynchronous send — must copy it, and must not
+// mutate it.
 type TapFrame struct {
-	PCM  []byte  // s16le, 16 kHz mono, 1280 bytes (40 ms)
+	PCM  []byte  // s16le, 16 kHz mono, 1280 bytes (40 ms); borrowed, see above
 	RMS  float64 // s16 scale
 	Peak float64 // s16 scale
 }
@@ -137,6 +145,8 @@ func (c *TapClient) session(addr string, stopCh <-chan struct{}) error {
 	}
 	defer conn.Close()
 	defer c.connected.Store(false)
+	stopWatching := closeOnStop(stopCh, conn)
+	defer stopWatching()
 
 	hdr := make([]byte, headerLen)
 	copy(hdr, ClientName)
@@ -208,8 +218,12 @@ func (c *TapClient) noteBlock() {
 
 // ConvertSample converts one wire float to s16 with the tap gain
 // and a 10:1 soft knee above tapKnee, hard-clamped to the s16
-// range. Exposed for tests and level calibration.
+// range (±Inf clamps to full scale; NaN is silence). Exposed for
+// tests and level calibration.
 func ConvertSample(f float32) int16 {
+	if math.IsNaN(float64(f)) {
+		return 0
+	}
 	v := float64(f) * TapGain
 	if v > tapKnee {
 		v = tapKnee + (v-tapKnee)*0.1

@@ -67,8 +67,8 @@ type Voice struct {
 type Catalog struct {
 	// FetchedAt is when the lists were last fetched from the API
 	// (RFC 3339); empty when serving built-in defaults.
-	FetchedAt string  `json:"fetched_at,omitempty"`
-	Fetched   bool    `json:"fetched"` // false = built-in defaults, not yet fetched
+	FetchedAt  string  `json:"fetched_at,omitempty"`
+	Fetched    bool    `json:"fetched"` // false = built-in defaults, not yet fetched
 	LiveModels []Model `json:"live_models"`
 	// TextModels are the standard-API models (generateContent, no
 	// bidiGenerateContent) offered for the backend decision model
@@ -325,11 +325,11 @@ func FetchModels(ctx context.Context, client *http.Client, base, apiKey string) 
 	const maxPages = 20
 	live = []Model{}
 	text = []Model{}
-	pageToken := ""
+	token := ""
 	for page := 0; page < maxPages; page++ {
 		endpoint := base + "/v1beta/models?pageSize=1000"
-		if pageToken != "" {
-			endpoint += "&pageToken=" + url.QueryEscape(pageToken)
+		if token != "" {
+			endpoint += "&pageToken=" + url.QueryEscape(token)
 		}
 		raw, err := getJSON(ctx, client, endpoint, apiKey)
 		if err != nil {
@@ -341,10 +341,13 @@ func FetchModels(ctx context.Context, client *http.Client, base, apiKey string) 
 		}
 		live = append(live, pageLive...)
 		text = append(text, pageText...)
-		if next == "" {
+		token = next
+		if token == "" {
 			break
 		}
-		pageToken = next
+	}
+	if token != "" {
+		return nil, nil, fmt.Errorf("catalog: ListModels pagination exceeded %d pages; refusing truncated catalog", maxPages)
 	}
 	if len(live) == 0 {
 		return nil, nil, fmt.Errorf("catalog: ListModels returned no Live-capable models")
@@ -375,11 +378,11 @@ func keepVoice(v Voice) bool {
 func FetchVoices(ctx context.Context, client *http.Client, base, apiKey string) ([]Voice, error) {
 	const maxPages = 20
 	all := []Voice{}
-	pageToken := ""
+	token := ""
 	for page := 0; page < maxPages; page++ {
 		endpoint := base + "/v1beta/voices?type=prebuilt&pageSize=1000"
-		if pageToken != "" {
-			endpoint += "&pageToken=" + url.QueryEscape(pageToken)
+		if token != "" {
+			endpoint += "&pageToken=" + url.QueryEscape(token)
 		}
 		raw, err := getJSON(ctx, client, endpoint, apiKey)
 		if err != nil {
@@ -394,10 +397,13 @@ func FetchVoices(ctx context.Context, client *http.Client, base, apiKey string) 
 				all = append(all, v)
 			}
 		}
-		if next == "" {
+		token = next
+		if token == "" {
 			break
 		}
-		pageToken = next
+	}
+	if token != "" {
+		return nil, fmt.Errorf("catalog: ListVoices pagination exceeded %d pages; refusing truncated catalog", maxPages)
 	}
 	if len(all) == 0 {
 		return nil, fmt.Errorf("catalog: ListVoices returned no voices")
@@ -421,10 +427,30 @@ func mergeVoices(fetched []Voice, fetchErr error, previous []Voice) (voices []Vo
 // Store persists the catalog cache beside the config file and serves
 // the cached (or default) catalog to the Web UI.
 type Store struct {
-	mu     sync.Mutex
-	path   string
-	loaded bool
-	cur    Catalog
+	// refreshMu serializes whole Refresh calls so concurrent
+	// refreshes cannot interleave fetch/save and land out of order.
+	refreshMu sync.Mutex
+	mu        sync.Mutex
+	path      string
+	loaded    bool
+	cur       Catalog
+}
+
+// cloneCatalog deep-copies the catalog slices so callers cannot
+// mutate the store's cached lists through a returned value.
+func cloneCatalog(c Catalog) Catalog {
+	clone := func(models []Model) []Model {
+		if models == nil {
+			return nil
+		}
+		return append([]Model{}, models...)
+	}
+	c.LiveModels = clone(c.LiveModels)
+	c.TextModels = clone(c.TextModels)
+	if c.Voices != nil {
+		c.Voices = append([]Voice{}, c.Voices...)
+	}
+	return c
 }
 
 // NewStore creates a Store whose cache file lives in dir (the config
@@ -460,7 +486,7 @@ func (s *Store) Get() Catalog {
 		}
 		s.loaded = true
 	}
-	return s.cur
+	return cloneCatalog(s.cur)
 }
 
 // Refresh fetches fresh model and voice lists from the API and
@@ -468,6 +494,8 @@ func (s *Store) Get() Catalog {
 // fails the refresh. A voice-fetch failure degrades to keeping the
 // previous voices and reporting a partial success.
 func (s *Store) Refresh(ctx context.Context, apiKey, baseURL, proxyURL string) (Catalog, error) {
+	s.refreshMu.Lock()
+	defer s.refreshMu.Unlock()
 	if strings.TrimSpace(apiKey) == "" {
 		return Catalog{}, fmt.Errorf("catalog: api key is not configured")
 	}
@@ -503,10 +531,10 @@ func (s *Store) Refresh(ctx context.Context, apiKey, baseURL, proxyURL string) (
 		return Catalog{}, err
 	}
 	s.mu.Lock()
-	s.cur = fresh
+	s.cur = cloneCatalog(fresh)
 	s.loaded = true
 	s.mu.Unlock()
-	return fresh, nil
+	return cloneCatalog(fresh), nil
 }
 
 func (s *Store) save(c Catalog) error {

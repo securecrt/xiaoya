@@ -83,6 +83,8 @@ func (c *Client) session(addr string, stopCh <-chan struct{}) error {
 	}
 	defer conn.Close()
 	defer c.connected.Store(false)
+	stopWatching := closeOnStop(stopCh, conn)
+	defer stopWatching()
 
 	hdr := make([]byte, headerLen)
 	copy(hdr, ClientName)
@@ -95,6 +97,9 @@ func (c *Client) session(addr string, stopCh <-chan struct{}) error {
 	lenbuf := make([]byte, 4)
 	for {
 		if err := readFull(conn, lenbuf, stopCh); err != nil {
+			if stopped(stopCh) {
+				return nil
+			}
 			return err
 		}
 		n := binary.LittleEndian.Uint32(lenbuf)
@@ -103,6 +108,9 @@ func (c *Client) session(addr string, stopCh <-chan struct{}) error {
 		}
 		body := make([]byte, n)
 		if err := readFull(conn, body, stopCh); err != nil {
+			if stopped(stopCh) {
+				return nil
+			}
 			return err
 		}
 		typ := EventType(body)
@@ -116,11 +124,17 @@ func (c *Client) session(addr string, stopCh <-chan struct{}) error {
 }
 
 // readFull is io.ReadFull with a rolling read deadline so a stopped
-// client does not linger on a silent connection.
+// client does not linger on a silent connection. Bytes read before
+// a timeout are kept: the offset advances and the retry resumes
+// where it left off. Restarting at buf[0] after a partial read
+// would consume the frame's tail as its head and misalign the
+// stream for every following frame.
 func readFull(conn net.Conn, buf []byte, stopCh <-chan struct{}) error {
-	for {
+	off := 0
+	for off < len(buf) {
 		_ = conn.SetReadDeadline(time.Now().Add(readWindow))
-		_, err := io.ReadFull(conn, buf)
+		n, err := io.ReadFull(conn, buf[off:])
+		off += n
 		if err == nil {
 			return nil
 		}
@@ -132,6 +146,25 @@ func readFull(conn net.Conn, buf []byte, stopCh <-chan struct{}) error {
 		}
 		return err
 	}
+	return nil
+}
+
+// closeOnStop closes conn as soon as stopCh closes, unblocking a
+// pending read or write immediately instead of at the next read
+// deadline (up to readWindow later). The returned func ends the
+// watcher goroutine and must be called when the session ends, so
+// watchers do not accumulate across reconnects while stopCh stays
+// open.
+func closeOnStop(stopCh <-chan struct{}, conn net.Conn) func() {
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-stopCh:
+			_ = conn.Close()
+		case <-done:
+		}
+	}()
+	return func() { close(done) }
 }
 
 func stopped(stopCh <-chan struct{}) bool {

@@ -1,8 +1,15 @@
 package gemini
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
 )
 
 // Some models deliver function calls as parts inside the model
@@ -53,5 +60,40 @@ func TestAnswerFunctionCallsWithoutCallback(t *testing.T) {
 	s.answerFunctionCalls([]FunctionCall{{ID: "a", Name: "whatever"}})
 	if !s.answeredCalls["a"] {
 		t.Fatal("call should be marked answered even without a callback")
+	}
+}
+
+// Cancelling ctx while Connect waits for setupComplete must return
+// promptly (the watcher closes the conn), not wait out the 15 s
+// setup read deadline.
+func TestConnectContextCancelDuringSetup(t *testing.T) {
+	upgrader := websocket.Upgrader{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		// Swallow the setup message, never answer setupComplete.
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		cancel()
+	}()
+	start := time.Now()
+	_, _, err := Connect(ctx, ClientConfig{APIKey: "test-key", BaseURL: srv.URL}, Callbacks{})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Connect err = %v, want context.Canceled", err)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("Connect took %v after cancel, want prompt return", elapsed)
 	}
 }

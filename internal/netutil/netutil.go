@@ -6,6 +6,7 @@ package netutil
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -63,22 +64,46 @@ var (
 
 const dnsCacheTTL = 2 * time.Minute
 
+// cloneIPs deep-copies the slice and each IP so callers cannot
+// mutate cached entries (net.IP is itself a slice).
+func cloneIPs(ips []net.IP) []net.IP {
+	out := make([]net.IP, len(ips))
+	for i, ip := range ips {
+		out[i] = append(net.IP(nil), ip...)
+	}
+	return out
+}
+
 func LookupIPv4(ctx context.Context, host string) ([]net.IP, error) {
+	now := time.Now()
 	dnsMu.Lock()
-	if e, ok := dnsCache[host]; ok && time.Now().Before(e.expiry) && len(e.ips) > 0 {
-		ips := e.ips
-		dnsMu.Unlock()
-		return ips, nil
+	if e, ok := dnsCache[host]; ok {
+		if now.Before(e.expiry) && len(e.ips) > 0 {
+			ips := cloneIPs(e.ips)
+			dnsMu.Unlock()
+			return ips, nil
+		}
+		delete(dnsCache, host) // expired or empty: don't keep it around
 	}
 	dnsMu.Unlock()
 	ips, err := net.DefaultResolver.LookupIP(ctx, "ip4", host)
-	if err != nil || len(ips) == 0 {
+	if err != nil {
 		return nil, err
 	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("netutil: no IPv4 addresses for %q", host)
+	}
 	dnsMu.Lock()
-	dnsCache[host] = dnsEntry{ips: ips, expiry: time.Now().Add(dnsCacheTTL)}
+	// Opportunistically prune expired entries so the cache cannot
+	// grow unboundedly with one-shot hostnames.
+	for h, e := range dnsCache {
+		if !now.Before(e.expiry) {
+			delete(dnsCache, h)
+		}
+	}
+	dnsCache[host] = dnsEntry{ips: cloneIPs(ips), expiry: now.Add(dnsCacheTTL)}
 	dnsMu.Unlock()
-	return ips, nil
+	return cloneIPs(ips), nil
 }
 
 func InvalidateDNS(host string) {
@@ -96,7 +121,9 @@ func FastDialContext(base *net.Dialer) func(context.Context, string, string) (ne
 	}
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(addr)
-		if err != nil || net.ParseIP(host) != nil || !strings.HasPrefix(network, "tcp") {
+		// Only plain tcp/tcp4 may take the IPv4 fast path: tcp6
+		// explicitly asked for IPv6, and anything else is not ours.
+		if err != nil || net.ParseIP(host) != nil || (network != "tcp" && network != "tcp4") {
 			return base.DialContext(ctx, network, addr)
 		}
 		ips, err := LookupIPv4(ctx, host)
@@ -115,7 +142,11 @@ func FastDialContext(base *net.Dialer) func(context.Context, string, string) (ne
 			// Cached addresses may be stale; drop them and let the
 			// standard resolver have the final word.
 			InvalidateDNS(host)
-			_ = lastErr
+			conn, ferr := base.DialContext(ctx, network, addr)
+			if ferr != nil && lastErr != nil {
+				return nil, errors.Join(lastErr, ferr)
+			}
+			return conn, ferr
 		}
 		return base.DialContext(ctx, network, addr)
 	}
@@ -182,11 +213,19 @@ func NewHTTPTransport(proxyURL string, dialTimeout, responseHeaderTimeout time.D
 	if err != nil {
 		return nil, err
 	}
+	if responseHeaderTimeout <= 0 {
+		responseHeaderTimeout = 15 * time.Second
+	}
 	return &http.Transport{
 		Proxy:                 proxyFn,
 		DialContext:           dialFn,
 		TLSClientConfig:       TLSConfig(),
+		TLSHandshakeTimeout:   dialTimeout,
 		ResponseHeaderTimeout: responseHeaderTimeout,
+		ExpectContinueTimeout: 1 * time.Second,
+		IdleConnTimeout:       90 * time.Second,
+		MaxIdleConns:          16,
+		MaxIdleConnsPerHost:   4,
 	}, nil
 }
 

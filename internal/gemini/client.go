@@ -115,6 +115,21 @@ func Connect(ctx context.Context, cfg ClientConfig, cb Callbacks) (*Session, Con
 		return nil, stats, classifyDialError(resp, err)
 	}
 
+	// Cancelling ctx during the setup handshake must not wait out
+	// the setup read deadline: closing the conn unblocks the
+	// pending write/read at once. The watcher exits when Connect
+	// returns, so cancelling ctx afterwards does not kill the
+	// established session.
+	setupDone := make(chan struct{})
+	defer close(setupDone)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = conn.Close()
+		case <-setupDone:
+		}
+	}()
+
 	s := &Session{
 		conn: conn,
 		// Sized to hold a full pre-roll burst (5 s of 40 ms frames
@@ -146,6 +161,9 @@ func Connect(ctx context.Context, cfg ClientConfig, cb Callbacks) (*Session, Con
 	if err := s.writeRaw(setupRaw); err != nil {
 		stats.SetupDuration = time.Since(setupStart)
 		_ = conn.Close()
+		if ctx.Err() != nil {
+			return nil, stats, fmt.Errorf("send setup: %w", ctx.Err())
+		}
 		return nil, stats, fmt.Errorf("send setup: %w", err)
 	}
 
@@ -156,6 +174,9 @@ func Connect(ctx context.Context, cfg ClientConfig, cb Callbacks) (*Session, Con
 		if err != nil {
 			stats.SetupDuration = time.Since(setupStart)
 			_ = conn.Close()
+			if ctx.Err() != nil {
+				return nil, stats, fmt.Errorf("wait setupComplete: %w", ctx.Err())
+			}
 			return nil, stats, classifyWSError("wait setupComplete", err, cfg.ResumeHandle != "")
 		}
 		var msg ServerMessage
@@ -206,10 +227,6 @@ func (s *Session) SendText(text string) error {
 		return nil
 	}
 	return s.writeJSON(BuildTextMessage(text))
-}
-
-func (s *Session) SendAudioStreamEnd() error {
-	return s.writeJSON(BuildAudioEndMessage())
 }
 
 func (s *Session) Close() {

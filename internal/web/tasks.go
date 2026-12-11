@@ -200,6 +200,9 @@ func (s *Server) handleAlarmUpload(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "文件过大或格式错误（最大 5MB）")
 		return
 	}
+	if r.MultipartForm != nil {
+		defer func() { _ = r.MultipartForm.RemoveAll() }()
+	}
 	file, hdr, err := r.FormFile("file")
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "未选择音频文件")
@@ -226,14 +229,22 @@ func (s *Server) handleAlarmUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	if _, err := io.Copy(dst, file); err != nil {
 		_ = dst.Close()
+		_ = os.Remove(dstPath) // don't leave a partial ringtone behind
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	_ = dst.Close()
+	if err := dst.Close(); err != nil {
+		_ = os.Remove(dstPath)
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 
-	_, _ = s.cfgMgr.Update(func(c *config.Config) {
+	if _, err := s.cfgMgr.Update(func(c *config.Config) {
 		c.Audio.AlarmSound = dstPath
-	})
+	}); err != nil {
+		writeError(w, http.StatusInternalServerError, "保存闹钟铃声配置失败: "+err.Error())
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":   true,
 		"path": dstPath,

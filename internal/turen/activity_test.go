@@ -1,6 +1,9 @@
 package turen
 
-import "testing"
+import (
+	"math"
+	"testing"
+)
 
 // feed pushes n frames at the given RMS through the gate and
 // returns how many of them reported activity.
@@ -117,5 +120,25 @@ func TestActivityGateWarmUpAtHomeAmbient(t *testing.T) {
 	var g ActivityGate
 	if bumps := feed(&g, 323, 3000); bumps != 0 { // 2 minutes from cold
 		t.Fatalf("warm-up at ambient 323 produced %d bumps, want 0", bumps)
+	}
+}
+
+// One +Inf RMS frame must not poison the floor estimator (floor
+// would pin at +Inf, then NaN, blinding the gate for good).
+func TestActivityGateInfFrameIgnored(t *testing.T) {
+	var g ActivityGate
+	settle(&g, 300)
+	before := g.Floor()
+	if g.Observe(math.Inf(1)) {
+		t.Fatal("+Inf frame reported activity")
+	}
+	if g.Observe(math.NaN()) {
+		t.Fatal("NaN frame reported activity")
+	}
+	if floor := g.Floor(); floor != before {
+		t.Fatalf("floor = %v after Inf/NaN frames, want unchanged %v", floor, before)
+	}
+	if bumps := feed(&g, 5000, 75); bumps == 0 {
+		t.Fatal("speech no longer detected after Inf/NaN frames")
 	}
 }

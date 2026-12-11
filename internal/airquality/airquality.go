@@ -68,22 +68,34 @@ func (c *Client) Fetch(ctx context.Context, location string) (Report, error) {
 		"%s/v1/air-quality?latitude=%.5f&longitude=%.5f&current=us_aqi,pm2_5,pm10&timezone=auto",
 		strings.TrimRight(c.aqBase, "/"), lat, lon,
 	)
+	// Pointer fields distinguish "absent" from a genuine zero: an
+	// empty response must error (so callers can fall back/report)
+	// instead of claiming AQI 0 / 良好.
 	var raw struct {
-		Current struct {
-			USAQI int     `json:"us_aqi"`
-			PM25  float64 `json:"pm2_5"`
-			PM10  float64 `json:"pm10"`
+		Current *struct {
+			USAQI *int     `json:"us_aqi"`
+			PM25  *float64 `json:"pm2_5"`
+			PM10  *float64 `json:"pm10"`
 		} `json:"current"`
 	}
 	if err := c.getJSON(ctx, endpoint, &raw); err != nil {
 		return Report{}, err
 	}
+	if raw.Current == nil || raw.Current.USAQI == nil {
+		return Report{}, fmt.Errorf("airquality: open-meteo returned no current AQI for %q", label)
+	}
+	deref := func(v *float64) float64 {
+		if v == nil {
+			return 0
+		}
+		return *v
+	}
 	return Report{
 		Location: label,
-		USAQI:    raw.Current.USAQI,
-		Category: Category(raw.Current.USAQI),
-		PM25:     raw.Current.PM25,
-		PM10:     raw.Current.PM10,
+		USAQI:    *raw.Current.USAQI,
+		Category: Category(*raw.Current.USAQI),
+		PM25:     deref(raw.Current.PM25),
+		PM10:     deref(raw.Current.PM10),
 		Source:   "Open-Meteo/CAMS",
 	}, nil
 }
@@ -91,6 +103,8 @@ func (c *Client) Fetch(ctx context.Context, location string) (Report, error) {
 // Category maps a US AQI value to its standard Chinese label.
 func Category(aqi int) string {
 	switch {
+	case aqi < 0:
+		return "未知"
 	case aqi <= 50:
 		return "良好"
 	case aqi <= 100:
