@@ -61,27 +61,34 @@ const (
 )
 
 type Controller struct {
-	mu          sync.Mutex
-	sysfsDir    string
-	available   bool
-	cfg         config.LEDConfig
-	state       State
-	audioLevel  float64
-	musicBands  [6]float64
-	musicHue    float64
-	volLevel    int
-	volUntil    time.Time
-	demoUntil   time.Time
-	errorUntil  time.Time
-	lastFrame   [numRingLEDs * 3]byte
-	frameInit   bool
-	globalInit  bool
-	flashUntil  map[string]time.Time
-	lastStatus  map[string]uint8
-	cacheInit   bool
-	stopCh      chan struct{}
-	doneCh      chan struct{}
-	nowFunc     func() time.Time
+	mu        sync.Mutex
+	sysfsDir  string
+	available bool
+	// ringNodes is the mainline backend: 36 single-channel
+	// brightness nodes ring:pos<N>:ch<M> (no rgb_global/pixel).
+	// Colour order per position is not yet verified on mainline,
+	// so each position renders as luminance on all its channels;
+	// state patterns (blink/steady/bar/spectrum shape) survive.
+	ringNodes  []ringNode
+	ringCache  map[string]uint8
+	cfg        config.LEDConfig
+	state      State
+	audioLevel float64
+	musicBands [6]float64
+	musicHue   float64
+	volLevel   int
+	volUntil   time.Time
+	demoUntil  time.Time
+	errorUntil time.Time
+	lastFrame  [numRingLEDs * 3]byte
+	frameInit  bool
+	globalInit bool
+	flashUntil map[string]time.Time
+	lastStatus map[string]uint8
+	cacheInit  bool
+	stopCh     chan struct{}
+	doneCh     chan struct{}
+	nowFunc    func() time.Time
 }
 
 // New creates an LED controller. If sysfsPath is empty, /sys/class/leds is used.
@@ -93,9 +100,12 @@ func New(sysfsPath string, cfg config.LEDConfig) *Controller {
 	if err == nil {
 		suppressLEDKernelSpam()
 	}
+	ring := discoverRingNodes(sysfsPath)
 	c := &Controller{
 		sysfsDir:   sysfsPath,
-		available:  err == nil,
+		available:  err == nil || len(ring) > 0,
+		ringNodes:  ring,
+		ringCache:  make(map[string]uint8),
 		cfg:        cfg,
 		state:      StateIdle,
 		flashUntil: make(map[string]time.Time),
@@ -447,6 +457,10 @@ func (c *Controller) renderFrame(now time.Time, elapsed float64) {
 }
 
 func (c *Controller) applyFrameLocked(ring [numRingLEDs][3]uint8, global uint8, status map[string]uint8) {
+	if len(c.ringNodes) > 0 {
+		c.applyRingLocked(ring, global)
+		return
+	}
 	// The pixel frame path is authoritative for the ring. Pin the legacy
 	// global brightness node at 255 once, so nothing downstream scales
 	// the frame a second time; all dimming happens in buildPixelFrame.
@@ -568,4 +582,59 @@ func clampInt(v, lo, hi int) int {
 		return hi
 	}
 	return v
+}
+
+// ---- mainline ring backend (36 single-channel nodes) ----
+
+type ringNode struct {
+	name string // sysfs dir name, e.g. ring:pos3:ch11
+	pos  int    // 0..11 around the ring
+}
+
+// discoverRingNodes lists ring:pos<N>:ch<M> nodes; empty on stock
+// firmware (which has rgb_global/pixel instead).
+func discoverRingNodes(sysfsDir string) []ringNode {
+	entries, err := os.ReadDir(sysfsDir)
+	if err != nil {
+		return nil
+	}
+	var nodes []ringNode
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasPrefix(name, "ring:pos") {
+			continue
+		}
+		rest := strings.TrimPrefix(name, "ring:pos")
+		colon := strings.Index(rest, ":")
+		if colon <= 0 {
+			continue
+		}
+		pos, err := strconv.Atoi(rest[:colon])
+		if err != nil || pos < 0 || pos >= numRingLEDs {
+			continue
+		}
+		nodes = append(nodes, ringNode{name: name, pos: pos})
+	}
+	return nodes
+}
+
+// applyRingLocked writes per-position luminance (scaled by global)
+// to every channel node of that position, only on change: sysfs
+// writes are the expensive part, steady states write nothing.
+func (c *Controller) applyRingLocked(ring [numRingLEDs][3]uint8, global uint8) {
+	var lum [numRingLEDs]uint8
+	for i, px := range ring {
+		// Rec.601 luma; colour is dropped until the mainline
+		// channel order is verified (see ringNodes comment).
+		y := (int(px[0])*299 + int(px[1])*587 + int(px[2])*114) / 1000
+		lum[i] = scaleChannel(uint8(y), global)
+	}
+	for _, n := range c.ringNodes {
+		v := lum[n.pos]
+		if prev, ok := c.ringCache[n.name]; ok && prev == v {
+			continue
+		}
+		c.writeValue(n.name, v)
+		c.ringCache[n.name] = v
+	}
 }
