@@ -198,6 +198,7 @@ struct Shared {
     cmd_tx: std::sync::mpsc::Sender<PlayerCmd>,
     tap: Arc<Tap>,
     next_queue_gen: AtomicU64,
+    vip_cache: Mutex<Option<(bool, Instant)>>,
 }
 
 impl Shared {
@@ -215,6 +216,20 @@ impl Shared {
     }
     fn settings_snapshot(&self) -> Settings {
         self.settings.lock().unwrap().clone()
+    }
+
+    /// VIP state changes rarely; probing it over the network on
+    /// every track load put a full round trip in front of even
+    /// cache-hit playback. Cache it for ten minutes.
+    fn vip(&self, session: &Session) -> Option<bool> {
+        if let Some((vip, at)) = *self.vip_cache.lock().unwrap() {
+            if at.elapsed() < Duration::from_secs(600) {
+                return Some(vip);
+            }
+        }
+        let vip = session.is_vip().ok()?;
+        *self.vip_cache.lock().unwrap() = Some((vip, Instant::now()));
+        Some(vip)
     }
 }
 
@@ -262,13 +277,20 @@ struct Player {
 
 impl Player {
     fn run(mut self, rx: std::sync::mpsc::Receiver<PlayerCmd>) {
+        let mut last_heartbeat = Instant::now();
         loop {
-            match rx.recv_timeout(Duration::from_millis(200)) {
-                Ok(cmd) => self.handle(cmd),
+            match rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(cmd) => {
+                    self.handle(cmd);
+                    last_heartbeat = Instant::now();
+                }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
             }
-            self.heartbeat();
+            if last_heartbeat.elapsed() >= Duration::from_millis(200) {
+                self.heartbeat();
+                last_heartbeat = Instant::now();
+            }
         }
     }
 
@@ -550,10 +572,11 @@ impl Player {
     /// stepping into it later is instant.
     fn spawn_cache_batch(&self, tracks: &[TrackItem]) {
         let settings = self.shared.settings_snapshot();
+        let shared = self.shared.clone();
         let tracks = tracks.to_vec();
         std::thread::spawn(move || {
             let session = Session::new(settings);
-            let vip = session.is_vip().ok();
+            let vip = shared.vip(&session);
             for track in &tracks {
                 match session.download_to_cache(track, vip) {
                     Ok(_) => eprintln!("[svc] cached refill: {} - {}", track.title, track.artist),
@@ -570,35 +593,64 @@ impl Player {
             self.engine.stop_and_forget();
             return;
         };
-        let next_track = self.queue.peek_next().cloned();
+        // Prefetch the next few tracks, not just one: clicking any
+        // of the upcoming queue rows should hit the local cache.
+        let idx = self.queue.index();
+        let upcoming: Vec<TrackItem> = self
+            .queue_tracks
+            .iter()
+            .skip(idx + 1)
+            .take(3)
+            .cloned()
+            .collect();
         let gen = self.load_gen.fetch_add(1, Ordering::SeqCst) + 1;
         self.loading = true;
         let settings = self.shared.settings_snapshot();
+        let shared = self.shared.clone();
         let engine = self.engine.clone();
         let tx = self.shared.cmd_tx.clone();
         let load_gen = self.load_gen.clone();
         std::thread::spawn(move || {
+            let started = Instant::now();
             let session = Session::new(settings);
-            let vip = session.is_vip().ok();
-            match session.download_to_cache(&track, vip) {
+            // Cache hit first, with no network at all: probing VIP
+            // state before this check used to delay even songs that
+            // were already on local disk.
+            let cached = session.cached_track(&track.id);
+            let hit = cached.is_some();
+            let result = match cached {
+                Some(cached) => Ok(cached),
+                None => {
+                    let vip = shared.vip(&session);
+                    session.download_to_cache(&track, vip)
+                }
+            };
+            match result {
                 Ok(cached) => {
-                    // A newer load (or a stop) superseded this one
-                    // while the download was in flight: drop it.
                     if load_gen.load(Ordering::SeqCst) == gen {
+                        eprintln!(
+                            "[svc] load {} cache={} in {}ms",
+                            track.id,
+                            hit,
+                            started.elapsed().as_millis()
+                        );
                         engine.load(track, cached);
                     }
-                    // Prefetch the next track into cache while the current one plays
-                    // so "next track" switches locally with near-zero latency.
-                    if let Some(next_track) = next_track {
-                        if load_gen.load(Ordering::SeqCst) == gen {
-                            match session.download_to_cache(&next_track, vip) {
-                                Ok(_) => eprintln!(
-                                    "[svc] prefetched next: {} - {}",
-                                    next_track.title, next_track.artist
-                                ),
-                                Err(err) => {
-                                    eprintln!("[svc] prefetch {} failed: {err}", next_track.id)
-                                }
+                    for next_track in &upcoming {
+                        if load_gen.load(Ordering::SeqCst) != gen {
+                            break;
+                        }
+                        if session.is_cached(&next_track.id) {
+                            continue;
+                        }
+                        let vip = shared.vip(&session);
+                        match session.download_to_cache(next_track, vip) {
+                            Ok(_) => eprintln!(
+                                "[svc] prefetched: {} - {}",
+                                next_track.title, next_track.artist
+                            ),
+                            Err(err) => {
+                                eprintln!("[svc] prefetch {} failed: {err}", next_track.id)
                             }
                         }
                     }
@@ -850,7 +902,23 @@ fn handle_request(shared: &Arc<Shared>, mut req: tiny_http::Request) {
             } else {
                 let session = Session::new(shared.settings_snapshot());
                 match search_tracks(&session, &q) {
-                    Ok(tracks) => json_response(200, serde_json::json!({"tracks": tracks})),
+                    Ok(tracks) => {
+                        // The top hit is the likeliest click; pull it
+                        // into cache while the user reads the list.
+                        if let Some(first) = tracks.first().cloned() {
+                            let shared2 = shared.clone();
+                            std::thread::spawn(move || {
+                                let session =
+                                    Session::new(shared2.settings_snapshot());
+                                if !session.is_cached(&first.id) {
+                                    let vip = shared2.vip(&session);
+                                    let _ =
+                                        session.download_to_cache(&first, vip);
+                                }
+                            });
+                        }
+                        json_response(200, serde_json::json!({"tracks": tracks}))
+                    }
                     Err(err) => {
                         json_response(502, serde_json::json!({"error": format!("搜索失败: {err}")}))
                     }
@@ -1046,8 +1114,10 @@ fn handle_request(shared: &Arc<Shared>, mut req: tiny_http::Request) {
                 (guard.1, guard.0.len())
             };
             // Start slightly behind the live edge so the client has
-            // an immediate buffer to chew on.
-            let start = total.saturating_sub(len.min(48_000) as u64);
+            // an immediate buffer to chew on. 100 ms is enough for
+            // the speaker's aplay buffer; the old 500 ms was pure
+            // added silence in front of every fresh stream.
+            let start = total.saturating_sub(len.min(9_600) as u64);
             let reader = TapReader {
                 tap: shared.tap.clone(),
                 cursor: start,
@@ -1129,6 +1199,7 @@ fn main() {
         status: Mutex::new(ServiceStatus::default()),
         cmd_tx,
         tap,
+        vip_cache: Mutex::new(None),
         // Seeded from the clock so generations stay monotonic across
         // service restarts: a restarted service must never reissue a
         // generation the speaker already saw end.

@@ -1201,7 +1201,7 @@ fn audio_thread(
         }
         // 为什么要超时 recv：进度必须**持续**更新（UI 的进度条依赖它）。
         // 之前只在 play/pause 时同步一次，所以进度条永远停在 0。
-        let command = match rx.recv_timeout(std::time::Duration::from_millis(100)) {
+        let command = match rx.recv_timeout(std::time::Duration::from_millis(10)) {
             Ok(command) => Some(command),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
