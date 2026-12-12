@@ -25,7 +25,7 @@ func TestBuildPixelFrame(t *testing.T) {
 	ring[2] = [3]uint8{0, 0, 255} // blue
 	ring[3] = [3]uint8{255, 255, 255}
 
-	frame := buildPixelFrame(ring, 255)
+	frame := buildChannelFrame(ring, 255)
 	// Wire order per LED is B,G,R (verified on hardware).
 	want := [12]byte{
 		0, 0, 255, // LED0 red
@@ -45,11 +45,11 @@ func TestBuildPixelFrame(t *testing.T) {
 	}
 
 	// Global brightness scales every channel; 0 turns the ring off.
-	half := buildPixelFrame(ring, 128)
+	half := buildChannelFrame(ring, 128)
 	if half[2] != 128 || half[4] != 128 || half[6] != 128 {
 		t.Fatalf("brightness 128 should scale 255 to 128, got %v", half[:9])
 	}
-	off := buildPixelFrame(ring, 0)
+	off := buildChannelFrame(ring, 0)
 	for i, v := range off {
 		if v != 0 {
 			t.Fatalf("brightness 0: frame[%d] = %d, want 0", i, v)

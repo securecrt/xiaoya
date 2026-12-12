@@ -1,11 +1,15 @@
-// Package input reads hardware button events from Linux evdev (adc_keypad).
+// Package input reads hardware button events from Linux evdev.
+// On the mainline kernel the adc-keys driver exposes the four top
+// buttons (mute/wifi, vol-, vol+, power) as Name="keys",
+// Phys="adc-keys/input0".
 package input
 
 import (
-	"bufio"
 	"encoding/binary"
 	"io"
+	"log"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -40,11 +44,13 @@ type Watcher struct {
 }
 
 // NewWatcher creates a hardware button watcher. When devPath is empty it
-// auto-detects "adc_keypad" from /proc/bus/input/devices, falling back to /dev/input/event2.
+// auto-detects the adc-keys device from /proc/bus/input/devices (matched
+// by phys/name/KEY capability, never a hardcoded event number).
 func NewWatcher(devPath string, onEvent func(EventType)) *Watcher {
 	if devPath == "" {
 		devPath = detectKeypadDevice()
 	}
+	log.Printf("buttons: using input device %q", devPath)
 	return &Watcher{
 		devPath: devPath,
 		onEvent: onEvent,
@@ -91,10 +97,15 @@ type inputEvent struct {
 }
 
 func (w *Watcher) readDevice() error {
+	if w.devPath == "" {
+		return os.ErrNotExist
+	}
 	f, err := os.Open(w.devPath)
 	if err != nil {
+		log.Printf("buttons: open %s: %v", w.devPath, err)
 		return err
 	}
+	log.Printf("buttons: listening on %s", w.devPath)
 	defer f.Close()
 
 	// Close fd when stopCh closes so blocking Read unblocks immediately.
@@ -175,31 +186,71 @@ func (w *Watcher) emit(ev EventType) {
 	}
 }
 
-func detectKeypadDevice() string {
-	f, err := os.Open("/proc/bus/input/devices")
-	if err != nil {
-		return "/dev/input/event2"
-	}
-	defer f.Close()
-
-	scanner := bufio.NewScanner(f)
-	inTarget := false
-	for scanner.Scan() {
-		line := scanner.Text()
-		if strings.TrimSpace(line) == "" {
-			inTarget = false
+// parseInputDevices picks the adc-keys button device out of
+// /proc/bus/input/devices content. A block matches when its phys is
+// adc-keys/* or its name is "keys"/"adc_keypad", and it advertises
+// all four button KEY codes (113..116) in its KEY bitmap. Returns
+// "" when nothing matches.
+func parseInputDevices(content string) string {
+	for _, block := range strings.Split(content, "\n\n") {
+		var name, phys, handlers, keyBitmap string
+		for _, line := range strings.Split(block, "\n") {
+			switch {
+			case strings.HasPrefix(line, "N: Name="):
+				name = strings.Trim(strings.TrimPrefix(line, "N: Name="), `"`)
+			case strings.HasPrefix(line, "P: Phys="):
+				phys = strings.TrimPrefix(line, "P: Phys=")
+			case strings.HasPrefix(line, "H: Handlers="):
+				handlers = strings.TrimPrefix(line, "H: Handlers=")
+			case strings.HasPrefix(line, "B: KEY="):
+				keyBitmap = strings.TrimPrefix(line, "B: KEY=")
+			}
+		}
+		if !(strings.HasPrefix(phys, "adc-keys") || name == "keys" || name == "adc_keypad") {
 			continue
 		}
-		if strings.Contains(line, `Name="adc_keypad"`) {
-			inTarget = true
+		if !keyBitmapHas(keyBitmap, keyMute, keyVolumeDown, keyVolumeUp, keyPower) {
+			continue
 		}
-		if inTarget && strings.HasPrefix(line, "H: Handlers=") {
-			for _, tok := range strings.Fields(strings.TrimPrefix(line, "H: Handlers=")) {
-				if strings.HasPrefix(tok, "event") {
-					return "/dev/input/" + tok
-				}
+		for _, tok := range strings.Fields(handlers) {
+			if strings.HasPrefix(tok, "event") {
+				return "/dev/input/" + tok
 			}
 		}
 	}
-	return "/dev/input/event2"
+	return ""
+}
+
+// keyBitmapHas reports whether every code is set in an evdev KEY
+// capability bitmap ("B: KEY=" value: space-separated hex words,
+// most significant word first, 64 bits per word on arm64).
+func keyBitmapHas(bitmap string, codes ...int) bool {
+	words := strings.Fields(bitmap)
+	if len(words) == 0 {
+		return false
+	}
+	for _, code := range codes {
+		wordIdx := len(words) - 1 - code/64
+		if wordIdx < 0 {
+			return false
+		}
+		w, err := strconv.ParseUint(words[wordIdx], 16, 64)
+		if err != nil || w&(1<<(uint(code)%64)) == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func detectKeypadDevice() string {
+	data, err := os.ReadFile("/proc/bus/input/devices")
+	if err != nil {
+		log.Printf("buttons: cannot read /proc/bus/input/devices: %v", err)
+		return ""
+	}
+	dev := parseInputDevices(string(data))
+	if dev == "" {
+		log.Printf("buttons: no adc-keys device found in /proc/bus/input/devices")
+	}
+	return dev
 }

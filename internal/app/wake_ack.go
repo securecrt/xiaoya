@@ -214,7 +214,7 @@ func (c *Controller) playConnectFailedPrompt() {
 // A /run marker (tmpfs, cleared every boot) plus an uptime bound
 // keep ai-service restarts from replaying it.
 func (c *Controller) playBootSound() {
-	if c.frontend != "wake" || c.playback == nil {
+	if c.wakeClient == nil || c.playback == nil {
 		return
 	}
 	const marker = "/run/xiaoya-boot-sound.played"

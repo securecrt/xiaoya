@@ -6,8 +6,6 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
-
-	"xiaoya-ai/internal/turen"
 )
 
 func frame(typ byte, seq uint32, payload []byte) []byte {
@@ -30,7 +28,7 @@ func TestClientWakeAndAudio(t *testing.T) {
 		buf := make([]byte, 4096)
 		conn.SetReadDeadline(time.Now().Add(2 * time.Second))
 		_, _ = conn.Read(buf) // HELLO
-		conn.Write(frame(msgHello, 0, []byte(`{"engine":"sherpa-kws","keywords":["小雅小雅"]}`)))
+		conn.Write(frame(msgHello, 0, []byte(`{"engine":"microWakeWord","keywords":["小雅小雅"]}`)))
 		pcm := make([]byte, 1280)
 		for i := 0; i < 640; i++ {
 			binary.LittleEndian.PutUint16(pcm[i*2:], uint16(int16(1000)))
@@ -41,10 +39,10 @@ func TestClientWakeAndAudio(t *testing.T) {
 		time.Sleep(300 * time.Millisecond)
 	}()
 	woke := make(chan string, 1)
-	frames := make(chan turen.TapFrame, 4)
+	frames := make(chan Frame, 4)
 	c := &Client{Socket: sock,
 		OnWake:  func(k string) { woke <- k },
-		OnFrame: func(f turen.TapFrame) { frames <- f }}
+		OnFrame: func(f Frame) { frames <- f }}
 	stop := make(chan struct{})
 	defer close(stop)
 	go c.Run(stop)
@@ -63,7 +61,7 @@ func TestClientWakeAndAudio(t *testing.T) {
 	if f.RMS != 1000 || len(f.PCM) != 1280 {
 		t.Fatalf("frame rms=%v len=%d", f.RMS, len(f.PCM))
 	}
-	if st := c.Stats(); st.DroppedSeq != 1 || st.Engine != "sherpa-kws" {
+	if st := c.Stats(); st.DroppedSeq != 1 || st.Engine != "microWakeWord" {
 		t.Fatalf("stats %+v", st)
 	}
 }

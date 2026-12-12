@@ -8,7 +8,7 @@ import (
 )
 
 // Pre-roll buffering closes the gap between the wake word and a
-// session that can actually hear: tap frames that arrive while the
+// session that can actually hear: mic frames that arrive while the
 // Gemini connection is being established (and, for a wake start,
 // while the spoken ack holds the mic) are buffered locally instead
 // of dropped or replaced with silence, then flushed to the session
@@ -60,8 +60,8 @@ func (b *prerollBuffer) drain() [][]byte {
 // flushPrerollLocked sends every buffered frame to sess in order
 // and disarms the buffer. Caller holds c.mu; SendAudio only queues
 // (the session queue is sized to hold a full pre-roll burst), so
-// this never blocks on the network. Live tap frames cannot overtake
-// the burst: onTapFrame routes through the buffer until this runs,
+// this never blocks on the network. Live mic frames cannot overtake
+// the burst: onMicFrame routes through the buffer until this runs,
 // and both hold c.mu around the transition.
 func (c *Controller) flushPrerollLocked(sess *gemini.Session) {
 	if c.preroll == nil {

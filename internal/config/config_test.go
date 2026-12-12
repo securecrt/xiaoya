@@ -47,22 +47,17 @@ func TestDefaultsAndPersistence(t *testing.T) {
 	}
 }
 
-func TestAudioFrontendNormalize(t *testing.T) {
+func TestAudioNormalize(t *testing.T) {
 	cfg := DefaultConfig()
-	if cfg.Audio.Frontend != "turen" || cfg.Audio.WakeSocket == "" ||
-		cfg.Audio.MixerControl != "Master" || cfg.Audio.PrerollSeedMs != 800 {
+	if cfg.Audio.WakeSocket == "" ||
+		cfg.Audio.MixerControl != "AD82584F Master" || cfg.Audio.PrerollSeedMs != 800 {
 		t.Fatalf("defaults %+v", cfg.Audio)
 	}
-	cfg.Audio.Frontend = "bogus"
+	cfg.Audio.MixerControl = "Master" // stock-era name migrates
 	cfg.Audio.PrerollSeedMs = 5000
 	cfg.normalize()
-	if cfg.Audio.Frontend != "turen" || cfg.Audio.PrerollSeedMs != 1000 {
+	if cfg.Audio.MixerControl != "AD82584F Master" || cfg.Audio.PrerollSeedMs != 1000 {
 		t.Fatalf("normalize %+v", cfg.Audio)
-	}
-	cfg.Audio.Frontend = "wake"
-	cfg.normalize()
-	if cfg.Audio.Frontend != "wake" {
-		t.Fatalf("wake frontend lost: %+v", cfg.Audio)
 	}
 }
 

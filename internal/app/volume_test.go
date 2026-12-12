@@ -2,7 +2,7 @@ package app
 
 import "testing"
 
-// The raw Master scale is the stock 120..220 on every frontend
+// The raw Master scale is 120..220
 // (mainline AD82584F included, via the stock invert=1); 0 is
 // silence below the audible minimum.
 func TestVolumeRange(t *testing.T) {

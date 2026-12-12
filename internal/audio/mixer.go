@@ -14,7 +14,7 @@ import (
 // (controller/task goroutines) are not serialized with each other.
 var mixerControl atomic.Pointer[string]
 
-const defaultMixerControl = "Master"
+const defaultMixerControl = "AD82584F Master"
 
 // SetMixerControl overrides the amixer control name. Empty keeps
 // the current value.

@@ -1,71 +1,124 @@
-// Package turen is a client for the stock Rokid turen wake engine
-// (turenproc). The engine owns the microphone array and pushes
-// serialized R2Event frames to registered clients on its event
-// channel at 127.0.0.1:30200; event type 20 (LocalAwake) is the
-// wake-word hit for the engine's configured word (晓雅晓雅).
+// Package turen is the client for the stock turenproc backport:
+// wake events on 127.0.0.1:30200 (serialized R2Event frames,
+// type 20 = LocalAwake) and processed mono audio on the BF.out
+// tap 127.0.0.1:30003 (unframed 160 float32 / 10 ms blocks).
+// Both servers expect a 1024-byte NUL-padded name header
+// ("turen.client") immediately after connect; until it arrives
+// the server does not consider the client connected.
 //
-// Wire protocol (reverse-engineered from the stock firmware and
-// verified against the stock client): after the TCP connect, the
-// client must immediately send exactly 1024 bytes — a NUL-terminated
-// client name in a zeroed buffer ("turen.client" for the event
-// channel) — or the server never registers the connection and no
-// events flow. Each frame is an int32 LE body length followed by the
-// serialized R2Event body; the event type is the int32 at body
-// offset 12 (some frames pack extra bits into that word's high
-// bytes, observed as 0xac800000|type, so the type falls back to the
-// low byte when the word is out of range).
+// Speech gating (verified on device 2026-12-11): turenproc's
+// cloud speech is never ready in the backport (no Rokid
+// credentials), and R2ManagerImpl skips LocalStart (30) events
+// with "speech 未准备好". The 30200 push layer itself has no
+// speech gate: type 100 (ready) and type 30 frames flow to a
+// connected client regardless. LocalAwake (20) is created in
+// the front-end (R2ad2VBF) and pushed by the same ungated
+// path, so no libspeech ready-shim is needed for wake delivery;
+// the shim would only matter if a future build gates type 20
+// upstream, which the event log here would show immediately
+// (type 30 flowing, type 20 never arriving on a wake shout).
 package turen
 
 import (
 	"encoding/binary"
-	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"sync/atomic"
 	"time"
+
+	"xiaoya-ai/internal/wake"
 )
 
 const (
-	DefaultAddr = "127.0.0.1:30200"
-	ClientName  = "turen.client"
+	EventAddr = "127.0.0.1:30200"
+	AudioAddr = "127.0.0.1:30003"
 
-	// EventLocalAwake is the wake-word event type.
-	EventLocalAwake = 20
+	eventLocalAwake = 20
 
-	headerLen  = 1024
-	maxFrame   = 1 << 20
-	readWindow = 30 * time.Second
+	audioBlockBytes = 640 // 160 float32 = 10 ms @ 16 kHz mono
+	blocksPerFrame  = 4   // aggregate to the 40 ms wake.Frame cadence
 )
 
-// Client subscribes to turenproc's event channel and invokes OnWake
-// on every LocalAwake event. It reconnects forever until stopped:
-// turenproc runs permanently, so a connect failure means the engine
-// is down or restarting — a state to ride out, not a fatal error.
+// Client maintains both turenproc connections while Enabled
+// reports true (frontend_mode=turen). Callbacks match the
+// wake-daemon client's, so the controller routes both frontends
+// through onWakeWord/onMicFrame unchanged.
 type Client struct {
-	Addr    string // empty means DefaultAddr
-	OnWake  func()
-	OnEvent func(typ int) // optional observer, called for every event
+	Enabled func() bool
+	// WakeAllowed gates LocalAwake delivery. turenproc keeps
+	// recognizing during a conversation (it must: BF.out is
+	// the session mic source, unlike the old mic-handover era
+	// when the engine was stopped while a conversation owned
+	// the mic, and unlike xiaoya-frontend which takes a
+	// SetMode("session") that stops wake detection). Without
+	// this gate every repeated "小雅小雅" mid-session fires
+	// OnWake again. Nil means always allowed.
+	WakeAllowed func() bool
+	OnWake      func(keyword string)
+	OnFrame     func(wake.Frame)
 
-	connected atomic.Bool
+	eventConnected atomic.Bool
+	audioConnected atomic.Bool
+	frames         atomic.Uint64
+	wakes          atomic.Uint64
+	// Last BF.out frame levels (s16 scale), for the web mic
+	// meter in stock mode; wake-daemon Stats covers self mode.
+	rmsBits     atomic.Uint64
+	peakBits    atomic.Uint64
+	lastFrameNs atomic.Int64
 }
 
-// Connected reports whether the event subscription is live right
-// now.
-func (c *Client) Connected() bool { return c.connected.Load() }
-
-// Run maintains the subscription until stopCh closes.
-func (c *Client) Run(stopCh <-chan struct{}) {
-	addr := c.Addr
-	if addr == "" {
-		addr = DefaultAddr
+// Levels returns the latest BF.out frame RMS/peak (s16
+// scale), or zeros when no frame arrived for 500 ms (mode
+// switch, turenproc down) so the meter does not freeze.
+func (c *Client) Levels() (rms, peak float64) {
+	last := c.lastFrameNs.Load()
+	if last == 0 || time.Since(time.Unix(0, last)) > 500*time.Millisecond {
+		return 0, 0
 	}
+	return math.Float64frombits(c.rmsBits.Load()),
+		math.Float64frombits(c.peakBits.Load())
+}
+
+func (c *Client) Frames() uint64 { return c.frames.Load() }
+
+func (c *Client) Connected() bool {
+	return c.eventConnected.Load() && c.audioConnected.Load()
+}
+
+func (c *Client) enabled() bool { return c.Enabled == nil || c.Enabled() }
+
+func (c *Client) Run(stopCh <-chan struct{}) {
+	go c.loop(stopCh, "event", c.eventSession)
+	go c.loop(stopCh, "audio", c.audioSession)
+	<-stopCh
+}
+
+func (c *Client) loop(stopCh <-chan struct{}, name string, session func(<-chan struct{}) error) {
+	announced := false
 	for {
-		if stopped(stopCh) {
+		select {
+		case <-stopCh:
 			return
+		default:
 		}
-		if err := c.session(addr, stopCh); err != nil {
-			log.Printf("turen: %v", err)
+		if !c.enabled() {
+			announced = false
+			select {
+			case <-stopCh:
+				return
+			case <-time.After(time.Second):
+			}
+			continue
+		}
+		err := session(stopCh)
+		if err != nil && c.enabled() && !announced {
+			// One line per outage: turenproc takes ~10 s to
+			// start listening after a mode switch.
+			log.Printf("turen %s: %v (retrying)", name, err)
+			announced = true
 		}
 		select {
 		case <-stopCh:
@@ -75,115 +128,212 @@ func (c *Client) Run(stopCh <-chan struct{}) {
 	}
 }
 
-func (c *Client) session(addr string, stopCh <-chan struct{}) error {
+func dial(addr string) (net.Conn, error) {
 	d := net.Dialer{Timeout: 3 * time.Second}
 	conn, err := d.Dial("tcp", addr)
 	if err != nil {
-		return fmt.Errorf("connect %s: %w", addr, err)
+		return nil, err
 	}
-	defer conn.Close()
-	defer c.connected.Store(false)
-	stopWatching := closeOnStop(stopCh, conn)
-	defer stopWatching()
-
-	hdr := make([]byte, headerLen)
-	copy(hdr, ClientName)
+	hdr := make([]byte, 1024)
+	copy(hdr, "turen.client")
+	_ = conn.SetWriteDeadline(time.Now().Add(3 * time.Second))
 	if _, err := conn.Write(hdr); err != nil {
-		return fmt.Errorf("send header: %w", err)
+		conn.Close()
+		return nil, err
 	}
-	c.connected.Store(true)
-	log.Printf("turen: subscribed to event channel %s as %q", addr, ClientName)
-
-	lenbuf := make([]byte, 4)
-	for {
-		if err := readFull(conn, lenbuf, stopCh); err != nil {
-			if stopped(stopCh) {
-				return nil
-			}
-			return err
-		}
-		n := binary.LittleEndian.Uint32(lenbuf)
-		if n == 0 || n > maxFrame {
-			return fmt.Errorf("bad frame length %d", n)
-		}
-		body := make([]byte, n)
-		if err := readFull(conn, body, stopCh); err != nil {
-			if stopped(stopCh) {
-				return nil
-			}
-			return err
-		}
-		typ := EventType(body)
-		if c.OnEvent != nil {
-			c.OnEvent(typ)
-		}
-		if typ == EventLocalAwake && c.OnWake != nil {
-			c.OnWake()
-		}
-	}
+	_ = conn.SetWriteDeadline(time.Time{})
+	return conn, nil
 }
 
-// readFull is io.ReadFull with a rolling read deadline so a stopped
-// client does not linger on a silent connection. Bytes read before
-// a timeout are kept: the offset advances and the retry resumes
-// where it left off. Restarting at buf[0] after a partial read
-// would consume the frame's tail as its head and misalign the
-// stream for every following frame.
-func readFull(conn net.Conn, buf []byte, stopCh <-chan struct{}) error {
-	off := 0
-	for off < len(buf) {
-		_ = conn.SetReadDeadline(time.Now().Add(readWindow))
-		n, err := io.ReadFull(conn, buf[off:])
-		off += n
-		if err == nil {
-			return nil
-		}
-		if ne, ok := err.(net.Error); ok && ne.Timeout() {
-			if stopped(stopCh) {
-				return io.EOF
-			}
-			continue
-		}
-		return err
-	}
-	return nil
-}
-
-// closeOnStop closes conn as soon as stopCh closes, unblocking a
-// pending read or write immediately instead of at the next read
-// deadline (up to readWindow later). The returned func ends the
-// watcher goroutine and must be called when the session ends, so
-// watchers do not accumulate across reconnects while stopCh stays
-// open.
-func closeOnStop(stopCh <-chan struct{}, conn net.Conn) func() {
+// closeOnStop unblocks a session's reads when stopCh closes or
+// the frontend mode switches away from turen.
+func (c *Client) closeOnStop(stopCh <-chan struct{}, conn net.Conn) func() {
 	done := make(chan struct{})
 	go func() {
-		select {
-		case <-stopCh:
-			_ = conn.Close()
-		case <-done:
+		t := time.NewTicker(time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-stopCh:
+				conn.Close()
+				return
+			case <-done:
+				return
+			case <-t.C:
+				if !c.enabled() {
+					conn.Close()
+					return
+				}
+			}
 		}
 	}()
 	return func() { close(done) }
 }
 
-func stopped(stopCh <-chan struct{}) bool {
-	select {
-	case <-stopCh:
-		return true
-	default:
-		return false
+func (c *Client) eventSession(stopCh <-chan struct{}) error {
+	conn, err := dial(EventAddr)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	defer c.eventConnected.Store(false)
+	stop := c.closeOnStop(stopCh, conn)
+	defer stop()
+	c.eventConnected.Store(true)
+	log.Printf("turen event: connected to %s", EventAddr)
+
+	lenBuf := make([]byte, 4)
+	var lastOtherLog time.Time
+	for {
+		if _, err := io.ReadFull(conn, lenBuf); err != nil {
+			return err
+		}
+		n := binary.LittleEndian.Uint32(lenBuf)
+		if n == 0 || n > 1<<20 {
+			return io.ErrUnexpectedEOF
+		}
+		body := make([]byte, n)
+		if _, err := io.ReadFull(conn, body); err != nil {
+			return err
+		}
+		typ, strs, ok := parseEvent(body)
+		if !ok {
+			continue
+		}
+		if typ == eventLocalAwake {
+			c.wakes.Add(1)
+			if c.WakeAllowed != nil && !c.WakeAllowed() {
+				// Session owns the mic; frontend recognition
+				// continues upstream but must not re-trigger.
+				if time.Since(lastOtherLog) > 30*time.Second {
+					lastOtherLog = time.Now()
+					log.Printf("turen event: LocalAwake ignored (session active)")
+				}
+				continue
+			}
+			log.Printf("turen event: LocalAwake strings=%q", strs)
+			if c.enabled() && c.OnWake != nil {
+				c.OnWake("小雅小雅")
+			}
+			continue
+		}
+		// Comming (10) precedes LocalAwake; always log it so
+		// a shout that stalls before type 20 is visible.
+		// LocalStart (30) loops while speech is unready; log
+		// other types at most every 30 s as a liveness trace.
+		if typ == 10 || time.Since(lastOtherLog) > 30*time.Second {
+			lastOtherLog = time.Now()
+			log.Printf("turen event: type=%d strings=%q", typ, strs)
+		}
 	}
 }
 
-// EventType extracts the R2Event type from a serialized frame body.
-func EventType(body []byte) int {
-	if len(body) < 16 {
-		return -1
+// parseEvent decodes one serialized R2Event body: magic
+// 0x76543210 at 0, int32s at 4/8, type at 12, int8 at 16,
+// floats at 20/24/28, then five int16-length-prefixed
+// NUL-terminated strings from 32. The type field's low byte
+// is the event type; the high bytes carry a packed value on
+// some frames (verified live: Comming arrived as 0xaf00000a,
+// an earlier capture had 0xac800000|type for types 10/20,
+// while 100 ready / 30 LocalStart are clean int32s), so mask
+// to the low byte before matching.
+func parseEvent(b []byte) (typ int32, strs []string, ok bool) {
+	if len(b) < 32 {
+		return 0, nil, false
 	}
-	raw := int32(binary.LittleEndian.Uint32(body[12:]))
-	if raw < 0 || raw > 10000 {
-		return int(raw & 0xFF)
+	typ = int32(b[12])
+	off := 32
+	for s := 0; s < 5; s++ {
+		if off+2 > len(b) {
+			break
+		}
+		sl := int(int16(binary.LittleEndian.Uint16(b[off:])))
+		off += 2
+		if sl < 1 || off+sl > len(b) {
+			break
+		}
+		str := string(b[off : off+sl])
+		if str[sl-1] == 0 {
+			str = str[:sl-1]
+		}
+		if str != "" {
+			strs = append(strs, str)
+		}
+		off += sl
 	}
-	return int(raw)
+	return typ, strs, true
+}
+
+func (c *Client) audioSession(stopCh <-chan struct{}) error {
+	conn, err := dial(AudioAddr)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	defer c.audioConnected.Store(false)
+	stop := c.closeOnStop(stopCh, conn)
+	defer stop()
+	c.audioConnected.Store(true)
+	log.Printf("turen audio: connected to %s (BF.out)", AudioAddr)
+
+	block := make([]byte, audioBlockBytes)
+	pcm := make([]byte, 0, blocksPerFrame*160*2)
+	for {
+		if _, err := io.ReadFull(conn, block); err != nil {
+			return err
+		}
+		pcm = appendFloatBlock(pcm, block)
+		if len(pcm) < blocksPerFrame*160*2 {
+			continue
+		}
+		rms, peak := pcmLevels(pcm)
+		c.rmsBits.Store(math.Float64bits(rms))
+		c.peakBits.Store(math.Float64bits(peak))
+		c.lastFrameNs.Store(time.Now().UnixNano())
+		c.frames.Add(1)
+		if c.enabled() && c.OnFrame != nil {
+			c.OnFrame(wake.Frame{PCM: pcm, RMS: rms, Peak: peak})
+		}
+		pcm = make([]byte, 0, blocksPerFrame*160*2)
+	}
+}
+
+// appendFloatBlock converts one 160-float32 block to s16le.
+// BF.out wire floats are the pre-wake-gain beam in stock
+// units divided by 32768 (VBF tap, AUDIO-FRONTEND.md 11.2);
+// stock units are 64x s16 scale, so s16 = wire * 512.
+// (Speech peak wire ~25 -> 12800 s16; multiplying by 32767
+// instead is 64x too hot and clips everything.) Clamp
+// rather than wrap on transients.
+func appendFloatBlock(dst, block []byte) []byte {
+	for i := 0; i+4 <= len(block); i += 4 {
+		f := float64(math.Float32frombits(binary.LittleEndian.Uint32(block[i:])))
+		if math.IsNaN(f) {
+			f = 0
+		}
+		v := f * 512
+		if v > 32767 {
+			v = 32767
+		} else if v < -32768 {
+			v = -32768
+		}
+		dst = binary.LittleEndian.AppendUint16(dst, uint16(int16(v)))
+	}
+	return dst
+}
+
+func pcmLevels(pcm []byte) (rms, peak float64) {
+	var sum float64
+	n := len(pcm) / 2
+	for i := 0; i < n; i++ {
+		v := float64(int16(binary.LittleEndian.Uint16(pcm[i*2:])))
+		sum += v * v
+		if a := math.Abs(v); a > peak {
+			peak = a
+		}
+	}
+	if n > 0 {
+		rms = math.Sqrt(sum / float64(n))
+	}
+	return rms, peak
 }

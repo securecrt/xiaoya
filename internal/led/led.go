@@ -3,14 +3,11 @@
 // used as tactile feedback: a press flashes the button's own LED once,
 // and the mic LED stays on while the microphone is muted.
 //
-// The ring is driven through the driver's frame interface,
-// /sys/class/leds/rgb_global/pixel: one write of 36 raw bytes
-// (12 LEDs x 3 bytes, in B,G,R order per LED) replaces the whole frame.
-// This is the same interface the stock Rokid light stack uses (Lua app ->
-// rokidlight -> lumenflinger -> libled_array HAL -> pixel). Writing the
-// per-channel brightness nodes instead does NOT take over the ring: the
-// driver's led_task keeps looping the last frame it was given (at boot,
-// the stock stack's rotating boot animation) and ignores channel writes.
+// Mainline exposes the 36 SN3236 channels as ring:pos<N>:ch<M> nodes.
+// pos is the vendor led_map order (rotation starting at ch18); every
+// consecutive triple is one RGB LED in B,G,R wire order (the stock
+// pixel frame order, verified on hardware). Writing all channels the
+// same value is what made the ring permanently white.
 package led
 
 import (
@@ -20,7 +17,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"xiaoya-ai/internal/config"
@@ -69,11 +65,8 @@ type Controller struct {
 	mu          sync.Mutex
 	sysfsDir    string
 	available   bool
-	// ringNodes is the mainline backend: 36 single-channel
-	// brightness nodes ring:pos<N>:ch<M> (no rgb_global/pixel).
-	// Colour order per position is not yet verified on mainline,
-	// so each position renders as luminance on all its channels;
-	// state patterns (blink/steady/bar/spectrum shape) survive.
+	// ringNodes: 36 channel nodes ring:pos<N>:ch<M>; pos/3 is the
+	// LED index, pos%3 the B,G,R component.
 	ringNodes  []ringNode
 	ringCache  map[string]uint8
 	cfg        config.LEDConfig
@@ -84,9 +77,7 @@ type Controller struct {
 	volUntil   time.Time
 	demoUntil  time.Time
 	errorUntil time.Time
-	lastFrame  [numRingLEDs * 3]byte
-	frameInit  bool
-	globalInit bool
+	frameCount int
 	flashUntil map[string]time.Time
 	lastStatus map[string]uint8
 	cacheInit  bool
@@ -100,14 +91,10 @@ func New(sysfsPath string, cfg config.LEDConfig) *Controller {
 	if sysfsPath == "" {
 		sysfsPath = defaultSysfsDir
 	}
-	_, err := os.Stat(filepath.Join(sysfsPath, "rgb_global", "pixel"))
-	if err == nil {
-		suppressLEDKernelSpam()
-	}
 	ring := discoverRingNodes(sysfsPath)
 	c := &Controller{
 		sysfsDir:   sysfsPath,
-		available:  err == nil || len(ring) > 0,
+		available:  len(ring) > 0,
 		ringNodes:  ring,
 		ringCache:  make(map[string]uint8),
 		cfg:        cfg,
@@ -121,21 +108,6 @@ func New(sysfsPath string, cfg config.LEDConfig) *Controller {
 	return c
 }
 
-// suppressLEDKernelSpam silences the SN3236 kernel driver, which printks
-// one "[LED]sn3xxx_led_set ..." line to the serial console for every
-// per-channel sysfs brightness write. The ring itself no longer uses
-// those nodes (it is driven through the pixel frame interface), but the
-// status LEDs and the one-time global brightness write still do, so keep
-// the console at minimum level (1: only KERN_EMERG reaches the console)
-// through the klogctl syscall — the same route `dmesg -n 1` uses — with
-// the /proc write as a belt-and-braces fallback. Messages still land in
-// the kernel ring buffer, so `dmesg` remains available for debugging.
-func suppressLEDKernelSpam() {
-	const syslogActionConsoleLevel = 8
-	_, _, _ = syscall.Syscall(syscall.SYS_SYSLOG, syslogActionConsoleLevel, 0, 1)
-	_ = os.WriteFile("/proc/sys/kernel/printk", []byte("1 4 1 7\n"), 0o644)
-}
-
 // blinkOn is the blink phase for the thinking/connecting states:
 // 2.5 Hz square wave, 50% duty cycle (200ms on, 200ms off). It is the
 // only animation left in the fixed signal scheme; every other state is
@@ -144,12 +116,10 @@ func blinkOn(elapsed float64) bool {
 	return math.Mod(elapsed*2.5, 1.0) < 0.5
 }
 
-// buildPixelFrame renders the ring into the 36-byte wire format of the
-// rgb_global/pixel node: 12 LEDs x 3 bytes in B,G,R order (verified on
-// hardware: the first byte of a triplet lights the blue channel), with
-// the global brightness scaled in software — the pixel path has no
-// separate hardware brightness scaling.
-func buildPixelFrame(ring [numRingLEDs][3]uint8, global uint8) [numRingLEDs * 3]byte {
+// buildChannelFrame renders the ring into 36 channel values in
+// vendor led_map order: 12 LEDs x B,G,R (verified on hardware: the
+// first byte of a triplet lights the blue channel), global scaled.
+func buildChannelFrame(ring [numRingLEDs][3]uint8, global uint8) [numRingLEDs * 3]byte {
 	var frame [numRingLEDs * 3]byte
 	for i, px := range ring {
 		frame[i*3+0] = scaleChannel(px[2], global) // blue
@@ -452,40 +422,28 @@ func (c *Controller) renderFrame(now time.Time, elapsed float64) {
 			ring[i] = [3]uint8{45, 45, 45}
 		}
 	default: // StateIdle
-		// White, steady: powered on and ready. Fixed white (not the
-		// configurable IdleColor / IdleGlow) per the fixed signal scheme —
-		// a saved config may still carry the old dark-blue default.
-		for i := 0; i < numRingLEDs; i++ {
-			ring[i] = [3]uint8{255, 255, 255}
+		// Dim idle glow in the configured colour, dark when disabled.
+		// (Was fixed full white: the ring looked permanently white.)
+		if cfg.IdleGlow {
+			r, g, b := parseHexColor(cfg.IdleColor, 16, 40, 56)
+			for i := 0; i < numRingLEDs; i++ {
+				ring[i] = [3]uint8{r, g, b}
+			}
 		}
 	}
 
 	c.mu.Lock()
+	c.frameCount++
+	if c.frameCount%40 == 0 { // ~2s: re-assert vs external writers
+		c.ringCache = make(map[string]uint8)
+		c.cacheInit = false
+	}
 	c.applyFrameLocked(ring, global, status)
 	c.mu.Unlock()
 }
 
 func (c *Controller) applyFrameLocked(ring [numRingLEDs][3]uint8, global uint8, status map[string]uint8) {
-	if len(c.ringNodes) > 0 {
-		c.applyRingLocked(ring, global)
-		return
-	}
-	// The pixel frame path is authoritative for the ring. Pin the legacy
-	// global brightness node at 255 once, so nothing downstream scales
-	// the frame a second time; all dimming happens in buildPixelFrame.
-	// Caches are only updated after a successful write, so a
-	// transient sysfs failure is retried next frame instead of
-	// being remembered as already-displayed.
-	if !c.globalInit && c.writeValue("rgb_global", 255) == nil {
-		c.globalInit = true
-	}
-	frame := buildPixelFrame(ring, global)
-	if !c.frameInit || c.lastFrame != frame {
-		if c.writePixelFrame(frame) == nil {
-			c.lastFrame = frame
-			c.frameInit = true
-		}
-	}
+	c.applyRingLocked(ring, global)
 	for name, val := range status {
 		if prev, ok := c.lastStatus[name]; !c.cacheInit || !ok || prev != val {
 			if c.writeValue(name, val) == nil {
@@ -494,14 +452,6 @@ func (c *Controller) applyFrameLocked(ring [numRingLEDs][3]uint8, global uint8, 
 		}
 	}
 	c.cacheInit = true
-}
-
-// writePixelFrame sends one whole frame to the ring in a single write.
-// The frame is what the driver's led_task then displays (and holds)
-// until the next frame arrives.
-func (c *Controller) writePixelFrame(frame [numRingLEDs * 3]byte) error {
-	p := filepath.Join(c.sysfsDir, "rgb_global", "pixel")
-	return os.WriteFile(p, frame[:], 0o644)
 }
 
 func (c *Controller) writeValue(ledName string, val uint8) error {
@@ -591,8 +541,7 @@ type ringNode struct {
 	pos  int    // 0..11 around the ring
 }
 
-// discoverRingNodes lists ring:pos<N>:ch<M> nodes; empty on stock
-// firmware (which has rgb_global/pixel instead).
+// discoverRingNodes lists the 36 ring:pos<N>:ch<M> channel nodes.
 func discoverRingNodes(sysfsDir string) []ringNode {
 	entries, err := os.ReadDir(sysfsDir)
 	if err != nil {
@@ -610,7 +559,7 @@ func discoverRingNodes(sysfsDir string) []ringNode {
 			continue
 		}
 		pos, err := strconv.Atoi(rest[:colon])
-		if err != nil || pos < 0 || pos >= numRingLEDs {
+		if err != nil || pos < 0 || pos >= numRingLEDs*3 {
 			continue
 		}
 		nodes = append(nodes, ringNode{name: name, pos: pos})
@@ -618,19 +567,12 @@ func discoverRingNodes(sysfsDir string) []ringNode {
 	return nodes
 }
 
-// applyRingLocked writes per-position luminance (scaled by global)
-// to every channel node of that position, only on change: sysfs
-// writes are the expensive part, steady states write nothing.
+// applyRingLocked writes each channel node its B,G,R component of
+// the corresponding LED, scaled by global, only on change.
 func (c *Controller) applyRingLocked(ring [numRingLEDs][3]uint8, global uint8) {
-	var lum [numRingLEDs]uint8
-	for i, px := range ring {
-		// Rec.601 luma; colour is dropped until the mainline
-		// channel order is verified (see ringNodes comment).
-		y := (int(px[0])*299 + int(px[1])*587 + int(px[2])*114) / 1000
-		lum[i] = scaleChannel(uint8(y), global)
-	}
+	frame := buildChannelFrame(ring, global)
 	for _, n := range c.ringNodes {
-		v := lum[n.pos]
+		v := frame[n.pos]
 		if prev, ok := c.ringCache[n.name]; ok && prev == v {
 			continue
 		}

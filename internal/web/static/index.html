@@ -154,6 +154,13 @@
     .speak-row input { flex: 1; }
     .kv { display: flex; justify-content: space-between; font-size: 0.84rem; padding: 4px 0; border-bottom: 1px solid rgba(255,255,255,0.04); }
     .kv span:first-child { color: var(--muted); }
+    .sys-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+    .sys-tile { background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.06); border-radius: 12px; padding: 12px 14px; min-width: 0; }
+    .sys-tile .t-label { color: var(--muted); font-size: 0.78rem; letter-spacing: 0.04em; }
+    .sys-tile .t-value { font-size: 1.25rem; font-weight: 650; margin: 4px 0 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .sys-tile .t-sub { color: var(--muted); font-size: 0.8rem; line-height: 1.5; word-break: break-all; }
+    .sys-bar { height: 6px; border-radius: 3px; background: rgba(255,255,255,0.08); margin-top: 8px; overflow: hidden; }
+    .sys-bar > div { height: 100%; border-radius: 3px; background: #38bdf8; width: 0%; transition: width 0.4s; }
     .err-banner {
       display: none; margin-bottom: 12px; padding: 10px 14px; border-radius: 10px;
       background: rgba(239,68,68,0.14); border: 1px solid rgba(239,68,68,0.45); color: #fecaca; font-size: 0.86rem;
@@ -376,6 +383,7 @@
         </div>
       </div>
 
+
       <div class="row2">
         <div><label>夜间开始</label><input id="nightStart" type="time" /></div>
         <div><label>夜间结束</label><input id="nightEnd" type="time" /></div>
@@ -394,14 +402,14 @@
         <input id="chimeEnabled" type="checkbox" />
       </div>
       <div class="switch-row">
-        <span>开机音效 (Gemini 联网就绪后播放原厂 startup0.ogg)</span>
+        <span>开机音效 (Gemini 联网就绪后播放 startup0)</span>
         <input id="greetingEnabled" type="checkbox" />
       </div>
       <div class="switch-row">
-        <span>唤醒本地应答 (原厂提示音，Gemini 连接成功后播放，替代滴声)</span>
+        <span>唤醒本地应答 (本地提示音，Gemini 连接成功后播放，替代滴声)</span>
         <input id="wakeAckEnabled" type="checkbox" />
       </div>
-      <div><label>唤醒应答内容 (原厂 awake 提示音，本地播放不经 Gemini；连接失败播原厂失败提示)</label><input id="wakeAckText" type="text" /></div>
+      <div><label>唤醒应答内容 (本地 awake 提示音，不经 Gemini；连接失败播本地失败提示)</label><input id="wakeAckText" type="text" /></div>
       <div style="margin-top:10px;">
         <label>闹钟铃声</label>
         <div style="display:flex;gap:8px;align-items:center;">
@@ -425,8 +433,24 @@
         <span>启用语音唤醒 (待机时监听)</span>
         <input id="wakeEnabled" type="checkbox" />
       </div>
+      <div class="switch-row" id="sherpaRow">
+        <span>sherpa 二级确认 (关=microWakeWord 直通，仅自研前端)</span>
+        <input id="sherpaConfirm" type="checkbox" />
+      </div>
+      <div class="switch-row" id="wakeRecordRow">
+        <span>唤醒自动录制 (训练数据收集, 仅自研前端)</span>
+        <input id="wakeRecord" type="checkbox" />
+      </div>
+      <div class="switch-row">
+        <span>收音前端 (原厂=turen 波束/AEC, 切换会重启收音服务)</span>
+        <select id="frontendMode" onchange="applyFrontendModeUI(this.value)">
+          <option value="xiaoya">自研 xiaoya-frontend</option>
+          <option value="turen">原厂 turenproc</option>
+        </select>
+      </div>
       <div class="kv" style="margin-top:8px;"><span>唤醒引擎</span><span id="wakeEngine">检测中</span></div>
       <div class="kv"><span>收音链路</span><span id="wakeCapture">检测中</span></div>
+      <div class="kv" id="wakeDetailRow" style="display:none;"><span>状态说明</span><span id="wakeDetail"></span></div>
       <div class="kv"><span>最近唤醒</span><span id="wakeLast">暂无</span></div>
     </div>
 
@@ -586,26 +610,81 @@
 
   <div class="tab-panel" id="panel-system">
     <!-- Save & System Telemetry -->
-    <div class="card full" style="display:flex;flex-wrap:wrap;gap:16px;align-items:center;justify-content:space-between;">
-      <div style="flex:1;min-width:260px;">
-        <div class="kv"><span>内存 (DDR3 224MB)</span><span id="sysMem">--</span></div>
-        <div class="kv"><span>/data 闪存可用</span><span id="sysDisk">--</span></div>
-        <div class="kv"><span>Wi-Fi 状态</span><span id="sysWifi">--</span></div>
-        <div class="kv"><span>运行时间 / 负载 / 蓝牙</span><span id="sysMisc">--</span></div>
+    <div class="card full">
+      <div class="sys-grid">
+        <div class="sys-tile">
+          <div class="t-label">CPU</div>
+          <div class="t-value" id="sysCpu">--</div>
+          <div class="t-sub" id="sysCpuSub">--</div>
+          <div class="sys-bar"><div id="sysCpuBar"></div></div>
+        </div>
+        <div class="sys-tile">
+          <div class="t-label">内存</div>
+          <div class="t-value" id="sysMem">--</div>
+          <div class="t-sub" id="sysMemSub">--</div>
+          <div class="sys-bar"><div id="sysMemBar"></div></div>
+        </div>
+        <div class="sys-tile">
+          <div class="t-label">存储</div>
+          <div class="t-value" id="sysDisk">--</div>
+          <div class="t-sub" id="sysDiskSub">--</div>
+          <div class="sys-bar"><div id="sysDiskBar"></div></div>
+        </div>
+        <div class="sys-tile">
+          <div class="t-label">网络 Wi-Fi</div>
+          <div class="t-value" id="sysWifi">--</div>
+          <div class="t-sub" id="sysWifiSub">--</div>
+        </div>
+        <div class="sys-tile">
+          <div class="t-label">蓝牙</div>
+          <div class="t-value" id="sysBt">--</div>
+          <div class="t-sub" id="sysBtSub">--</div>
+        </div>
+        <div class="sys-tile">
+          <div class="t-label">运行时间</div>
+          <div class="t-value" id="sysUptime">--</div>
+          <div class="t-sub" id="sysUptimeSub">--</div>
+        </div>
       </div>
     </div>
 
-    <!-- Audio pipeline debug -->
+    <!-- Audio pipeline debug: PDM 4-mic -> AEC -> microWakeWord -> socket -->
     <div class="card full">
-      <h2 id="dbgTitle">收音管线调试</h2>
-      <div class="kv"><span id="dbgTapLabel">处理后音频</span><span id="dbgTapConn">--</span></div>
-      <div class="kv"><span>截获流速率</span><span id="dbgTapRate">--</span></div>
-      <div class="kv"><span>截获累计块数</span><span id="dbgTapTotal">--</span></div>
-      <div class="kv"><span>当前电平 RMS / 峰值 (s16)</span><span id="dbgTapLevel">--</span></div>
-      <div class="kv"><span>底噪估计 / 活动门槛 RMS</span><span id="dbgMicGate">--</span></div>
-      <div class="kv"><span>唤醒事件通道 (30200)</span><span id="dbgEvents">--</span></div>
-      <div class="kv"><span>音频路由</span><span id="dbgRoute">--</span></div>
-      <div class="kv"><span>最近会话延迟 (连接)</span><span id="dbgLatencyConnect">--</span></div>
+      <h2 id="dbgTitle">收音管线调试 (wake-daemon)</h2>
+      <div class="sys-grid">
+        <div class="sys-tile">
+          <div class="t-label">收音链路</div>
+          <div class="t-value" id="dbgConn">--</div>
+          <div class="t-sub" id="dbgConnSub">--</div>
+        </div>
+        <div class="sys-tile">
+          <div class="t-label" id="dbgAecLabel">AEC 回声消除</div>
+          <div class="t-value" id="dbgAec">--</div>
+          <div class="t-sub" id="dbgAecSub">--</div>
+        </div>
+        <div class="sys-tile">
+          <div class="t-label">VAD 语音活动</div>
+          <div class="t-value" id="dbgVad">--</div>
+          <div class="t-sub" id="dbgVadSub">--</div>
+        </div>
+        <div class="sys-tile">
+          <div class="t-label" id="dbgMwwLabel">microWakeWord 概率</div>
+          <div class="t-value" id="dbgMww">--</div>
+          <div class="t-sub" id="dbgMwwSub">--</div>
+          <div class="sys-bar"><div id="dbgMwwBar"></div></div>
+        </div>
+        <div class="sys-tile">
+          <div class="t-label" id="dbgKwsLabel">microWakeWord 唤醒</div>
+          <div class="t-value" id="dbgKws">--</div>
+          <div class="t-sub" id="dbgKwsSub">--</div>
+        </div>
+        <div class="sys-tile">
+          <div class="t-label">帧与错误</div>
+          <div class="t-value" id="dbgFrames">--</div>
+          <div class="t-sub" id="dbgFramesSub">--</div>
+        </div>
+      </div>
+      <div class="kv" style="margin-top:12px"><span>最近会话延迟 (连接)</span><span id="dbgLatencyConnect">--</span></div>
       <div class="kv"><span>最近会话延迟 (首响)</span><span id="dbgLatencyAnswer">--</span></div>
     </div>
   </div>
@@ -680,7 +759,7 @@ async function postJSON(url, body) {
 function onVolSlide(v) {
   document.getElementById('volVal').textContent = v;
 }
-// The raw Master scale is the stock 120~220 on every frontend;
+// The raw Master scale is 120~220;
 // the backend reports it as volume_min/volume_max and the
 // slider spans exactly that range.
 function applyVolRange(s) {
@@ -783,7 +862,7 @@ function syncIdleDisplay(connected, idle) {
   renderGeminiBadge();
 }
 
-setInterval(renderGeminiBadge, 250);
+setInterval(renderGeminiBadge, 1000);
 
 function applySnapshot(s) {
   currentSnap = s;
@@ -855,43 +934,116 @@ function updateMeters(mic, spk) {
   document.getElementById('spkFill').style.width = sp + '%';
 }
 
+// Sherpa confirmation only exists in the self-developed
+// frontend; in stock turen mode hide+disable the switch so it
+// cannot be mistaken for a turen setting. Driven by the live
+// mode (status) and by the select before saving.
+function applyFrontendModeUI(mode) {
+  const row = document.getElementById('sherpaRow');
+  const box = document.getElementById('sherpaConfirm');
+  if (!row || !box) return;
+  const turen = mode === 'turen';
+  row.style.display = turen ? 'none' : '';
+  box.disabled = turen;
+}
+
 function updateSystem(sys, bt, wake, dbg) {
   if (sys) {
-    document.getElementById('sysMem').textContent = `${sys.mem_used_mb} / ${sys.mem_total_mb} MB (可用 ${sys.mem_avail_mb} MB)`;
-    document.getElementById('sysDisk').textContent = `剩余 ${sys.disk_free_mb} / ${sys.disk_total_mb} MB`;
-    document.getElementById('sysWifi').textContent = `${sys.wifi_ssid || '-'} (${sys.wifi_ip || '-'}, ${sys.wifi_signal_dbm || 0} dBm)`;
+    const pct = (used, total) => total > 0 ? Math.min(100, Math.round(used / total * 100)) : 0;
+    const fmtMB = mb => mb >= 1024 ? (mb / 1024).toFixed(1) + ' GB' : mb + ' MB';
+    const cpuPct = sys.cpu_usage_pct >= 0 ? Math.round(sys.cpu_usage_pct) : null;
+    document.getElementById('sysCpu').textContent = cpuPct === null ? '--' : cpuPct + '%';
+    document.getElementById('sysCpuSub').textContent = `${sys.cpu_cores || '-'} 核 · 负载 ${sys.load1?.toFixed(2) ?? '-'} / ${sys.load5?.toFixed(2) ?? '-'} / ${sys.load15?.toFixed(2) ?? '-'} (1/5/15 分钟)`;
+    document.getElementById('sysCpuBar').style.width = (cpuPct || 0) + '%';
+    document.getElementById('sysMem').textContent = `${sys.mem_used_mb} / ${sys.mem_total_mb} MB`;
+    document.getElementById('sysMemSub').textContent = `可用 ${sys.mem_avail_mb} MB · 已用 ${pct(sys.mem_used_mb, sys.mem_total_mb)}%`;
+    document.getElementById('sysMemBar').style.width = pct(sys.mem_used_mb, sys.mem_total_mb) + '%';
+    const diskUsed = Math.max(0, (sys.disk_total_mb || 0) - (sys.disk_free_mb || 0));
+    document.getElementById('sysDisk').textContent = sys.disk_total_mb ? `剩余 ${fmtMB(sys.disk_free_mb)}` : '--';
+    document.getElementById('sysDiskSub').textContent = sys.disk_total_mb ? `${sys.disk_path || ''} · 共 ${fmtMB(sys.disk_total_mb)} · 已用 ${pct(diskUsed, sys.disk_total_mb)}%` : '无数据';
+    document.getElementById('sysDiskBar').style.width = pct(diskUsed, sys.disk_total_mb) + '%';
+    document.getElementById('sysWifi').textContent = sys.wifi_ssid || '未连接';
+    document.getElementById('sysWifiSub').textContent = [sys.wifi_ip, sys.wifi_signal_dbm ? sys.wifi_signal_dbm + ' dBm' : '', sys.wifi_mac].filter(Boolean).join(' · ') || '无数据';
     const btTxt = bt && bt.a2dp_active ? 'A2DP 开启' : (bt && bt.server_running ? '待机' : '关闭');
-    document.getElementById('sysMisc').textContent = `${Math.floor((sys.uptime_sec||0)/60)} 分钟 · 负载 ${sys.load_avg || '-'} · 蓝牙 ${btTxt}`;
+    document.getElementById('sysBt').textContent = btTxt;
+    document.getElementById('sysBtSub').textContent = bt && bt.a2dp_active ? '正在播放蓝牙音频' : (bt && bt.server_running ? '等待连接' : '蓝牙服务未运行');
+    const upMin = Math.floor((sys.uptime_sec || 0) / 60);
+    document.getElementById('sysUptime').textContent = upMin >= 1440 ? Math.floor(upMin / 1440) + ' 天 ' + Math.floor(upMin % 1440 / 60) + ' 小时' : upMin >= 60 ? Math.floor(upMin / 60) + ' 小时 ' + (upMin % 60) + ' 分钟' : upMin + ' 分钟';
+    document.getElementById('sysUptimeSub').textContent = '自开机累计';
   }
   if (wake) {
     const kb = document.getElementById('wakeBadge');
-    if (!wake.enabled) {
+    const turen = wake.frontend_mode === 'turen';
+    if (!wake.enabled || wake.status === 'disabled') {
       kb.textContent = '已关闭';
       kb.style.borderColor = '#64748b';
     } else if (wake.ready) {
-      kb.textContent = '监听中';
+      kb.textContent = turen ? '原厂监听中' : '监听中';
       kb.style.borderColor = '#10d876';
     } else {
-      kb.textContent = '异常';
+      kb.textContent = turen ? '原厂前端异常' : '自研前端异常';
       kb.style.borderColor = '#ef4444';
     }
     document.getElementById('wakeEngine').textContent = wake.engine || '--';
     document.getElementById('wakeCapture').textContent = wake.capture_path || '--';
-    const isWake = wake.frontend === 'wake';
-    document.getElementById('dbgTitle').textContent = isWake ? '收音管线调试 (wake-daemon)' : '收音管线调试 (原厂 turen)';
-    document.getElementById('dbgTapLabel').textContent = isWake ? '处理后音频 (daemon socket)' : '处理后音频截获 (30003)';
+    const detailRow = document.getElementById('wakeDetailRow');
+    if (wake.detail) {
+      detailRow.style.display = '';
+      document.getElementById('wakeDetail').textContent = wake.detail;
+    } else {
+      detailRow.style.display = 'none';
+    }
+    applyFrontendModeUI(turen ? 'turen' : 'xiaoya');
     document.getElementById('wakeLast').textContent = wake.last_keyword
       ? `${wake.last_keyword} (${wake.last_triggered_at || ''})`
       : '暂无';
   }
-  if (dbg) {
-    document.getElementById('dbgTapConn').textContent = dbg.tap_connected ? '已连接' : '未连接';
-    document.getElementById('dbgTapRate').textContent = `${dbg.tap_blocks_per_sec || 0} 块/秒 (正常约 100)`;
-    document.getElementById('dbgTapTotal').textContent = `${dbg.tap_total_blocks || 0}`;
-    document.getElementById('dbgTapLevel').textContent = `${Math.round(dbg.tap_rms || 0)} / ${Math.round(dbg.tap_peak || 0)}`;
-    document.getElementById('dbgMicGate').textContent = `${Math.round(dbg.mic_floor_rms || 0)} / ${Math.round(dbg.mic_threshold_rms || 0)}`;
-    document.getElementById('dbgEvents').textContent = dbg.turen_events_connected ? '已连接' : '未连接';
-    document.getElementById('dbgRoute').textContent = dbg.route === 'session' ? '会话中 (流送 Gemini)' : dbg.route === 'preroll' ? '预缓冲中 (连接/应答期间存话)' : '待机 (流不送出)';
+  if (dbg && dbg.frontend_mode === 'turen') {
+    document.getElementById('dbgTitle').textContent = '收音管线调试 (原厂 turenproc)';
+    document.getElementById('dbgConn').textContent = dbg.daemon_connected ? '30200 已监听' : '30200 未监听';
+    document.getElementById('dbgConnSub').textContent =
+      'PDM 4麦+回采参考 → 原厂波束/AEC/NS → 原厂 CTC 唤醒 · BF.out 30003';
+    document.getElementById('dbgAecLabel').textContent = '原厂波束/AEC';
+    document.getElementById('dbgAec').textContent = dbg.daemon_connected ? '工作中 (原厂链内)' : '未运行';
+    document.getElementById('dbgAecSub').textContent = '原厂链不提供 ERLE/电平遥测';
+    document.getElementById('dbgVad').textContent = '--';
+    document.getElementById('dbgVadSub').textContent = '原厂 VAD 在 turenproc 内，无遥测';
+    document.getElementById('dbgMwwLabel').textContent = '原厂 CTC 唤醒';
+    document.getElementById('dbgMww').textContent = '--';
+    document.getElementById('dbgMwwSub').textContent = '无 microWakeWord 概率；唤醒事件走 30200';
+    document.getElementById('dbgMwwBar').style.width = '0%';
+    document.getElementById('dbgKwsLabel').textContent = '原厂唤醒事件';
+    document.getElementById('dbgKws').textContent = '--';
+    document.getElementById('dbgKwsSub').textContent = '真人唤醒验收待测 (30200 LocalAwake)';
+    document.getElementById('dbgFrames').textContent = '--';
+    document.getElementById('dbgFramesSub').textContent = '原厂链无帧计数遥测';
+  } else if (dbg) {
+    document.getElementById('dbgTitle').textContent = '收音管线调试 (wake-daemon)';
+    document.getElementById('dbgAecLabel').textContent = 'AEC 回声消除';
+    document.getElementById('dbgMwwLabel').textContent = 'microWakeWord 概率';
+    document.getElementById('dbgKwsLabel').textContent = 'microWakeWord 唤醒';
+    const db = v => (v === undefined || v === null) ? '--' : v.toFixed(1) + ' dB';
+    const route = dbg.route === 'session' ? '会话中 (流送 Gemini)' : dbg.route === 'preroll' ? '预缓冲中 (连接/应答期间存话)' : '待机 (流不送出)';
+    document.getElementById('dbgConn').textContent = dbg.daemon_connected ? '已连接' : '未连接';
+    document.getElementById('dbgConnSub').textContent =
+      `PDM 4麦 → AEC → microWakeWord · 模式 ${dbg.daemon_mode || '--'} · ${route}`;
+    document.getElementById('dbgAec').textContent =
+      dbg.aec === 'engaged' ? '工作中' : dbg.aec === 'bypass' ? '待机 (无参考)' : dbg.aec === 'off' ? '关闭' : '--';
+    document.getElementById('dbgAecSub').textContent =
+      `ERLE 窗 ${db(dbg.erle_win_db)} · 累计 ${db(dbg.erle_cum_db)} · 参考 ${db(dbg.ref_db)} · 原始 ${db(dbg.raw_db)}`;
+    document.getElementById('dbgVad').textContent = dbg.vad === 'speech' ? '说话中' : dbg.vad ? '安静' : '--';
+    document.getElementById('dbgVadSub').textContent =
+      `清洁电平 ${db(dbg.rms_db)} · 底噪 ${db(dbg.floor_db)} · 门槛 ${db(dbg.thr_db)} · 活动门 RMS ${Math.round(dbg.mic_floor_rms || 0)}/${Math.round(dbg.mic_threshold_rms || 0)}`;
+    const prob = dbg.mww_prob || 0;
+    document.getElementById('dbgMww').textContent = prob.toFixed(3);
+    document.getElementById('dbgMwwSub').textContent =
+      `滑窗平均 ${(dbg.mww_avg || 0).toFixed(3)} · 触发 ${dbg.mww_triggers || 0} · ${dbg.sherpa_confirm ? 'sherpa 确认开 · 拒绝 ' + (dbg.mww_rejects || 0) : 'cutoff 0.85 直通判定'}`;
+    document.getElementById('dbgMwwBar').style.width = Math.min(100, prob * 100) + '%';
+    document.getElementById('dbgKws').textContent = `唤醒 ${dbg.wakes || 0} 次`;
+    document.getElementById('dbgKwsSub').textContent = `语音段 ${dbg.segments || 0} · 电平 RMS/峰值 ${Math.round(dbg.mic_rms || 0)}/${Math.round(dbg.mic_peak || 0)}`;
+    document.getElementById('dbgFrames').textContent = `${dbg.frames || 0} 帧`;
+    document.getElementById('dbgFramesSub').textContent =
+      `daemon 累计 ${dbg.daemon_frames || 0} · xruns ${dbg.xruns || 0} · 丢弃 ${dbg.dropped || 0}`;
     const lat = dbg.latency || {};
     const fmtMs = v => (v === undefined || v === null || v < 0) ? '--' : (v >= 1000 ? (v / 1000).toFixed(2) + 's' : v + 'ms');
     document.getElementById('dbgLatencyConnect').textContent = lat.source
@@ -1251,6 +1403,10 @@ function populateForm(s) {
 
   const k = s.config.wake_word || {};
   document.getElementById('wakeEnabled').checked = k.enabled !== false;
+  document.getElementById('sherpaConfirm').checked = !!k.sherpa_confirm;
+  document.getElementById('wakeRecord').checked = k.wake_record !== false;
+  document.getElementById('frontendMode').value = k.frontend_mode === 'turen' ? 'turen' : 'xiaoya';
+  applyFrontendModeUI(document.getElementById('frontendMode').value);
 
   const m = s.config.music || {};
   document.getElementById('musicUrl').value = m.url || '';
@@ -1304,7 +1460,10 @@ async function saveConfig() {
       night_brightness: parseInt(document.getElementById('nightBrightness').value, 10) || 0
     },
     wake_word: {
-      enabled: document.getElementById('wakeEnabled').checked
+      enabled: document.getElementById('wakeEnabled').checked,
+      sherpa_confirm: document.getElementById('sherpaConfirm').checked,
+      wake_record: document.getElementById('wakeRecord').checked,
+      frontend_mode: document.getElementById('frontendMode').value
     },
     music: {
       url: document.getElementById('musicUrl').value.trim()
@@ -1577,6 +1736,7 @@ async function commitMusicSeek(val) {
 }
 
 async function refreshMusicStatus() {
+  if (document.hidden) return;
   const badge = document.getElementById('musicBadge');
   try {
     const res = await fetch('/api/music/status');

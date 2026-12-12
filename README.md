@@ -1,5 +1,6 @@
 # 晓雅 Mini (`AI-002`) — Gemini Live AI 智能音箱改造
 
+主线系统（内核/rootfs/唤醒/AEC）构建总手册：~/workspace/xiaoya-kernel/BUILD.md；xiaoya-ai 构建部署见其 §8。
 将闲置/断服的 **喜马拉雅 晓雅 Mini（型号 `AI-002`）** 改造为一台完全自主可控的 **Gemini Live 实时语音 AI 音箱**：**免刷机、零变砖风险**，保留原厂硬件音频链路与外壳音腔，替换原厂 Rokid 封闭服务，通过网页后台自由配置人设、音色、灯效与蓝牙模式。
 
 ---
@@ -173,7 +174,7 @@ cd searxng && docker compose up -d
   - [x] 汽水音乐端到端落地：PVE Docker 部署 `sodam-svc`（`medium` 音质 + 下一首自动预缓存），音箱侧独立 `48kHz` 立体声 `pacat` 播放通道（`internal/music`）、对话自动暂停/恢复仲裁、点歌/切歌后自动退出对话、Web 后台「音乐」页扫码登录与播控
   - [x] 原厂开机音效：Gemini Live 联网就绪后本地播放 `/etc/activation/custom/res/startup0.ogg`
   - 通过 Gemini Function Calling / MCP 接入 Home Assistant 与局域网设备控制
-- [ ] **Phase 5 — 多助手分流（小雅小雅 / 魔镜魔镜 / 贾维斯）**
+- [ ] **Phase 5 — 多助手分流（小雅小雅 / 贾维斯）**（注：魔镜魔镜为助手自行添加、用户从未要求，2026-12-11 已移除）
   - 三唤醒词分流：本地命令层、Gemini 对话与数字管家、Muse 代理（Gadget SDK），设计见 [`docs/voice-assistants.md`](docs/voice-assistants.md)
 - [ ] **Phase 6 — 工具执行下沉 NUC（MCP 式工具服务）**
   - 查询类工具迁至 NUC 工具服务，音箱经 `tools/list` + `tools/call` 动态获取声明与执行结果，此后加查询类功能不再刷机；设计与待规划项见 §9

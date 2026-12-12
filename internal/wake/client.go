@@ -1,8 +1,8 @@
-// Package wake is the client for the mainline wake-demo daemon's
-// Unix socket (/run/xiaoya-audio.sock): the daemon owns capture,
-// VAD, KWS and (later) AEC, and streams wake events plus processed
-// 40 ms s16le 16 kHz mono frames — the same frame spec the stock
-// turen tap delivers, so the controller routing is unchanged.
+// Package wake is the client for the wake-daemon's Unix socket
+// (/run/xiaoya-audio.sock): the daemon owns the whole capture
+// pipeline (PDM 4-mic mixdown, SpeexDSP AEC, VAD, microWakeWord,
+// microWakeWord) and streams wake events, AEC-cleaned 40 ms s16le
+// 16 kHz mono frames, and 1 Hz pipeline telemetry.
 // Wire format: 16-byte little-endian header (magic 0x5841, version,
 // type, payload len, flags, seq, t_ms) + payload; control payloads
 // are JSON, audio payloads are raw PCM. See WAKE-IPC-AEC.md §3.
@@ -19,8 +19,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"xiaoya-ai/internal/turen"
 )
 
 const (
@@ -37,19 +35,46 @@ const (
 	msgAck     = 6
 )
 
-// Stats is a point-in-time view for the admin debug panel.
+// Frame is one AEC-cleaned 40 ms mono mic frame from the daemon.
+// The payload is exclusively owned by the receiver.
+type Frame struct {
+	PCM  []byte
+	RMS  float64
+	Peak float64
+}
+
+// Stats is a point-in-time view for the admin debug panel: link
+// state plus the daemon's 1 Hz pipeline telemetry snapshot.
 type Stats struct {
-	Connected   bool
-	Engine      string
-	Keywords    []string
-	Frames      uint64
-	DroppedSeq  uint64
-	RMS         float64
-	Peak        float64
-	LastFrameAt time.Time
-	DaemonMode  string
-	VAD         string
-	FloorDB     float64
+	Connected     bool
+	Engine        string
+	Keywords      []string
+	Frames        uint64
+	DroppedSeq    uint64
+	RMS           float64
+	Peak          float64
+	LastFrameAt   time.Time
+	DaemonMode    string
+	VAD           string
+	FloorDB       float64 // normalised BfOut scale
+	ThrDB         float64
+	RmsDB         float64
+	RawDB         float64
+	RefDB         float64
+	GainDB        float64 // frozen wake-normalisation gain
+	AEC           string  // "engaged" | "bypass" | "off"
+	ErleWinDB     float64
+	ErleCumDB     float64
+	MwwProb       float64
+	MwwAvg        float64
+	MwwTriggers   int64
+	MwwRejects    int64
+	SherpaConfirm bool
+	DaemonFrames  int64
+	Wakes         int64
+	Segments      int64
+	Xruns         int64
+	Dropped       int64
 }
 
 // Client maintains the daemon connection, reconnecting forever
@@ -58,24 +83,42 @@ type Stats struct {
 type Client struct {
 	Socket  string // empty means DefaultSocket
 	OnWake  func(keyword string)
-	OnFrame func(turen.TapFrame)
+	OnFrame func(Frame)
 
 	connected atomic.Bool
 
-	mu          sync.Mutex
-	conn        net.Conn
-	engine      string
-	keywords    []string
-	frames      uint64
-	droppedSeq  uint64
-	lastSeq     uint32
-	seqSeen     bool
-	rms, peak   float64
-	lastFrameAt time.Time
-	daemonMode  string
-	vad         string
-	floorDB     float64
-	writeMu     sync.Mutex
+	mu            sync.Mutex
+	conn          net.Conn
+	engine        string
+	keywords      []string
+	frames        uint64
+	droppedSeq    uint64
+	lastSeq       uint32
+	seqSeen       bool
+	rms, peak     float64
+	lastFrameAt   time.Time
+	daemonMode    string
+	vad           string
+	floorDB       float64
+	thrDB         float64
+	rmsDB         float64
+	rawDB         float64
+	refDB         float64
+	gainDB        float64
+	aec           string
+	erleWinDB     float64
+	erleCumDB     float64
+	mwwProb       float64
+	mwwAvg        float64
+	mwwTriggers   int64
+	mwwRejects    int64
+	sherpaConfirm bool
+	daemonFrames  int64
+	wakes         int64
+	segments      int64
+	xruns         int64
+	dropped       int64
+	writeMu       sync.Mutex
 }
 
 func (c *Client) Connected() bool { return c.connected.Load() }
@@ -89,6 +132,14 @@ func (c *Client) Stats() Stats {
 		Frames:   c.frames, DroppedSeq: c.droppedSeq,
 		RMS: c.rms, Peak: c.peak, LastFrameAt: c.lastFrameAt,
 		DaemonMode: c.daemonMode, VAD: c.vad, FloorDB: c.floorDB,
+		ThrDB: c.thrDB, RmsDB: c.rmsDB, RawDB: c.rawDB, RefDB: c.refDB,
+		GainDB: c.gainDB,
+		AEC:    c.aec, ErleWinDB: c.erleWinDB, ErleCumDB: c.erleCumDB,
+		MwwProb: c.mwwProb, MwwAvg: c.mwwAvg,
+		MwwTriggers: c.mwwTriggers, MwwRejects: c.mwwRejects,
+		SherpaConfirm: c.sherpaConfirm,
+		DaemonFrames:  c.daemonFrames, Wakes: c.wakes,
+		Segments: c.segments, Xruns: c.xruns, Dropped: c.dropped,
 	}
 }
 
@@ -97,6 +148,24 @@ func (c *Client) Stats() Stats {
 // mode is re-sent on reconnect via the caller's periodic sync.
 func (c *Client) SetMode(mode string) {
 	payload, _ := json.Marshal(map[string]string{"cmd": "set_mode", "mode": mode})
+	c.writeFrame(msgControl, 0, payload)
+}
+
+// SetSherpaConfirm toggles the daemon's optional sherpa
+// secondary confirmation (default off = pure microWakeWord).
+func (c *Client) SetSherpaConfirm(enabled bool) {
+	payload, _ := json.Marshal(map[string]any{
+		"cmd": "set_sherpa_confirm", "enabled": enabled,
+	})
+	c.writeFrame(msgControl, 0, payload)
+}
+
+// SetWakeRecord toggles daemon wake-clip auto-recording
+// (training-data collection; web switch, default on).
+func (c *Client) SetWakeRecord(enabled bool) {
+	payload, _ := json.Marshal(map[string]any{
+		"cmd": "set_wake_record", "enabled": enabled,
+	})
 	c.writeFrame(msgControl, 0, payload)
 }
 
@@ -247,17 +316,43 @@ func (c *Client) handle(typ byte, seq uint32, payload []byte) {
 		c.lastFrameAt = time.Now()
 		c.mu.Unlock()
 		if c.OnFrame != nil {
-			c.OnFrame(turen.TapFrame{PCM: payload, RMS: rms, Peak: peak})
+			c.OnFrame(Frame{PCM: payload, RMS: rms, Peak: peak})
 		}
 	case msgStatus:
 		var s struct {
-			VAD     string  `json:"vad"`
-			Mode    string  `json:"mode"`
-			FloorDB float64 `json:"floor_db"`
+			VAD           string  `json:"vad"`
+			Mode          string  `json:"mode"`
+			FloorDB       float64 `json:"floor_db"`
+			ThrDB         float64 `json:"thr_db"`
+			RmsDB         float64 `json:"rms_db"`
+			RawDB         float64 `json:"raw_db"`
+			RefDB         float64 `json:"ref_db"`
+			GainDB        float64 `json:"gain_db"`
+			AEC           string  `json:"aec"`
+			ErleWinDB     float64 `json:"erle_win_db"`
+			ErleCumDB     float64 `json:"erle_cum_db"`
+			MwwProb       float64 `json:"mww_prob"`
+			MwwAvg        float64 `json:"mww_avg"`
+			MwwTriggers   int64   `json:"mww_triggers"`
+			MwwRejects    int64   `json:"mww_rejects"`
+			SherpaConfirm bool    `json:"sherpa_confirm"`
+			Frames        int64   `json:"frames"`
+			Wakes         int64   `json:"wakes"`
+			Segments      int64   `json:"segments"`
+			Xruns         int64   `json:"xruns"`
+			Dropped       int64   `json:"dropped"`
 		}
 		if json.Unmarshal(payload, &s) == nil {
 			c.mu.Lock()
 			c.vad, c.daemonMode, c.floorDB = s.VAD, s.Mode, s.FloorDB
+			c.thrDB, c.rmsDB, c.rawDB, c.refDB = s.ThrDB, s.RmsDB, s.RawDB, s.RefDB
+			c.gainDB = s.GainDB
+			c.aec, c.erleWinDB, c.erleCumDB = s.AEC, s.ErleWinDB, s.ErleCumDB
+			c.mwwProb, c.mwwAvg = s.MwwProb, s.MwwAvg
+			c.mwwTriggers, c.mwwRejects = s.MwwTriggers, s.MwwRejects
+			c.sherpaConfirm = s.SherpaConfirm
+			c.daemonFrames, c.wakes, c.segments = s.Frames, s.Wakes, s.Segments
+			c.xruns, c.dropped = s.Xruns, s.Dropped
 			c.mu.Unlock()
 		}
 	case msgAck:

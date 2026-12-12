@@ -97,11 +97,40 @@ func (c *Controller) MusicPause(ctx context.Context) error {
 	return c.musicClient.Pause(ctx)
 }
 
+// stoppedQueueIndex reports the queue entry to restart when the
+// service is fully stopped. sodam-svc's /resume only un-pauses a
+// paused stream; after /stop it is a no-op (returns ok, stays
+// stopped), so "play" must re-start the current queue entry —
+// the same thing /next does implicitly by advancing.
+func stoppedQueueIndex(st music.Status) (int, bool) {
+	if st.State != "stopped" || st.QueueLen <= 0 {
+		return 0, false
+	}
+	idx := st.QueueIndex
+	if idx < 0 {
+		idx = 0
+	}
+	if idx >= st.QueueLen {
+		idx = st.QueueLen - 1
+	}
+	return idx, true
+}
+
 func (c *Controller) MusicResume(ctx context.Context) error {
 	if !c.musicClient.Configured() {
 		return fmt.Errorf("未配置音乐服务地址")
 	}
-	if err := c.musicClient.Resume(ctx); err != nil {
+	if st, err := c.musicClient.Status(ctx); err == nil {
+		if idx, stopped := stoppedQueueIndex(st); stopped {
+			if err := c.musicClient.PlayIndex(ctx, idx); err != nil {
+				return err
+			}
+		} else if st.State == "stopped" {
+			return fmt.Errorf("暂无播放队列")
+		} else if err := c.musicClient.Resume(ctx); err != nil {
+			return err
+		}
+	} else if err := c.musicClient.Resume(ctx); err != nil {
 		return err
 	}
 	c.mu.Lock()
@@ -120,6 +149,25 @@ func (c *Controller) MusicStop(ctx context.Context) error {
 		return fmt.Errorf("未配置音乐服务地址")
 	}
 	return c.musicClient.Stop(ctx)
+}
+
+// MusicPlayIndex plays a queue entry by index. Like every other
+// play path it must start the local stream player: telling only
+// sodam-svc to play leaves the speaker silent and, worse, the
+// wake-time pause (keyed on the local player being active) never
+// fires.
+func (c *Controller) MusicPlayIndex(ctx context.Context, index int) error {
+	if !c.musicClient.Configured() {
+		return fmt.Errorf("未配置音乐服务地址")
+	}
+	if err := c.musicClient.PlayIndex(ctx, index); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	c.musicPausedByConv = false
+	c.mu.Unlock()
+	c.musicPlayer.Start(c.musicClient.URL())
+	return nil
 }
 
 func (c *Controller) MusicNext(ctx context.Context) error {

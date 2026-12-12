@@ -56,20 +56,15 @@ type GeminiConfig struct {
 }
 
 type AudioConfig struct {
-	// Frontend selects the mic/wake source: "turen" (stock
-	// firmware, default) or "wake" (mainline wake-demo daemon
-	// over a Unix socket, see WAKE-IPC-AEC.md). Read once at
-	// startup; changing it needs a restart.
-	Frontend string `json:"frontend"`
-	// WakeSocket is the wake daemon socket path (frontend=wake).
+	// WakeSocket is the wake-daemon socket path (the only mic /
+	// wake source; see WAKE-IPC-AEC.md).
 	WakeSocket string `json:"wake_socket"`
 	// MixerControl is the amixer control name for volume
-	// (stock "Master", mainline "AD82584F Master").
+	// ("AD82584F Master" on this hardware).
 	MixerControl string `json:"mixer_control"`
-	// EchoGate sends silence to Gemini while local playback is
-	// sounding (half-duplex guard until AEC is calibrated).
-	// Mainline default on via config; stock default off.
-	EchoGate bool `json:"echo_gate"`
+	// No echo gate: full duplex. Playback echo is cancelled by
+	// the wake daemon AEC (SpeexDSP) before audio reaches here;
+	// a half-duplex silence gate would defeat barge-in.
 	// PrerollSeedMs seeds wake pre-roll from the rolling frame
 	// ring so speech overlapping the wake word is not lost.
 	PrerollSeedMs   int    `json:"preroll_seed_ms"`
@@ -86,6 +81,8 @@ type AudioConfig struct {
 	AlarmSound     string `json:"alarm_sound"`
 }
 
+// LEDConfig drives the 12-LED RGB ring (36 SN3236 channels):
+// per-state colours, scaled by the global Brightness.
 type LEDConfig struct {
 	Brightness       int    `json:"brightness"`
 	IdleGlow         bool   `json:"idle_glow"`
@@ -99,12 +96,23 @@ type LEDConfig struct {
 	NightBrightness  int    `json:"night_brightness"`
 }
 
-// WakeWordConfig controls the stock turen wake engine subscription.
-// The engine (turenproc) and its wake word (晓雅晓雅) are fixed by
-// the stock firmware; the only app-side choice is whether wake
-// events start a conversation.
+// WakeWordConfig controls whether wake-daemon keyword hits
+// (小雅小雅) starts a conversation.
 type WakeWordConfig struct {
 	Enabled bool `json:"enabled"`
+	// SherpaConfirm: true (default) = mww trigger must be
+	// confirmed by sherpa secondary confirmation in the daemon
+	// (lazy-loaded there); false = pure microWakeWord direct.
+	SherpaConfirm bool `json:"sherpa_confirm"`
+	// WakeRecord: true (default) = daemon auto-records each
+	// wake clip (trigger beam + mono) for training data.
+	WakeRecord bool `json:"wake_record"`
+	// FrontendMode selects which capture/wake frontend owns the
+	// mic: "xiaoya" (default, xiaoya-frontend microWakeWord chain)
+	// or "turen" (stock turenproc backport, 30200 wake events +
+	// 30003 BF.out tap). The two services are mutually exclusive;
+	// ApplyConfig starts the selected one on change.
+	FrontendMode string `json:"frontend_mode"`
 }
 
 type MusicConfig struct {
@@ -185,15 +193,14 @@ func DefaultConfig() Config {
 			PresetID:              presets[0].ID,
 			GoogleSearch:          false,
 			ThinkingLevel:         "low",
-			SessionIdleTimeoutSec: 120,
+			SessionIdleTimeoutSec: 45,
 			ResumeTTLMinutes:      intPtr(10),
 			AgentMode:             "direct",
 			AgentModel:            "gemini-3-flash-preview",
 		},
 		Audio: AudioConfig{
-			Frontend:        "turen",
 			WakeSocket:      "/run/xiaoya-audio.sock",
-			MixerControl:    "Master",
+			MixerControl:    "AD82584F Master",
 			PrerollSeedMs:   800,
 			Volume:          170,
 			ChimeEnabled:    true,
@@ -201,12 +208,12 @@ func DefaultConfig() Config {
 			GreetingText:    "Hi，我是小雅",
 			WakeAckEnabled:  true,
 			WakeAckText:     "我在",
-			AlarmSound:      "/usr/lua/applications/activation/res/alarm_default_ringtone.mp3",
+			AlarmSound:      "/usr/local/share/sounds/alarm-default.wav",
 		},
 		LED: LEDConfig{
 			Brightness:       180,
 			IdleGlow:         true,
-			IdleColor:        "#ffffff",
+			IdleColor:        "#102838",
 			ListeningColor:   "#00ff00",
 			ThinkingColor:    "#2078ff",
 			SpeakingColor:    "#2078ff",
@@ -216,7 +223,10 @@ func DefaultConfig() Config {
 			NightBrightness:  0,
 		},
 		WakeWord: WakeWordConfig{
-			Enabled: true,
+			Enabled:       true,
+			SherpaConfirm: true,
+			WakeRecord:    true,
+			FrontendMode:  "xiaoya",
 		},
 	}
 }
@@ -275,13 +285,12 @@ func (c *Config) normalize() {
 		*c.Gemini.ResumeTTLMinutes = 120
 	}
 
-	if c.Audio.Frontend != "wake" {
-		c.Audio.Frontend = "turen"
-	}
 	if strings.TrimSpace(c.Audio.WakeSocket) == "" {
 		c.Audio.WakeSocket = def.Audio.WakeSocket
 	}
-	if strings.TrimSpace(c.Audio.MixerControl) == "" {
+	if strings.TrimSpace(c.Audio.MixerControl) == "" || c.Audio.MixerControl == "Master" {
+		// "Master" was the stock-firmware control name; the only
+		// volume control on this hardware is AD82584F Master.
 		c.Audio.MixerControl = def.Audio.MixerControl
 	}
 	if c.Audio.PrerollSeedMs < 0 {
@@ -322,6 +331,13 @@ func (c *Config) normalize() {
 	}
 	if !isHexColor(c.LED.SpeakingColor) {
 		c.LED.SpeakingColor = def.LED.SpeakingColor
+	}
+	// Migrate the stock alarm path to the shipped wav.
+	if c.Audio.AlarmSound == "/usr/lua/applications/activation/res/alarm_default_ringtone.mp3" {
+		c.Audio.AlarmSound = def.Audio.AlarmSound
+	}
+	if c.WakeWord.FrontendMode != "turen" {
+		c.WakeWord.FrontendMode = "xiaoya"
 	}
 	if c.LED.NightStart == "" {
 		c.LED.NightStart = def.LED.NightStart

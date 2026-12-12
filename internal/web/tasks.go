@@ -124,13 +124,16 @@ type alarmSoundOption struct {
 	Custom bool   `json:"custom,omitempty"`
 }
 
+// Built-in alarm sounds ship in the rootfs under
+// /usr/local/share/sounds (transcoded to 24kHz mono wav; the
+// speaker has no ffmpeg for compressed formats).
 var builtInAlarmSounds = []alarmSoundOption{
-	{Name: "原厂默认闹钟", Path: "/usr/lua/applications/activation/res/alarm_default_ringtone.mp3"},
-	{Name: "原厂铃声 · Altair", Path: "/etc/activation/custom/res/Altair.ogg"},
-	{Name: "原厂铃声 · Canopus", Path: "/etc/activation/custom/res/Canopus.ogg"},
-	{Name: "原厂来电铃声", Path: "/etc/activation/custom/res/ring_incomming.ogg"},
-	{Name: "原厂提示音 · boot", Path: "/etc/activation/custom/res/boot.ogg"},
-	{Name: "原厂开机音 · startup0", Path: "/etc/activation/custom/res/startup0.ogg"},
+	{Name: "默认闹钟", Path: "/usr/local/share/sounds/alarm-default.wav"},
+	{Name: "铃声 · Altair", Path: "/usr/local/share/sounds/altair.wav"},
+	{Name: "铃声 · Canopus", Path: "/usr/local/share/sounds/canopus.wav"},
+	{Name: "来电铃声", Path: "/usr/local/share/sounds/ring-incoming.wav"},
+	{Name: "提示音 · boot", Path: "/usr/local/share/boot.wav"},
+	{Name: "开机音 · startup0", Path: "/usr/local/share/sounds/startup0.wav"},
 }
 
 func (s *Server) ringtonesDir() string {
@@ -151,9 +154,6 @@ func (s *Server) handleAlarmSounds(w http.ResponseWriter, r *http.Request) {
 		if _, err := os.Stat(opt.Path); err == nil {
 			out = append(out, opt)
 		}
-	}
-	if len(out) == 0 {
-		out = append(out, builtInAlarmSounds[0])
 	}
 	if entries, err := os.ReadDir(s.ringtonesDir()); err == nil {
 		for _, e := range entries {

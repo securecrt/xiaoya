@@ -110,6 +110,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 
 	ch := s.ctrl.Subscribe()
 	defer s.ctrl.Unsubscribe(ch)
+	s.ctrl.RefreshSystemStatus()
 
 	// Send initial full snapshot.
 	if b, err := json.Marshal(s.ctrl.Snapshot()); err == nil {
@@ -122,9 +123,12 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		case <-r.Context().Done():
 			return
 		case ev := <-ch:
-			b, err := json.Marshal(ev.Data)
-			if err != nil {
-				continue
+			b := ev.Payload
+			if b == nil {
+				var err error
+				if b, err = json.Marshal(ev.Data); err != nil {
+					continue
+				}
 			}
 			_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.Type, b)
 			flusher.Flush()
@@ -181,13 +185,12 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 
 		// Deployment fields are not editable in the web UI and
 		// must survive a save: overwriting them with zero values
-		// silently reverted a mainline box to frontend=turen /
-		// mixer=Master / echo_gate=false on the next restart.
-		frontend, wakeSocket, mixer := c.Audio.Frontend, c.Audio.WakeSocket, c.Audio.MixerControl
-		echoGate, seedMs := c.Audio.EchoGate, c.Audio.PrerollSeedMs
+		// would break volume control on the next restart.
+		wakeSocket, mixer := c.Audio.WakeSocket, c.Audio.MixerControl
+		seedMs := c.Audio.PrerollSeedMs
 		c.Audio = incoming.Audio
-		c.Audio.Frontend, c.Audio.WakeSocket, c.Audio.MixerControl = frontend, wakeSocket, mixer
-		c.Audio.EchoGate, c.Audio.PrerollSeedMs = echoGate, seedMs
+		c.Audio.WakeSocket, c.Audio.MixerControl = wakeSocket, mixer
+		c.Audio.PrerollSeedMs = seedMs
 		c.LED = incoming.LED
 		c.WakeWord = incoming.WakeWord
 		c.Music.URL = strings.TrimSpace(incoming.Music.URL)

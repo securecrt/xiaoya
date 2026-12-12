@@ -2,90 +2,59 @@ package turen
 
 import (
 	"encoding/binary"
-	"io"
-	"net"
+	"math"
 	"testing"
-	"time"
 )
 
-func frameWithType(raw int32) []byte {
-	b := make([]byte, 52)
-	binary.LittleEndian.PutUint32(b[0:], 0x76543210) // magic slot
-	binary.LittleEndian.PutUint32(b[12:], uint32(raw))
-	return b
-}
-
-func TestEventType(t *testing.T) {
-	cases := []struct {
-		raw  int32
-		want int
-	}{
-		{20, 20},          // LocalAwake, clean
-		{100, 100},        // Outserver Ready, clean
-		{30, 30},          // LocalStart, clean
-		{-1400897516, 20}, // LocalAwake, 0xac800014 packed (observed on device)
-		{-1400897526, 10}, // Comming, 0xac80000a packed (observed on device)
-		{-1, 255},         // garbage falls back to low byte
+func TestParseEventLocalAwake(t *testing.T) {
+	// Captured shape: type 100/30 frames are 39-byte bodies with
+	// type at offset 12 and empty strings.
+	b := make([]byte, 39)
+	binary.LittleEndian.PutUint32(b[12:], 20)
+	typ, strs, ok := parseEvent(b)
+	if !ok || typ != 20 || len(strs) != 0 {
+		t.Fatalf("typ=%d strs=%q ok=%v", typ, strs, ok)
 	}
-	for _, tc := range cases {
-		if got := EventType(frameWithType(tc.raw)); got != tc.want {
-			t.Errorf("EventType(raw=%#x) = %d, want %d", tc.raw, got, tc.want)
+	// With one string field.
+	b = make([]byte, 32)
+	binary.LittleEndian.PutUint32(b[12:], 20)
+	s := "xiaoya\x00"
+	b = binary.LittleEndian.AppendUint16(b, uint16(len(s)))
+	b = append(b, s...)
+	typ, strs, ok = parseEvent(b)
+	if !ok || typ != 20 || len(strs) != 1 || strs[0] != "xiaoya" {
+		t.Fatalf("typ=%d strs=%q ok=%v", typ, strs, ok)
+	}
+	// Packed high bytes: Comming captured live as 0xaf00000a,
+	// LocalAwake in an earlier capture as 0xac800000|20. The
+	// low byte is the type.
+	for packed, want := range map[uint32]int32{0xaf00000a: 10, 0xac800014: 20, 100: 100, 30: 30} {
+		b = make([]byte, 39)
+		binary.LittleEndian.PutUint32(b[12:], packed)
+		typ, _, ok = parseEvent(b)
+		if !ok || typ != want {
+			t.Fatalf("packed %#x: typ=%d want %d ok=%v", packed, typ, want, ok)
 		}
 	}
-	if got := EventType([]byte{1, 2, 3}); got != -1 {
-		t.Errorf("EventType(short) = %d, want -1", got)
+	if _, _, ok := parseEvent([]byte{1, 2}); ok {
+		t.Fatal("short body must not parse")
 	}
 }
 
-// timeoutError is a net.Error reporting a read timeout, as a
-// deadline-expired conn.Read returns.
-type timeoutError struct{}
-
-func (timeoutError) Error() string   { return "i/o timeout" }
-func (timeoutError) Timeout() bool   { return true }
-func (timeoutError) Temporary() bool { return true }
-
-// scriptConn replays scripted Read results: each step is either
-// bytes to return or an error.
-type scriptConn struct {
-	net.Conn
-	steps []any
-}
-
-func (c *scriptConn) Read(b []byte) (int, error) {
-	if len(c.steps) == 0 {
-		return 0, io.EOF
+func TestAppendFloatBlockClamps(t *testing.T) {
+	block := make([]byte, 640)
+	for i, f := range []float32{0, 25, 64, 100, -100} {
+		binary.LittleEndian.PutUint32(block[i*4:], math.Float32bits(f))
 	}
-	step := c.steps[0]
-	c.steps = c.steps[1:]
-	switch v := step.(type) {
-	case []byte:
-		return copy(b, v), nil
-	case error:
-		return 0, v
+	pcm := appendFloatBlock(nil, block)
+	if len(pcm) != 320 {
+		t.Fatalf("len=%d", len(pcm))
 	}
-	return 0, io.EOF
-}
-
-func (c *scriptConn) SetReadDeadline(time.Time) error { return nil }
-
-// A partial read followed by a deadline timeout must resume at the
-// offset, not restart at buf[0]: restarting consumes the frame's
-// tail as its head and misaligns every following frame.
-func TestReadFullResumesAfterTimeout(t *testing.T) {
-	conn := &scriptConn{steps: []any{
-		[]byte("ab"),
-		timeoutError{},
-		[]byte("c"),
-		timeoutError{},
-		[]byte("def"),
-	}}
-	buf := make([]byte, 6)
-	stop := make(chan struct{})
-	if err := readFull(conn, buf, stop); err != nil {
-		t.Fatalf("readFull: %v", err)
+	got := func(i int) int16 { return int16(binary.LittleEndian.Uint16(pcm[i*2:])) }
+	if got(0) != 0 || got(2) != 32767 || got(3) != 32767 || got(4) != -32768 {
+		t.Fatalf("samples %d %d %d %d", got(0), got(2), got(3), got(4))
 	}
-	if string(buf) != "abcdef" {
-		t.Fatalf("buf = %q, want %q", buf, "abcdef")
+	if got(1) != 12800 {
+		t.Fatalf("wire 25 = %d, want 12800 (x512 stock scale)", got(1))
 	}
 }

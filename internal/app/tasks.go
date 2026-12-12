@@ -13,8 +13,8 @@ import (
 )
 
 const (
-	stockAlarmRingtone = "/usr/lua/applications/activation/res/alarm_default_ringtone.mp3"
-	taskMinVolumePct   = 75
+	defaultAlarmRingtone = "/usr/local/share/sounds/alarm-default.wav"
+	taskMinVolumePct     = 75
 
 	// Scheduled music fades in like a humane alarm clock: it
 	// starts at scheduledMusicStartPct and ramps up over
@@ -415,7 +415,7 @@ func (c *Controller) runAlarmRing(title string, maxDur time.Duration, t tasks.Ta
 
 	soundPath := strings.TrimSpace(c.cfgMgr.Get().Audio.AlarmSound)
 	if soundPath == "" {
-		soundPath = stockAlarmRingtone
+		soundPath = defaultAlarmRingtone
 	}
 	for ctx.Err() == nil {
 		if err := audio.PlayFileContext(ctx, soundPath); err != nil {
@@ -448,7 +448,7 @@ func (c *Controller) PreviewAlarmSound(path string) {
 		p = strings.TrimSpace(c.cfgMgr.Get().Audio.AlarmSound)
 	}
 	if p == "" {
-		p = stockAlarmRingtone
+		p = defaultAlarmRingtone
 	}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)

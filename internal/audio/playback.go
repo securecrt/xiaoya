@@ -294,7 +294,7 @@ func (p *Playback) ensureProcess(gen uint64) (io.WriteCloser, error) {
 	}
 	// Mainline: the AEC loopback capture locks the TDM clock at
 	// 48 kHz, so a 24 kHz playback open fails EINVAL while
-	// wake-demo holds the reference. The aplay sink therefore
+	// xiaoya-frontend holds the reference. The aplay sink therefore
 	// runs at 48 kHz and writeToSink upsamples 24k->48k.
 	rate := PlaybackSampleRate
 	if ResolveSink() == SinkAplay {

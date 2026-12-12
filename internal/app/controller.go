@@ -3,10 +3,13 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"math"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -52,33 +55,60 @@ type TranscriptEntry struct {
 	Timestamp string `json:"timestamp"`
 }
 
-// WakeStatus reports the active wake path for the admin UI
-// (stock turen or mainline wake-daemon, per audio.frontend).
+// WakeStatus reports the wake-daemon path for the admin UI.
 type WakeStatus struct {
 	Enabled         bool   `json:"enabled"`
-	Frontend        string `json:"frontend"`
 	Engine          string `json:"engine"`
 	CapturePath     string `json:"capture_path"`
-	EventsConnected bool   `json:"events_connected"`
+	DaemonConnected bool   `json:"daemon_connected"`
 	Ready           bool   `json:"ready"`
+	// FrontendMode mirrors wake_word.frontend_mode so the UI
+	// labels the engine/path for the frontend that actually
+	// owns the mic, not whichever daemon last connected.
+	FrontendMode string `json:"frontend_mode"`
+	// Status is the badge state: "disabled" | "ready" |
+	// "unavailable" (selected frontend not reachable).
+	Status          string `json:"status"`
+	Detail          string `json:"detail,omitempty"`
 	LastKeyword     string `json:"last_keyword"`
 	LastTriggeredAt string `json:"last_triggered_at"`
 }
 
-// DebugInfo exposes the stock audio pipeline's live counters for
-// the admin UI's debug panel: is the processed-audio tap flowing,
-// how fast, and how loud.
+// DebugInfo exposes the wake-daemon pipeline's live telemetry
+// for the admin UI's debug panel: PDM mixdown -> AEC -> VAD /
+// microWakeWord wake judge (optional sherpa confirmation
+// switch) -> socket, plus frame routing.
 type DebugInfo struct {
-	TapConnected         bool           `json:"tap_connected"`
-	TapBlocksPerSec      int            `json:"tap_blocks_per_sec"`
-	TapTotalBlocks       uint64         `json:"tap_total_blocks"`
-	TapRMS               float64        `json:"tap_rms"`
-	TapPeak              float64        `json:"tap_peak"`
-	MicFloorRMS          float64        `json:"mic_floor_rms"`     // adaptive ambient estimate (turen.ActivityGate)
-	MicThresholdRMS      float64        `json:"mic_threshold_rms"` // RMS a frame must exceed to count toward mic activity
-	TurenEventsConnected bool           `json:"turen_events_connected"`
-	Route                string         `json:"route"` // "session", "preroll" (buffering during connect/ack), or "idle"
-	Latency              SessionLatency `json:"latency"`
+	FrontendMode    string         `json:"frontend_mode"`
+	DaemonConnected bool           `json:"daemon_connected"`
+	DaemonMode      string         `json:"daemon_mode"` // idle|session|muted|music
+	VAD             string         `json:"vad"`         // idle|speech
+	FloorDB         float64        `json:"floor_db"`    // normalised BfOut scale
+	ThrDB           float64        `json:"thr_db"`
+	RmsDB           float64        `json:"rms_db"`  // BfOut mono (post wake gain)
+	RawDB           float64        `json:"raw_db"`  // pre-AEC mixdown
+	RefDB           float64        `json:"ref_db"`  // playback loopback reference
+	GainDB          float64        `json:"gain_db"` // frozen wake-normalisation gain
+	AEC             string         `json:"aec"`     // engaged|bypass|off
+	ErleWinDB       float64        `json:"erle_win_db"`
+	ErleCumDB       float64        `json:"erle_cum_db"`
+	MwwProb         float64        `json:"mww_prob"`
+	MwwAvg          float64        `json:"mww_avg"`
+	MwwTriggers     int64          `json:"mww_triggers"`
+	MwwRejects      int64          `json:"mww_rejects"`
+	SherpaConfirm   bool           `json:"sherpa_confirm"`
+	Frames          uint64         `json:"frames"` // 40 ms frames received
+	DaemonFrames    int64          `json:"daemon_frames"`
+	Wakes           int64          `json:"wakes"`
+	Segments        int64          `json:"segments"`
+	Xruns           int64          `json:"xruns"`
+	Dropped         int64          `json:"dropped"`
+	MicRMS          float64        `json:"mic_rms"`
+	MicPeak         float64        `json:"mic_peak"`
+	MicFloorRMS     float64        `json:"mic_floor_rms"`     // debug ambient estimate (activityGate)
+	MicThresholdRMS float64        `json:"mic_threshold_rms"` // fixed RMS threshold on the wake-normalised scale
+	Route           string         `json:"route"`             // "session", "preroll" (buffering during connect/ack), or "idle"
+	Latency         SessionLatency `json:"latency"`
 }
 
 // IdleStatus is the debug view of the session idle timer. RemainingSec
@@ -94,8 +124,8 @@ type IdleStatus struct {
 type StatusSnapshot struct {
 	State  State `json:"state"`
 	Volume int   `json:"volume"`
-	// VolumeMin/VolumeMax are the raw Master scale (stock
-	// 120..220 on every frontend; see volumeMin/volumeMax).
+	// VolumeMin/VolumeMax are the raw Master scale
+	// (120..220; see volumeMin/volumeMax).
 	VolumeMin       int               `json:"volume_min"`
 	VolumeMax       int               `json:"volume_max"`
 	Muted           bool              `json:"muted"`
@@ -124,23 +154,25 @@ type StatusSnapshot struct {
 type SSEEvent struct {
 	Type string `json:"type"`
 	Data any    `json:"data"`
+	// Payload is Data pre-marshaled once in broadcast, shared by
+	// every subscriber instead of re-marshaled per connection.
+	Payload []byte `json:"-"`
 }
 
 type Controller struct {
-	cfgMgr       *config.Manager
-	ledCtrl      *led.Controller
-	playback     *audio.Playback
-	buttons      *input.Watcher
-	btMgr        *bluetooth.Manager
-	turenClient  *turen.Client
-	tapClient    *turen.TapClient
-	wakeClient   *wake.Client // mainline frontend (audio.frontend=wake)
-	frontend     string
-	echoGate     bool
-	lastWakeMode string
-	musicClient  *music.Client
-	musicPlayer  *music.StreamPlayer
-	taskMgr      *tasks.Manager
+	cfgMgr            *config.Manager
+	ledCtrl           *led.Controller
+	playback          *audio.Playback
+	buttons           *input.Watcher
+	btMgr             *bluetooth.Manager
+	wakeClient        *wake.Client
+	turenClient       *turen.Client
+	lastWakeMode      string
+	lastSherpaConfirm *bool
+	lastWakeRecord    *bool
+	musicClient       *music.Client
+	musicPlayer       *music.StreamPlayer
+	taskMgr           *tasks.Manager
 
 	lastWakeKeyword string
 	lastWakeAt      time.Time
@@ -220,7 +252,7 @@ type Controller struct {
 	voiceFallbackDetail string
 	lastActivityAt      time.Time
 	lastActivitySource  string
-	micGate             turen.ActivityGate // adaptive mic-activity detector (guarded by mu)
+	micGate             activityGate // fixed-scale mic-activity detector (guarded by mu)
 	lastTurnDoneAt      time.Time
 	transcripts         []TranscriptEntry
 	nextTranscriptID    int64
@@ -241,16 +273,20 @@ type Controller struct {
 
 	subMu       sync.Mutex
 	subscribers map[chan SSEEvent]struct{}
+	// Last meters push, for change-coalescing (housekeep goroutine only).
+	lastMeterMic, lastMeterSpk float64
+	lastMeterState             State
+	lastMeterConnected         bool
+	lastMeterAt                time.Time
 
 	stopCh chan struct{}
 	doneCh chan struct{}
 	once   sync.Once
 }
 
-// The raw Master scale is the stock 120..220 on every
-// frontend: below ~120 is inaudible, 220 is the stock maximum.
-// The mainline AD82584F path uses the same scale because its
-// controls carry the stock invert=1 (register value rises as
+// The raw Master scale is 120..220: below ~120 is inaudible,
+// 220 is the maximum. The AD82584F controls carry invert=1
+// (register value rises as
 // gain falls; verified on hardware 2026-12-11: init reads
 // Master 228/Ch 231, 120 inaudible, 170 normal). A raw value of
 // 0 is silence and stays allowed below the audible minimum.
@@ -321,8 +357,6 @@ func NewController(cfgMgr *config.Manager, hardwareEnabled bool) *Controller {
 		btMgr:          bluetooth.NewManager(),
 		musicClient:    music.NewClient(cfg.Music.URL),
 		musicPlayer:    music.NewStreamPlayer(hardwareEnabled),
-		frontend:       cfg.Audio.Frontend,
-		echoGate:       cfg.Audio.EchoGate,
 		state:          StateIdle,
 		volume:         vol,
 		taskRestoreVol: -1,
@@ -344,27 +378,32 @@ func NewController(cfgMgr *config.Manager, hardwareEnabled bool) *Controller {
 		},
 	)
 
-	if hardwareEnabled && cfg.Audio.Frontend == "wake" {
+	if hardwareEnabled {
 		c.buttons = input.NewWatcher("", c.onButtonEvent)
 		c.wakeClient = &wake.Client{
 			Socket:  cfg.Audio.WakeSocket,
 			OnWake:  c.onWakeWord,
-			OnFrame: c.onTapFrame,
+			OnFrame: c.onMicFrame,
 		}
-	} else if hardwareEnabled {
-		c.buttons = input.NewWatcher("", c.onButtonEvent)
+		// Stock turenproc backport: same callbacks, active only
+		// in frontend_mode=turen (mutually exclusive mic owners;
+		// the mode gate also stops delivery during switch overlap).
 		c.turenClient = &turen.Client{
-			OnWake: func() { c.onWakeWord("晓雅晓雅") },
-			OnEvent: func(typ int) {
-				// VAD begin/end (80/81) fire constantly; keep the log
-				// for the events that explain a wake flow.
-				if typ != 80 && typ != 81 {
-					log.Printf("turen event: type=%d", typ)
-				}
+			Enabled: func() bool {
+				return c.cfgMgr.Get().WakeWord.FrontendMode == "turen"
 			},
-		}
-		c.tapClient = &turen.TapClient{
-			OnFrame: c.onTapFrame,
+			// Session gate, mirroring syncWakeMode's
+			// SetMode("session") for xiaoya-frontend: while a
+			// conversation owns the mic, LocalAwake is ignored
+			// in the client and never reaches onWakeWord.
+			WakeAllowed: func() bool {
+				c.mu.Lock()
+				defer c.mu.Unlock()
+				return c.state == StateIdle && c.session == nil &&
+					!c.muted && !c.btMgr.IsActive()
+			},
+			OnWake:  c.onWakeWord,
+			OnFrame: c.onMicFrame,
 		}
 	}
 
@@ -382,18 +421,14 @@ func NewController(cfgMgr *config.Manager, hardwareEnabled bool) *Controller {
 func (c *Controller) Start() {
 	c.ledCtrl.Start()
 	c.playback.Start()
-	// The stock engine is the only mic path: turenproc runs
-	// permanently, the event client brings wake hits, and the tap
-	// client streams its processed audio (see onTapFrame for the
+	// The wake daemon is the only mic path: it brings wake hits
+	// and streams AEC-cleaned audio (see onMicFrame for the
 	// routing policy).
-	if c.turenClient != nil {
-		go c.turenClient.Run(c.stopCh)
-	}
-	if c.tapClient != nil {
-		go c.tapClient.Run(c.stopCh)
-	}
 	if c.wakeClient != nil {
 		go c.wakeClient.Run(c.stopCh)
+	}
+	if c.turenClient != nil {
+		go c.turenClient.Run(c.stopCh)
 	}
 	if c.buttons != nil {
 		c.buttons.Start()
@@ -436,8 +471,28 @@ func (c *Controller) Unsubscribe(ch chan SSEEvent) {
 	c.subMu.Unlock()
 }
 
+// hasSubscribers reports whether any web client is listening;
+// periodic pushes skip all work (collect/marshal) when none is.
+func (c *Controller) hasSubscribers() bool {
+	c.subMu.Lock()
+	defer c.subMu.Unlock()
+	return len(c.subscribers) > 0
+}
+
+// RefreshSystemStatus recollects cached system/bluetooth status;
+// called on web connect so skipping periodic collection while no
+// client listens never serves stale data.
+func (c *Controller) RefreshSystemStatus() { c.refreshSysStatus() }
+
 func (c *Controller) broadcast(typ string, data any) {
-	ev := SSEEvent{Type: typ, Data: data}
+	if !c.hasSubscribers() {
+		return
+	}
+	payload, err := json.Marshal(data)
+	if err != nil {
+		return
+	}
+	ev := SSEEvent{Type: typ, Data: data, Payload: payload}
 	c.subMu.Lock()
 	for ch := range c.subscribers {
 		select {
@@ -1008,8 +1063,24 @@ func (c *Controller) ApplyConfig(oldCfg, newCfg config.Config) {
 		strings.Join(oldCfg.Gemini.AgentFallbackModels, ",") != strings.Join(newCfg.Gemini.AgentFallbackModels, ",") {
 		c.resetOutboundClients()
 	}
-	// The wake enable toggle needs no live action: both turen
-	// clients run permanently and onWakeWord checks the flag.
+	// The wake enable toggle needs no live action: the daemon
+	// runs permanently and onWakeWord checks the flag. The
+	// sherpa-confirm switch is pushed by syncWakeMode's tick.
+	// Frontend mode is different: xiaoya-frontend and the stock
+	// turenproc backport both own the capture PCMs, so a mode
+	// change starts the selected service (each service script
+	// stops the other first). Async: service start/stop sleeps.
+	if oldCfg.WakeWord.FrontendMode != newCfg.WakeWord.FrontendMode {
+		svc := "xiaoya-frontend-service"
+		if newCfg.WakeWord.FrontendMode == "turen" {
+			svc = "turen-service"
+		}
+		go func() {
+			out, err := exec.Command("/usr/local/bin/"+svc, "start").CombinedOutput()
+			log.Printf("frontend mode -> %s: %s start err=%v out=%s",
+				newCfg.WakeWord.FrontendMode, svc, err, strings.TrimSpace(string(out)))
+		}()
+	}
 
 	geminiChanged := oldCfg.Gemini.APIKey != newCfg.Gemini.APIKey ||
 		oldCfg.Gemini.APIBaseURL != newCfg.Gemini.APIBaseURL ||
@@ -1066,7 +1137,7 @@ func (c *Controller) PlayTestChime() {
 // 2019 and every TLS handshake fails ("certificate has expired or is
 // not yet valid"). The check therefore waits for a sane clock
 // before connecting, and retries a bounded number of times.
-const stockStartupSound = "/etc/activation/custom/res/startup0.ogg"
+const startupSound = "/usr/local/share/sounds/startup0.wav"
 
 func (c *Controller) playStartupGreeting() {
 	defer func() {
@@ -1111,7 +1182,7 @@ func (c *Controller) playStartupGreeting() {
 }
 
 // tryStartupSound verifies that Gemini Live is reachable and then plays the
-// stock boot sound (startup0.ogg) locally, without opening a spoken AI turn.
+// boot sound (startup0.wav) locally, without opening a spoken AI turn.
 func (c *Controller) tryStartupSound() bool {
 	c.mu.Lock()
 	busy := c.muted || c.session != nil
@@ -1132,9 +1203,9 @@ func (c *Controller) tryStartupSound() bool {
 	}
 	c.closeSession()
 
-	log.Printf("startup gemini ready; playing %s", stockStartupSound)
-	if err := audio.PlayFile(stockStartupSound); err != nil {
-		log.Printf("warn: play startup sound %s: %v", stockStartupSound, err)
+	log.Printf("startup gemini ready; playing %s", startupSound)
+	if err := audio.PlayFile(startupSound); err != nil {
+		log.Printf("warn: play startup sound %s: %v", startupSound, err)
 	}
 	return true
 }
@@ -1382,32 +1453,29 @@ func (c *Controller) closeSession() {
 	}
 }
 
-// onTapFrame is the SPDT switch for the stock processed-audio
-// stream. The tap delivers frames continuously, in every state;
-// this routing policy is all that decides where they go:
+// onMicFrame is the SPDT switch for the wake daemon's
+// AEC-cleaned mic stream. The daemon delivers frames
+// continuously, in every state; this routing policy is all that
+// decides where they go:
 //
 //   - no session (idle, muted, Bluetooth): frames are dropped
-//     here — turenproc keeps hearing them for wake detection,
+//     here — the daemon keeps hearing them for wake detection,
 //     which is its own business. During a cold start's connect
 //     (and wake ack) they are pre-roll buffered instead; see
 //     preroll.go.
-//   - session active: frames stream to Gemini. The audio is the
-//     stock front-end's output (beamformed, echo-cancelled against
-//     the amplifier loopback, noise-suppressed), so the speaker's
-//     own playback does not pollute it and the user can talk over
-//     the assistant.
-func (c *Controller) onTapFrame(f turen.TapFrame) {
+//   - session active: frames stream to Gemini. The audio is
+//     echo-cancelled against the amplifier loopback in the
+//     daemon, so the speaker's own playback does not pollute it
+//     and the user can talk over the assistant (full duplex).
+func (c *Controller) onMicFrame(f wake.Frame) {
 	c.mu.Lock()
 	sess := c.session
 	st := c.state
 	muted := c.muted
-	// The activity gate's noise-floor estimate tracks ambient in
-	// every state, so it is already calibrated when a session
-	// starts; only the activity bump below is behind the routing
-	// gates. (A fixed RMS threshold here sat below the room's
-	// noise floor and reset the idle timer forever — see
-	// turen.ActivityGate.)
-	micActive := c.micGate.Observe(f.RMS)
+	// Mic activity is judged on the daemon's wake-normalised
+	// fixed scale (see activityGate); only the activity bump
+	// below is behind the routing gates.
+	micActive := c.micGate.observe(f.RMS)
 	holdMic := time.Now().Before(c.micHoldUntil)
 	prerollActive := c.preroll != nil
 	ackGate := c.wakeAckPending || c.wakeAckActive
@@ -1456,10 +1524,10 @@ func (c *Controller) onTapFrame(f turen.TapFrame) {
 		return
 	}
 
-	// Echo gate (mainline, until AEC is calibrated): while our
-	// own playback sounds, Gemini hears silence instead of the
-	// speaker's echo.
-	if holdMic || (c.echoGate && c.playback.IsPlaying()) {
+	// Full duplex: AEC-cleaned mic audio goes to Gemini even
+	// while our own playback sounds (barge-in). holdMic only
+	// covers the local wake-ack chime.
+	if holdMic {
 		if err := sess.SendAudio(make([]byte, len(f.PCM))); err != nil {
 			log.Printf("warn: send audio to gemini: %v", err)
 		}
@@ -1973,27 +2041,62 @@ func (c *Controller) appendTranscript(role, text string, interim bool) {
 	c.broadcast("transcripts", tx)
 }
 
-func (c *Controller) wakeStatus() WakeStatus {
-	enabled := c.cfgMgr.Get().WakeWord.Enabled
-	events := c.turenClient != nil && c.turenClient.Connected()
-	st := WakeStatus{
-		Enabled:         enabled,
-		Frontend:        c.frontend,
-		Engine:          "原厂 turen (turenproc 常驻)",
-		CapturePath:     "原厂波束 + AEC + 降噪 (30003 截获)",
-		EventsConnected: events,
-		Ready:           enabled && events,
+// turenReachable probes the stock turenproc event server.
+// In turen mode the xiaoya-frontend socket is disconnected by
+// design (mutually exclusive mic ownership), so turen health
+// is 30200 accepting, not the wake-daemon link.
+func turenReachable() bool {
+	// /proc/net/tcp: local_address is HEXIP:HEXPORT, state 0A
+	// is LISTEN. 30200 = 0x75F8. No connection is made, so the
+	// probe never triggers turen ServerReady handling or log
+	// spam the way a dial-close every status tick would.
+	data, err := os.ReadFile("/proc/net/tcp")
+	if err != nil {
+		return false
 	}
-	if c.wakeClient != nil {
-		ws := c.wakeClient.Stats()
-		st.Frontend = "wake"
-		st.Engine = "开源 wake-daemon"
-		if ws.Engine != "" {
-			st.Engine = ws.Engine + " (wake-daemon)"
+	for _, line := range strings.Split(string(data), "\n") {
+		f := strings.Fields(line)
+		if len(f) > 3 && strings.HasSuffix(f[1], ":75F8") && f[3] == "0A" {
+			return true
 		}
-		st.CapturePath = "PDM 4麦 + SpeexDSP AEC + VAD/KWS (wake-daemon socket)"
-		st.EventsConnected = ws.Connected
-		st.Ready = enabled && ws.Connected
+	}
+	return false
+}
+
+func (c *Controller) wakeStatus() WakeStatus {
+	cfg := c.cfgMgr.Get().WakeWord
+	enabled := cfg.Enabled
+	st := WakeStatus{Enabled: enabled, FrontendMode: cfg.FrontendMode}
+	if cfg.FrontendMode == "turen" {
+		st.Engine = "原厂 CTC (turenproc)"
+		st.CapturePath = "PDM 4麦+回采参考 → 原厂波束/AEC/NS → 原厂 CTC 唤醒 (30200) · BF.out (30003)"
+		st.DaemonConnected = turenReachable()
+		st.Ready = enabled && st.DaemonConnected
+		if enabled && !st.DaemonConnected {
+			st.Detail = "原厂 turenproc 未监听 30200（启动中约需 10 秒，或已崩溃；查 turen-service status）"
+		}
+	} else {
+		st.Engine = "microWakeWord (wake-daemon)"
+		st.CapturePath = "PDM 4麦 → SpeexDSP AEC → microWakeWord" + map[bool]string{true: " + sherpa 二级确认", false: "（直通判定）"}[cfg.SherpaConfirm]
+		if c.wakeClient != nil {
+			ws := c.wakeClient.Stats()
+			if ws.Engine != "" {
+				st.Engine = ws.Engine + " (wake-daemon)"
+			}
+			st.DaemonConnected = ws.Connected
+			st.Ready = enabled && ws.Connected
+		}
+		if enabled && !st.DaemonConnected {
+			st.Detail = "xiaoya-frontend 未连接（启动中，或已崩溃；查 xiaoya-frontend-service status）"
+		}
+	}
+	switch {
+	case !enabled:
+		st.Status = "disabled"
+	case st.Ready:
+		st.Status = "ready"
+	default:
+		st.Status = "unavailable"
 	}
 	c.mu.Lock()
 	st.LastKeyword = c.lastWakeKeyword
@@ -2005,25 +2108,36 @@ func (c *Controller) wakeStatus() WakeStatus {
 }
 
 func (c *Controller) debugInfo() DebugInfo {
-	d := DebugInfo{Route: "idle"}
-	if c.turenClient != nil {
-		d.TurenEventsConnected = c.turenClient.Connected()
-	}
-	if c.tapClient != nil {
-		ts := c.tapClient.Stats()
-		d.TapConnected = ts.Connected
-		d.TapBlocksPerSec = ts.BlocksPerSec
-		d.TapTotalBlocks = ts.TotalBlocks
-		d.TapRMS = ts.RMS
-		d.TapPeak = ts.Peak
+	mode := c.cfgMgr.Get().WakeWord.FrontendMode
+	d := DebugInfo{Route: "idle", FrontendMode: mode}
+	if mode == "turen" {
+		// xiaoya-frontend telemetry would be stale zeros here;
+		// report only turen reachability and let the UI label
+		// the mww/AEC tiles as not provided by the stock chain.
+		d.DaemonConnected = turenReachable()
+		d.DaemonMode = "turen"
+		if c.turenClient != nil {
+			d.MicRMS, d.MicPeak = c.turenClient.Levels()
+			d.Frames = c.turenClient.Frames()
+		}
+		return d
 	}
 	if c.wakeClient != nil {
 		ws := c.wakeClient.Stats()
-		d.TapConnected = ws.Connected
-		d.TapTotalBlocks = ws.Frames
-		d.TapRMS = ws.RMS
-		d.TapPeak = ws.Peak
-		d.TurenEventsConnected = ws.Connected
+		d.DaemonConnected = ws.Connected
+		d.DaemonMode = ws.DaemonMode
+		d.VAD = ws.VAD
+		d.FloorDB, d.ThrDB = ws.FloorDB, ws.ThrDB
+		d.RmsDB, d.RawDB, d.RefDB = ws.RmsDB, ws.RawDB, ws.RefDB
+		d.GainDB = ws.GainDB
+		d.AEC = ws.AEC
+		d.ErleWinDB, d.ErleCumDB = ws.ErleWinDB, ws.ErleCumDB
+		d.MwwProb, d.MwwAvg = ws.MwwProb, ws.MwwAvg
+		d.MwwTriggers, d.MwwRejects, d.SherpaConfirm = ws.MwwTriggers, ws.MwwRejects, ws.SherpaConfirm
+		d.Frames, d.DaemonFrames = ws.Frames, ws.DaemonFrames
+		d.Wakes, d.Segments = ws.Wakes, ws.Segments
+		d.Xruns, d.Dropped = ws.Xruns, ws.Dropped
+		d.MicRMS, d.MicPeak = ws.RMS, ws.Peak
 	}
 	c.mu.Lock()
 	if c.preroll != nil {
@@ -2031,8 +2145,8 @@ func (c *Controller) debugInfo() DebugInfo {
 	} else if c.session != nil {
 		d.Route = "session"
 	}
-	d.MicFloorRMS = c.micGate.Floor()
-	d.MicThresholdRMS = c.micGate.Threshold()
+	d.MicFloorRMS = c.micGate.floorRMS()
+	d.MicThresholdRMS = c.micGate.threshold()
 	d.Latency = c.lastLatency
 	c.mu.Unlock()
 	return d
@@ -2040,8 +2154,19 @@ func (c *Controller) debugInfo() DebugInfo {
 
 func (c *Controller) onWakeWord(keyword string) {
 	origin := time.Now()
-	log.Printf("wake word triggered: %q", keyword)
 	c.mu.Lock()
+	if c.session != nil || c.state == StateConnecting ||
+		c.state == StateListening || c.state == StateSpeaking {
+		// A conversation already owns the mic. Frontends that
+		// keep recognizing mid-session (turenproc) must not
+		// re-trigger: no broadcast, no alarm stop, no state
+		// churn. xiaoya-frontend stops detection itself via
+		// SetMode("session"); this is the shared backstop.
+		c.mu.Unlock()
+		log.Printf("wake word ignored (session active): %q", keyword)
+		return
+	}
+	log.Printf("wake word triggered: %q", keyword)
 	canStart := c.cfgMgr.Get().WakeWord.Enabled && c.state == StateIdle && !c.muted && !c.btMgr.IsActive()
 	if canStart {
 		// The wake word is a known local signal: audio from
@@ -2132,6 +2257,9 @@ func (c *Controller) housekeepLoop() {
 			c.onMeterTick()
 		case <-sysTick.C:
 			c.syncMusicPlaybackEnd()
+			if !c.hasSubscribers() {
+				continue
+			}
 			sys, bt := c.refreshSysStatus()
 			c.broadcast("system", map[string]any{
 				"system":    sys,
@@ -2179,19 +2307,18 @@ func (c *Controller) syncMusicPlaybackEnd() {
 	}
 }
 
-// micRMS is the active frontend's current mic level: the stock
-// tap on the turen frontend, the wake daemon on the mainline
-// frontend. Shared by Snapshot and the meter tick so both report
-// the same level on either frontend.
+// micRMS is the active frontend current cleaned-mic level,
+// shared by Snapshot and the meter tick: BF.out RMS in stock
+// (turen) mode, wake-daemon stats otherwise.
 func (c *Controller) micRMS() float64 {
-	var rms float64
-	if c.tapClient != nil {
-		rms = c.tapClient.Stats().RMS
+	if c.cfgMgr.Get().WakeWord.FrontendMode == "turen" && c.turenClient != nil {
+		rms, _ := c.turenClient.Levels()
+		return rms
 	}
 	if c.wakeClient != nil {
-		rms = c.wakeClient.Stats().RMS
+		return c.wakeClient.Stats().RMS
 	}
-	return rms
+	return 0
 }
 
 func (c *Controller) onMeterTick() {
@@ -2229,6 +2356,19 @@ func (c *Controller) onMeterTick() {
 		return
 	}
 
+	// Push meters only on visible change (or 2s heartbeat for
+	// state/idle freshness): SSE already replaces polling, and
+	// coalescing keeps idle pages from costing speaker CPU.
+	now := time.Now()
+	if st == c.lastMeterState && (sess != nil) == c.lastMeterConnected &&
+		math.Abs(micLvl-c.lastMeterMic) < 0.02 &&
+		math.Abs(spkLvl-c.lastMeterSpk) < 0.02 &&
+		now.Sub(c.lastMeterAt) < 2*time.Second {
+		return
+	}
+	c.lastMeterMic, c.lastMeterSpk = micLvl, spkLvl
+	c.lastMeterState, c.lastMeterConnected = st, sess != nil
+	c.lastMeterAt = now
 	c.broadcast("meters", map[string]any{
 		"state":            st,
 		"mic_level":        micLvl,
@@ -2266,8 +2406,34 @@ func (c *Controller) syncWakeMode() {
 	if !c.wakeClient.Connected() {
 		c.mu.Lock()
 		c.lastWakeMode = ""
+		c.lastSherpaConfirm = nil
+		c.lastWakeRecord = nil
 		c.mu.Unlock()
 		return
+	}
+	confirm := c.cfgMgr.Get().WakeWord.SherpaConfirm
+	c.mu.Lock()
+	confirmChanged := c.lastSherpaConfirm == nil ||
+		*c.lastSherpaConfirm != confirm
+	if confirmChanged {
+		v := confirm
+		c.lastSherpaConfirm = &v
+	}
+	c.mu.Unlock()
+	if confirmChanged {
+		c.wakeClient.SetSherpaConfirm(confirm)
+	}
+	record := c.cfgMgr.Get().WakeWord.WakeRecord
+	c.mu.Lock()
+	recordChanged := c.lastWakeRecord == nil ||
+		*c.lastWakeRecord != record
+	if recordChanged {
+		v := record
+		c.lastWakeRecord = &v
+	}
+	c.mu.Unlock()
+	if recordChanged {
+		c.wakeClient.SetWakeRecord(record)
 	}
 	c.mu.Lock()
 	mode := "idle"

@@ -189,7 +189,7 @@ func (s *Server) handleMusicPlayIndex(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
-	if err := s.ctrl.MusicClient().PlayIndex(ctx, req.Index); err != nil {
+	if err := s.ctrl.MusicPlayIndex(ctx, req.Index); err != nil {
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
