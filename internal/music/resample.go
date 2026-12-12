@@ -4,13 +4,20 @@ import "math"
 
 // resampler converts interleaved stereo S16 PCM between sample
 // rates with a windowed-sinc (Blackman) kernel. The speaker sink
-// runs at 48 kHz; Soda Music AAC is 44.1 kHz. Linear interpolation
-// would alias audibly, a full polyphase bank is overkill for one
-// fixed ratio: direct convolution at 48k*2ch with a 64-tap kernel
-// is ~6M multiply-adds per second, negligible on the speaker CPU.
+// runs at 48 kHz; Soda Music AAC is 44.1 kHz.
+//
+// The kernel is precomputed as a polyphase table at construction:
+// one row per fractional phase. Computing sinc/window weights per
+// output sample costs ~9M trig calls per second of audio, which
+// measured 1.32 s of CPU per second on the speaker (A53) and
+// starved the playback pipeline to ~0.75x realtime. With the
+// table, process is plain multiply-add: ~6M MAC/s.
 type resampler struct {
 	inRate  int
 	outRate int
+	// table[phase] holds normalized weights for input offsets
+	// -halfTaps..+halfTaps around the output center.
+	table [][]float64
 	// history holds recent input frames (interleaved stereo float)
 	// not yet fully consumed; base is the absolute input frame
 	// index of history[0]. nextOut is the absolute output frame
@@ -21,10 +28,44 @@ type resampler struct {
 	flushed bool
 }
 
-const resampleHalfTaps = 32
+const (
+	resampleHalfTaps = 32
+	resamplePhases   = 1024
+)
 
 func newResampler(inRate, outRate int) *resampler {
-	return &resampler{inRate: inRate, outRate: outRate}
+	r := &resampler{inRate: inRate, outRate: outRate}
+	if inRate == outRate {
+		return r
+	}
+	ratio := float64(inRate) / float64(outRate)
+	cutoff := 1.0
+	if ratio > 1 {
+		cutoff = 1 / ratio
+	}
+	half := float64(resampleHalfTaps)
+	taps := 2*resampleHalfTaps + 1
+	r.table = make([][]float64, resamplePhases)
+	for phase := 0; phase < resamplePhases; phase++ {
+		frac := float64(phase) / resamplePhases
+		row := make([]float64, taps)
+		var norm float64
+		for tap := 0; tap < taps; tap++ {
+			offset := float64(tap-resampleHalfTaps) - frac
+			x := offset * cutoff
+			w := sinc(x) * blackman(offset/half)
+			row[tap] = w
+			norm += w
+		}
+		if norm == 0 {
+			norm = 1
+		}
+		for tap := range row {
+			row[tap] /= norm
+		}
+		r.table[phase] = row
+	}
+	return r
 }
 
 // process feeds input PCM and returns output PCM ready to write.
@@ -45,31 +86,32 @@ func (r *resampler) process(in []byte, flush bool) []byte {
 		r.flushed = true
 	}
 	ratio := float64(r.inRate) / float64(r.outRate)
-	// Cutoff scaled for downsampling so the kernel anti-aliases.
-	cutoff := 1.0
-	if ratio > 1 {
-		cutoff = 1 / ratio
-	}
-	half := float64(resampleHalfTaps)
-	availEnd := r.base + int64(len(r.history)/2) // one past last input frame
-	var out []byte
+	half := int64(resampleHalfTaps)
+	availEnd := r.base + int64(len(r.history)/2)
+	estOut := int(float64(frames)/ratio) + 2
+	out := make([]byte, 0, estOut*4)
 	for {
 		center := float64(r.nextOut) * ratio
-		// Need input up to center+half/cutoff; wait for more unless
+		centerIdx := int64(math.Floor(center))
+		// Need input up to centerIdx+half; wait for more unless
 		// flushing (zero-pad past the end).
-		if !r.flushed && center+half/cutoff >= float64(availEnd) {
+		if !r.flushed && centerIdx+half >= availEnd {
 			break
 		}
-		if r.flushed && center-half/cutoff >= float64(availEnd) {
+		if r.flushed && centerIdx-half >= availEnd {
 			break
 		}
-		var accL, accR, norm float64
-		start := int64(math.Ceil(center - half/cutoff))
-		end := int64(math.Floor(center + half/cutoff))
-		for idx := start; idx <= end; idx++ {
-			x := (float64(idx) - center) * cutoff
-			w := sinc(x) * blackman(x/half)
-			norm += w
+		frac := center - float64(centerIdx)
+		phase := int(frac*resamplePhases + 0.5)
+		if phase >= resamplePhases {
+			phase = 0
+			centerIdx++
+		}
+		weights := r.table[phase]
+		var accL, accR float64
+		start := centerIdx - half
+		for tap, w := range weights {
+			idx := start + int64(tap)
 			if idx < r.base || idx >= availEnd {
 				continue // zero padding
 			}
@@ -77,15 +119,12 @@ func (r *resampler) process(in []byte, flush bool) []byte {
 			accL += r.history[pos] * w
 			accR += r.history[pos+1] * w
 		}
-		if norm == 0 {
-			norm = 1
-		}
-		out = append(out, clampS16(accL/norm)...)
-		out = append(out, clampS16(accR/norm)...)
+		out = appendS16(out, accL)
+		out = appendS16(out, accR)
 		r.nextOut++
 	}
 	// Drop history the kernel can no longer reach.
-	keepFrom := int64(float64(r.nextOut)*ratio - half/cutoff - 1)
+	keepFrom := int64(float64(r.nextOut)*ratio) - half - 1
 	if keepFrom > r.base {
 		drop := keepFrom - r.base
 		if drop > int64(len(r.history)/2) {
@@ -111,12 +150,12 @@ func blackman(x float64) float64 {
 	return 0.42 + 0.5*math.Cos(math.Pi*x) + 0.08*math.Cos(2*math.Pi*x)
 }
 
-func clampS16(v float64) []byte {
+func appendS16(out []byte, v float64) []byte {
 	if v > 1 {
 		v = 1
 	} else if v < -1 {
 		v = -1
 	}
 	s := int16(v * 32767)
-	return []byte{byte(s), byte(s >> 8)}
+	return append(out, byte(s), byte(s>>8))
 }
