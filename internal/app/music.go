@@ -18,9 +18,9 @@ func (c *Controller) MusicClient() *music.Client {
 }
 
 // noteMusicQueueStarted records the queue generation a successful
-// play action claimed on the service. syncMusicPlaybackEnd releases
-// the local stream player only when the service reports THIS
-// generation as stopped — a handshake, not a timing guess.
+// play action claimed on the service. Queue identity is a
+// handshake: the finished-track advance and the stopped-release
+// both key on this generation, never on timing.
 func (c *Controller) noteMusicQueueStarted(gen uint64) {
 	c.mu.Lock()
 	c.musicPausedByConv = false
@@ -28,6 +28,41 @@ func (c *Controller) noteMusicQueueStarted(gen uint64) {
 		c.musicQueueGen = gen
 	}
 	c.mu.Unlock()
+}
+
+// startMusicFromStatus waits until the service queue generation gen
+// has a current track, then starts local playback of it. Play
+// actions are asynchronous on the service (search/download run on
+// worker threads), so this polls the reported state until the
+// handshake condition holds instead of guessing a delay.
+func (c *Controller) startMusicFromStatus(ctx context.Context, gen uint64) error {
+	return c.startMusicFromStatusExcluding(ctx, gen, "")
+}
+
+func (c *Controller) startMusicFromStatusExcluding(ctx context.Context, gen uint64, excludeTrackID string) error {
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		st, err := c.musicClient.Status(ctx)
+		if err == nil && st.Track != nil && st.Track.ID != excludeTrackID && (gen == 0 || st.QueueGen == gen) && st.State != "stopped" {
+			c.noteMusicQueueStarted(st.QueueGen)
+			c.musicPlayer.Play(c.musicClient.URL(), *st.Track, st.QueueGen, 0)
+			return nil
+		}
+		if err == nil && gen != 0 && st.QueueGen > gen {
+			return fmt.Errorf("音乐队列已被新的播放请求取代")
+		}
+		if time.Now().After(deadline) {
+			if err != nil {
+				return err
+			}
+			return fmt.Errorf("音乐服务未返回可播放曲目")
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
 }
 
 func (c *Controller) MusicPlayQuery(ctx context.Context, query string) error {
@@ -39,8 +74,7 @@ func (c *Controller) MusicPlayQuery(ctx context.Context, query string) error {
 		return err
 	}
 	c.noteMusicQueueStarted(gen)
-	c.musicPlayer.Start(c.musicClient.URL())
-	return nil
+	return c.startMusicFromStatus(ctx, gen)
 }
 
 func (c *Controller) MusicPlaySingleQuery(ctx context.Context, query string) error {
@@ -66,42 +100,30 @@ func (c *Controller) MusicPlayTracks(ctx context.Context, tracks []music.Track, 
 		return err
 	}
 	c.noteMusicQueueStarted(gen)
-	c.musicPlayer.Start(c.musicClient.URL())
-	return nil
+	return c.startMusicFromStatus(ctx, gen)
 }
 
-// pauseMusicPlayback stops the local PCM stream and asynchronously asks
-// sodam-svc to pause. Callers own musicPausedByConv because only the caller
-// knows whether playback should auto-resume afterwards.
+// pauseMusicPlayback pauses local playback in place (pipeline
+// frozen, position kept). Callers own musicPausedByConv because
+// only the caller knows whether playback should auto-resume.
 func (c *Controller) pauseMusicPlayback() bool {
-	if c.musicPlayer == nil || !c.musicPlayer.IsActive() {
+	if c.musicPlayer == nil {
 		return false
 	}
-	c.musicPlayer.Stop()
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		_ = c.musicClient.Pause(ctx)
-	}()
-	return true
+	return c.musicPlayer.Pause()
 }
 
 func (c *Controller) MusicPause(ctx context.Context) error {
 	c.mu.Lock()
 	c.musicPausedByConv = false
 	c.mu.Unlock()
-	c.musicPlayer.Stop()
-	if !c.musicClient.Configured() {
-		return fmt.Errorf("未配置音乐服务地址")
-	}
-	return c.musicClient.Pause(ctx)
+	c.musicPlayer.Pause()
+	return nil
 }
 
 // stoppedQueueIndex reports the queue entry to restart when the
-// service is fully stopped. sodam-svc's /resume only un-pauses a
-// paused stream; after /stop it is a no-op (returns ok, stays
-// stopped), so "play" must re-start the current queue entry —
-// the same thing /next does implicitly by advancing.
+// service queue is fully stopped: "play" re-starts the current
+// queue entry locally.
 func stoppedQueueIndex(st music.Status) (int, bool) {
 	if st.State != "stopped" || st.QueueLen <= 0 {
 		return 0, false
@@ -120,23 +142,25 @@ func (c *Controller) MusicResume(ctx context.Context) error {
 	if !c.musicClient.Configured() {
 		return fmt.Errorf("未配置音乐服务地址")
 	}
-	if st, err := c.musicClient.Status(ctx); err == nil {
-		if idx, stopped := stoppedQueueIndex(st); stopped {
-			if err := c.musicClient.PlayIndex(ctx, idx); err != nil {
-				return err
-			}
-		} else if st.State == "stopped" {
-			return fmt.Errorf("暂无播放队列")
-		} else if err := c.musicClient.Resume(ctx); err != nil {
-			return err
-		}
-	} else if err := c.musicClient.Resume(ctx); err != nil {
-		return err
-	}
 	c.mu.Lock()
 	c.musicPausedByConv = false
 	c.mu.Unlock()
-	c.musicPlayer.Start(c.musicClient.URL())
+	if c.musicPlayer.IsActive() {
+		c.musicPlayer.Resume()
+		return nil
+	}
+	st, err := c.musicClient.Status(ctx)
+	if err != nil {
+		return err
+	}
+	if idx, stopped := stoppedQueueIndex(st); stopped {
+		return c.MusicPlayIndex(ctx, idx)
+	}
+	if st.State == "stopped" || st.Track == nil {
+		return fmt.Errorf("暂无播放队列")
+	}
+	c.noteMusicQueueStarted(st.QueueGen)
+	c.musicPlayer.Play(c.musicClient.URL(), *st.Track, st.QueueGen, 0)
 	return nil
 }
 
@@ -151,51 +175,148 @@ func (c *Controller) MusicStop(ctx context.Context) error {
 	return c.musicClient.Stop(ctx)
 }
 
-// MusicPlayIndex plays a queue entry by index. Like every other
-// play path it must start the local stream player: telling only
-// sodam-svc to play leaves the speaker silent and, worse, the
-// wake-time pause (keyed on the local player being active) never
-// fires.
+// playAdvanceResult starts local playback for the track an advance
+// (next/prev/play_index) landed on. When the queue ran dry into a
+// radio refill, the result reports loading with no new track yet:
+// wait for the refill to land a track under the same generation.
+func (c *Controller) playAdvanceResult(ctx context.Context, res music.AdvanceResult, prevTrackID string) error {
+	c.mu.Lock()
+	c.musicPausedByConv = false
+	c.mu.Unlock()
+	if res.State == "loading" && (res.Track == nil || res.Track.ID == prevTrackID) {
+		// Radio refill in flight: the reported track is still the
+		// one that just ended. Wait for a different track to land.
+		return c.startMusicFromStatusExcluding(ctx, res.QueueGen, prevTrackID)
+	}
+	if res.Track != nil && res.State != "stopped" {
+		c.noteMusicQueueStarted(res.QueueGen)
+		c.musicPlayer.Play(c.musicClient.URL(), *res.Track, res.QueueGen, 0)
+		return nil
+	}
+	if res.State == "loading" {
+		return c.startMusicFromStatusExcluding(ctx, res.QueueGen, prevTrackID)
+	}
+	c.musicPlayer.Stop()
+	return nil
+}
+
 func (c *Controller) MusicPlayIndex(ctx context.Context, index int) error {
 	if !c.musicClient.Configured() {
 		return fmt.Errorf("未配置音乐服务地址")
 	}
-	if err := c.musicClient.PlayIndex(ctx, index); err != nil {
+	pos := c.musicPlayer.Snapshot().PositionSeconds
+	res, err := c.musicClient.PlayIndex(ctx, index, pos)
+	if err != nil {
 		return err
 	}
-	c.mu.Lock()
-	c.musicPausedByConv = false
-	c.mu.Unlock()
-	c.musicPlayer.Start(c.musicClient.URL())
-	return nil
+	return c.playAdvanceResult(ctx, res, c.musicPlayer.Snapshot().TrackID)
 }
 
 func (c *Controller) MusicNext(ctx context.Context) error {
 	if !c.musicClient.Configured() {
 		return fmt.Errorf("未配置音乐服务地址")
 	}
-	if err := c.musicClient.Next(ctx); err != nil {
+	snap := c.musicPlayer.Snapshot()
+	res, err := c.musicClient.Next(ctx, music.AdvanceRequest{
+		QueueGen:        snap.QueueGen,
+		TrackID:         snap.TrackID,
+		PositionSeconds: snap.PositionSeconds,
+	})
+	if err != nil {
 		return err
 	}
-	c.mu.Lock()
-	c.musicPausedByConv = false
-	c.mu.Unlock()
-	c.musicPlayer.Start(c.musicClient.URL())
-	return nil
+	return c.playAdvanceResult(ctx, res, snap.TrackID)
 }
 
 func (c *Controller) MusicPrev(ctx context.Context) error {
 	if !c.musicClient.Configured() {
 		return fmt.Errorf("未配置音乐服务地址")
 	}
-	if err := c.musicClient.Prev(ctx); err != nil {
+	snap := c.musicPlayer.Snapshot()
+	res, err := c.musicClient.Prev(ctx, music.AdvanceRequest{
+		QueueGen:        snap.QueueGen,
+		TrackID:         snap.TrackID,
+		PositionSeconds: snap.PositionSeconds,
+	})
+	if err != nil {
 		return err
 	}
-	c.mu.Lock()
-	c.musicPausedByConv = false
-	c.mu.Unlock()
-	c.musicPlayer.Start(c.musicClient.URL())
+	return c.playAdvanceResult(ctx, res, snap.TrackID)
+}
+
+// MusicSeek moves local playback; the service queue is untouched.
+func (c *Controller) MusicSeek(seconds float64) error {
+	if !c.musicPlayer.Seek(seconds) {
+		return fmt.Errorf("当前没有播放中的音乐")
+	}
 	return nil
+}
+
+// MusicStatusMerged is the web UI status: queue/track/mode from
+// the service, state/position/duration overlaid from the local
+// player (the only side that knows what is actually sounding).
+func (c *Controller) MusicStatusMerged(ctx context.Context) (music.Status, error) {
+	st, err := c.musicClient.Status(ctx)
+	if err != nil {
+		return st, err
+	}
+	snap := c.musicPlayer.Snapshot()
+	if snap.Active && st.Track != nil && snap.TrackID == st.Track.ID {
+		st.State = snap.State
+		st.PositionSeconds = snap.PositionSeconds
+		if snap.DurationSeconds > 0 {
+			st.DurationSeconds = snap.DurationSeconds
+		}
+	}
+	return st, nil
+}
+
+// onMusicTrackFinished advances the service queue when a track
+// ends locally. The (queueGen, trackID) handshake makes stale
+// finishes harmless: if the user already skipped, the service
+// ignores the advance.
+func (c *Controller) onMusicTrackFinished(trackID string, queueGen uint64, position float64, playErr error) {
+	// Circuit breaker: a decode failure that repeats track after
+	// track (bad decoder, unreachable file service) must stop,
+	// not spin through the queue forever.
+	c.mu.Lock()
+	if playErr != nil && position < 5 {
+		c.musicErrStreak++
+	} else {
+		c.musicErrStreak = 0
+	}
+	streak := c.musicErrStreak
+	c.mu.Unlock()
+	if streak >= 3 {
+		log.Printf("music: %d consecutive track failures, stopping", streak)
+		c.musicPlayer.Stop()
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = c.musicClient.Stop(ctx)
+		}()
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer cancel()
+		res, err := c.musicClient.Next(ctx, music.AdvanceRequest{
+			QueueGen:        queueGen,
+			TrackID:         trackID,
+			PositionSeconds: position,
+			Finished:        true,
+		})
+		if err != nil {
+			log.Printf("music: advance after finish failed: %v", err)
+			return
+		}
+		if !res.Advanced && res.State != "loading" {
+			return // stale finish or queue exhausted
+		}
+		if err := c.playAdvanceResult(ctx, res, trackID); err != nil {
+			log.Printf("music: start next track failed: %v", err)
+		}
+	}()
 }
 
 func (c *Controller) MusicModes(ctx context.Context) ([]music.SceneMode, error) {
@@ -267,7 +388,9 @@ func (c *Controller) MusicPlayMode(ctx context.Context, mode string) (string, in
 		return "", 0, err
 	}
 	c.noteMusicQueueStarted(gen)
-	c.musicPlayer.Start(c.musicClient.URL())
+	if err := c.startMusicFromStatus(ctx, gen); err != nil {
+		return matched, count, err
+	}
 	return matched, count, nil
 }
 

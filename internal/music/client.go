@@ -1,5 +1,6 @@
 // Package music integrates xiaoya-ai with sodam-svc (the headless Soda Music
-// HTTP/PCM service running on the LAN PVE/NUC host).
+// service on the LAN PVE/NUC host). The service owns login, search, the
+// queue and the m4a cache; playback itself is local (see LocalPlayer).
 package music
 
 import (
@@ -159,30 +160,52 @@ func (c *Client) PlayTracks(ctx context.Context, tracks []Track, index int) (uin
 	return out.QueueGen, err
 }
 
-func (c *Client) Pause(ctx context.Context) error {
-	return c.doJSON(ctx, http.MethodPost, "/pause", nil, nil)
-}
-func (c *Client) Resume(ctx context.Context) error {
-	return c.doJSON(ctx, http.MethodPost, "/resume", nil, nil)
-}
-func (c *Client) Toggle(ctx context.Context) error {
-	return c.doJSON(ctx, http.MethodPost, "/toggle", nil, nil)
-}
-func (c *Client) Stop(ctx context.Context) error {
-	return c.doJSON(ctx, http.MethodPost, "/stop", nil, nil)
-}
-func (c *Client) Next(ctx context.Context) error {
-	return c.doJSON(ctx, http.MethodPost, "/next", nil, nil)
-}
-func (c *Client) Prev(ctx context.Context) error {
-	return c.doJSON(ctx, http.MethodPost, "/prev", nil, nil)
-}
-func (c *Client) PlayIndex(ctx context.Context, index int) error {
-	return c.doJSON(ctx, http.MethodPost, "/play_index", map[string]any{"index": index}, nil)
+// AdvanceRequest moves the service queue. Finished=true is the
+// natural-end handshake: the service advances only when QueueGen
+// and TrackID still match its current track, so a stale finish
+// from a replaced session cannot skip a song. Manual next/prev
+// leave Finished false and always move. PositionSeconds is the
+// speaker-local playback position, reported for radio refill
+// bookkeeping (played-media history).
+type AdvanceRequest struct {
+	QueueGen        uint64  `json:"queue_gen"`
+	TrackID         string  `json:"track_id"`
+	PositionSeconds float64 `json:"position_seconds"`
+	Finished        bool    `json:"finished"`
 }
 
-func (c *Client) Seek(ctx context.Context, positionSeconds float64) error {
-	return c.doJSON(ctx, http.MethodPost, "/seek", map[string]any{"position_seconds": positionSeconds}, nil)
+type AdvanceResult struct {
+	OK         bool   `json:"ok"`
+	Advanced   bool   `json:"advanced"`
+	QueueGen   uint64 `json:"queue_gen"`
+	State      string `json:"state"`
+	Track      *Track `json:"track"`
+	QueueIndex int    `json:"queue_index"`
+}
+
+func (c *Client) Next(ctx context.Context, req AdvanceRequest) (AdvanceResult, error) {
+	var out AdvanceResult
+	err := c.doJSON(ctx, http.MethodPost, "/next", req, &out)
+	return out, err
+}
+
+func (c *Client) Prev(ctx context.Context, req AdvanceRequest) (AdvanceResult, error) {
+	var out AdvanceResult
+	err := c.doJSON(ctx, http.MethodPost, "/prev", req, &out)
+	return out, err
+}
+
+func (c *Client) PlayIndex(ctx context.Context, index int, positionSeconds float64) (AdvanceResult, error) {
+	var out AdvanceResult
+	err := c.doJSON(ctx, http.MethodPost, "/play_index", map[string]any{
+		"index":            index,
+		"position_seconds": positionSeconds,
+	}, &out)
+	return out, err
+}
+
+func (c *Client) Stop(ctx context.Context) error {
+	return c.doJSON(ctx, http.MethodPost, "/stop", nil, nil)
 }
 
 func (c *Client) Status(ctx context.Context) (Status, error) {

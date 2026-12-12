@@ -153,15 +153,6 @@ impl AudioOutput {
         }
     }
 
-    /// 无头服务用：只有 mixer、没有系统流；混音结果由外部消费端拉取。
-    fn detached(mixer: rodio::mixer::Mixer) -> Self {
-        Self {
-            mixer,
-            _sink: None,
-            selected_device_id: None,
-        }
-    }
-
     fn mixer(&self) -> &rodio::mixer::Mixer {
         &self.mixer
     }
@@ -232,16 +223,6 @@ impl PlaybackEngine {
         Self::with_output(
             saved_volume,
             |_| Err(rodio::DeviceSinkError::NoDevice),
-            || None,
-        )
-    }
-
-    /// 无头服务用：不打开系统音频设备，输出落到调用方持有的 mixer 上；
-    /// 调用方从同一 mixer 的 source 端实时拉取 PCM（拉取速率即播放时钟）。
-    pub fn with_shared_mixer(saved_volume: f32, mixer: rodio::mixer::Mixer) -> Self {
-        Self::with_output(
-            saved_volume,
-            move |_| Ok(AudioOutput::detached(mixer.clone())),
             || None,
         )
     }

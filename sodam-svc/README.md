@@ -2,14 +2,15 @@
 
 把 [SodaM](https://github.com/sodahub-org/sodam) 的无头核心 `sodam-core`
 包成一个 HTTP 服务，跑在家里 NUC 的 Docker 里。小雅音箱（xiaoya-ai）
-通过它点歌：登录、搜索、取流、解密、解码都在 NUC 上完成，音箱只
-接收一条 PCM 音频流来播放，自身不背音乐的重活。
+通过它点歌：登录、搜索、队列/电台续批、歌词、取流解密与缓存都在
+NUC 上完成；音箱按曲目拉取缓存好的 m4a 文件、在本地解码播放，
+暂停/seek/音量/播完推进都由音箱本地掌握并回报服务。
 
 ```
 ┌─────────────┐  HTTP 控制（登录/搜索/播放）   ┌──────────────────────┐
 │  xiaoya-ai  │ ─────────────────────────────▶ │      sodam-svc       │
 │  （音箱）    │ ◀───────────────────────────── │  (Docker @ NUC)      │
-└─────────────┘  PCM 流 48kHz/立体声/L16      │                      │
+└─────────────┘  m4a 文件（Range 可续/可跳）   │                      │
                                               │  sodam-core（vendored）│
                                               │    └─ libresoda ─────┼──▶ 汽水音乐服务
                                               │    └─ 签名服务 ───────┼──▶ libmssdk / 公共签名
@@ -20,16 +21,21 @@
 
 - `sodam-core` 按上游设计就不依赖 GUI（配置、会话、队列、播放引擎
   都在里面），本服务直接把它当库用，GUI 层（GPUI）整个不要。
-- 上游播放引擎（rodio）本来把混音结果送进本机声卡。本服务给
-  vendored 的 `sodam-core` 打了一个小补丁
-  （`PlaybackEngine::with_shared_mixer`，见 `vendor/sodam-core/src/audio.rs`）：
-  引擎的输出落在一个由服务持有的混音器上，服务另起一个线程按实时
-  速率拉取混音结果（**拉取速率就是播放时钟**，拉快了歌会加速播完），
-  转成 L16 后经 `/stream.pcm` 推给音箱。没有曲目在播时混音器不产
-  样本，引出端自动补静音，保证音频流连续不断。
-- 取流是上游的「先下载解密到本地文件、再解码播放」模式，缓存落在
+  vendored 副本无本地代码补丁：上游播放引擎（rodio）照常编译，
+  但本服务从不实例化它、不打开声卡——解码播放全在音箱本地。
+  （因此构建仍需 ALSA 开发库供 cpal 链接探测，见「本地构建」。）
+- 服务只管「哪首歌、文件在哪」：当前曲目在后台下载进缓存
+  （`state=loading`），落盘后 `state=playing` 表示可拉取；音箱
+  经 `GET /track.m4a?id=` 拉文件本地解码，播完调
+  `POST /next {finished:true, queue_gen, track_id, position_seconds}`
+  推进——代号或曲目对不上（过期握手）一律忽略，不会误切新队列。
+  暂停/seek/音量是音箱本地的事，服务端无此 API；`/status` 的
+  `position_seconds` 恒为 0、`volume` 恒为 1.0，仅为兼容保留。
+- 取流是上游的「先下载解密到本地文件」模式，缓存落在
   `/data/cache`（Docker 卷），上限见 `config.json` 的
   `audio_cache_limit_mb`（默认 10 GiB，NUC 上无所谓，可调小）。
+  同一首歌的并发下载（后台预取 vs 音箱拉文件）由 sodam-core
+  内部的 per-file 下载锁串行化，后到者直接拿成品文件。
 - **模式电台是无尽队列**（对齐官方客户端的 autoLoadMore）：模式启动
   时只取第一批（约 6 首），播放器保留推荐来源（RecommendationSource）
   与已播历史；当前曲目身后只剩 ≤2 首时（即第一批的第 4 首），后台
@@ -67,13 +73,15 @@ curl http://localhost:8377/login/status
 curl "http://localhost:8377/search?q=周杰伦"
 curl -X POST http://localhost:8377/play -d '{"query":"周杰伦"}'
 curl http://localhost:8377/status
-curl http://localhost:8377/stream.pcm | ffplay -f s16le -ar 48000 -ac 2 -
+# 拉当前曲目文件（id 从 /status 的 track.id 取；支持 Range）
+curl -o /tmp/track.m4a "http://localhost:8377/track.m4a?id=<track_id>"
 ```
 
 ## 本地构建（不用 Docker 时）
 
-需要 Rust ≥ 1.89 与 ALSA 开发库（rodio/cpal 链接用；运行时并不
-真的打开声卡）：
+需要 Rust ≥ 1.89 与 ALSA 开发库（vendored sodam-core 的上游
+rodio/cpal 播放引擎仍参与编译、cpal 链接探测用；服务运行时
+从不实例化引擎、不打开声卡）：
 
 ```bash
 sudo apt install libasound2-dev pkg-config   # Debian/Ubuntu
@@ -90,15 +98,14 @@ SODAM_CONFIG_PATH=./data/config.json SODAM_CACHE_DIR=./data/cache ./target/relea
 | `GET /login/status` | 登录进度 `{phase, message, need_second_verify, logged_in}`，phase ∈ none/waiting/scanned/success/expired/failed |
 | `GET /search?q=` | 搜索歌曲，返回 `{tracks:[{id,title,artist,album,cover,duration_seconds,vip}]}` |
 | `GET /modes` | 听歌模式列表 `{modes:[{text,...}]}`（熟悉 / 新鲜 / 专注 / 助眠等） |
-| `POST /play_mode` | `{mode:"熟悉模式"}` 按模式开电台（空 mode 或「个性推荐」= 每日推荐），返回 `{ok, mode, count}`；队列会自动续批，见「原理要点」 |
+| `POST /play_mode` | `{mode:"熟悉模式"}` 按模式开电台（空 mode 或「个性推荐」= 每日推荐），返回 `{ok, mode, count, queue_gen}`；队列会自动续批，见「原理要点」 |
 | `GET /lyrics?id=` | 歌词行数组（id 可省略，默认当前曲目） |
 | `POST /play` | `{tracks:[...], index:n}` 按给定队列播放，或 `{query:"..."}` 搜第一组结果播放 |
-| `POST /play_index` | `{index:n}` 在当前队列内跳播（点队列行用这个，不要用 `/play` 重提整表——那会切断电台模式与续批状态） |
-| `POST /pause` `/resume` `/toggle` `/stop` `/next` `/prev` | 播放控制（stop 清当前曲目、保留队列） |
-| `POST /seek` | `{position_seconds: n}` 跳转到当前曲目内的指定位置 |
-| `POST /volume` | `{value: 0.0~1.0}` 服务端音量（音箱端另有总音量） |
-| `GET /status` | `{state, track, position_seconds, duration_seconds, volume, quality, preview, queue_index, queue_len, queue, mode_name, queue_gen, error}`（`queue` 为完整队列，`mode_name` 为当前电台模式名、非模式播放时为空；`queue_gen` 为当前队列的代号——每次新队列由 `/play`、`/play_mode` 响应发放并递增，音箱凭它确认"结束的是我这一队"，跨服务重启单调不回退） |
-| `GET /stream.pcm` | 实时 PCM 流：48 kHz、立体声、L16 小端，HTTP chunked；暂停/空闲时为静音 |
+| `POST /play_index` | `{index:n, position_seconds?}` 在当前队列内跳播（点队列行用这个，不要用 `/play` 重提整表——那会切断电台模式与续批状态），返回 `{ok, advanced, queue_gen, state, track, queue_index}` |
+| `POST /next` `/prev` | 切歌，body 可选 `{queue_gen, track_id, position_seconds, finished}`；`finished:true` 为音箱自然播完的推进请求，仅当代号与当前曲目都对上才推进（过期握手返回 `advanced:false`），缺省为手动切歌无条件推进。返回同 `/play_index` |
+| `POST /stop` | 停止：清模式、`state=stopped`，保留队列内容与 `queue_gen` 供音箱握手释放，返回 `{ok, queue_gen, state}` |
+| `GET /status` | `{logged_in, state, track, position_seconds, duration_seconds, volume, quality, preview, queue_index, queue_len, queue, mode_name, queue_gen, error}`（`state` ∈ stopped/loading/playing，playing=当前曲已缓存可拉取，暂停由音箱本地掌握、不在此报告；`position_seconds` 恒 0、`volume` 恒 1.0；`queue` 为完整队列，`mode_name` 为当前电台模式名、非模式播放时为空；`queue_gen` 为当前队列的代号——每次新队列由 `/play`、`/play_mode` 响应发放并递增，音箱凭它确认"结束的是我这一队"，跨服务重启单调不回退） |
+| `GET /track.m4a?id=` | 当前音质档位下该曲目的 m4a 文件（`audio/mp4`，支持单段 Range，206 + `Content-Range`）；缓存未命中且该曲在当前队列中时同步下载后发文件，不在队列且未缓存返回 404 |
 
 服务无鉴权，**只应部署在可信局域网内**，不要把端口暴露到公网。
 
@@ -130,13 +137,11 @@ SODAM_CONFIG_PATH=./data/config.json SODAM_CACHE_DIR=./data/cache ./target/relea
 
 ## 与音箱端的衔接
 
-已全部落地：xiaoya-ai 内置音乐客户端（调上面的 API + 拉
-`/stream.pcm` 播放）、网页后台音乐页（扫码登录、封面/进度/同步
-歌词、模式直选、队列点歌）、语音工具 `control_music`（点歌/暂停/
-继续/切歌/停止/模式切换），以及对话与音乐之间的仲裁（唤醒时自动
-暂停、对话结束恢复）。 turen 在音乐播放期间继续守麦克风（其 AEC
-回采的是功放输出，与音源在 NUC 解码不冲突），所以播放中语音
-暂停/停止不受影响。
+xiaoya-ai 内置音乐客户端调上面的 API、拉 `/track.m4a` 在本地
+解码播放（暂停/seek/音量/播完推进都在音箱侧），网页后台音乐页
+（扫码登录、封面/进度/同步歌词、模式直选、队列点歌）、语音工具
+`control_music`（点歌/暂停/继续/切歌/停止/模式切换），以及对话与
+音乐之间的仲裁（唤醒时自动暂停、对话结束恢复）。
 
 ## 许可
 
@@ -148,17 +153,12 @@ AGPL-3.0-or-later（随上游 SodaM / libresoda）。
 
 - **[SodaM](https://github.com/sodahub-org/sodam)**（sodahub-org 及
   其维护者、贡献者）——汽水音乐第三方桌面客户端；本服务 vendored
-  了它的领域层 `sodam-core`（会话、队列、播放引擎、音乐库封装），
-  并在其上做了一处引出 PCM 的小补丁。
+  了它的领域层 `sodam-core`（会话、队列、音乐库封装），无本地补丁。
 - **[libresoda](https://github.com/sodahub-org/libresoda)**——汽水
   音乐的接口、取流、解密与扫码登录实现，是整个服务的能力底座。
 - **[libmssdk](https://github.com/sodahub-org/libmssdk)**——应用
   签名服务，让完整的音质链路得以工作；上游内置的公共签名服务
   也惠及了本服务的使用者。
-- **[rodio](https://github.com/RustAudio/rodio) /
-  [cpal](https://github.com/RustAudio/cpal)**（RustAudio 社区）——
-  纯 Rust 的播放引擎与混音器，本服务的 PCM 引出正是建在它的
-  混音器抽象之上。
 - **[tiny_http](https://github.com/tiny-http/tiny-http)**、
   **[serde](https://github.com/serde-rs/serde)** 等 Rust 基础库——
   服务骨架所依赖的轮子。

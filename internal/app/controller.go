@@ -171,7 +171,7 @@ type Controller struct {
 	lastSherpaConfirm *bool
 	lastWakeRecord    *bool
 	musicClient       *music.Client
-	musicPlayer       *music.StreamPlayer
+	musicPlayer       *music.LocalPlayer
 	taskMgr           *tasks.Manager
 
 	lastWakeKeyword string
@@ -197,11 +197,12 @@ type Controller struct {
 	state               State
 	muted               bool
 	wakeAckActive       bool
-	endSessionPending   bool               // end_conversation / one-shot task; close at turn end (see tools.go)
-	activeToolCalls     int                // in-flight tool calls; defers endSessionPending close until tool reply completes
-	activePersonaPrompt string             // runtime persona override (reset on session end / boot)
-	musicPausedByConv   bool               // music was paused on wake/StartConversation; resume on StopConversation
-	musicQueueGen       uint64             // queue generation the local stream player belongs to (claimed by the play action on sodam-svc)
+	endSessionPending   bool   // end_conversation / one-shot task; close at turn end (see tools.go)
+	activeToolCalls     int    // in-flight tool calls; defers endSessionPending close until tool reply completes
+	activePersonaPrompt string // runtime persona override (reset on session end / boot)
+	musicPausedByConv   bool   // music was paused on wake/StartConversation; resume on StopConversation
+	musicQueueGen       uint64
+	musicErrStreak      int                // queue generation the local stream player belongs to (claimed by the play action on sodam-svc)
 	musicModesCache     []string           // mode names for the decider prompt; the catalog lives on sodam-svc
 	musicModesCacheAt   time.Time          // when musicModesCache was fetched
 	alarming            bool               // local alarm ringtone currently sounding
@@ -356,7 +357,7 @@ func NewController(cfgMgr *config.Manager, hardwareEnabled bool) *Controller {
 		playback:       audio.NewPlayback(),
 		btMgr:          bluetooth.NewManager(),
 		musicClient:    music.NewClient(cfg.Music.URL),
-		musicPlayer:    music.NewStreamPlayer(hardwareEnabled),
+		musicPlayer:    music.NewLocalPlayer(hardwareEnabled),
 		state:          StateIdle,
 		volume:         vol,
 		taskRestoreVol: -1,
@@ -376,6 +377,7 @@ func NewController(cfgMgr *config.Manager, hardwareEnabled bool) *Controller {
 		func(_ bool) {
 			c.syncLEDState()
 		},
+		c.onMusicTrackFinished,
 	)
 
 	if hardwareEnabled {
@@ -732,7 +734,7 @@ func (c *Controller) startConversation(source string, origin time.Time, wakeAck 
 	if wakeAck && c.wakeAckConfigured() {
 		c.wakeAckPending = true
 	}
-	pauseMusic := c.musicPlayer != nil && c.musicPlayer.IsActive()
+	pauseMusic := c.musicPlayer != nil && c.musicPlayer.IsActive() && !c.musicPlayer.IsPaused()
 	if pauseMusic {
 		c.musicPausedByConv = true
 	}
@@ -868,15 +870,7 @@ func (c *Controller) StopConversation() {
 		c.playback.PlayChime(audio.ChimeStop)
 	}
 	if resumeMusic {
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-			defer cancel()
-			if err := c.musicClient.Resume(ctx); err != nil {
-				log.Printf("music auto-resume failed: %v", err)
-				return
-			}
-			c.musicPlayer.Start(c.musicClient.URL())
-		}()
+		c.musicPlayer.Resume()
 	}
 	c.syncLEDState()
 	c.broadcastStatus()
@@ -2347,7 +2341,7 @@ func (c *Controller) housekeepLoop() {
 	}
 }
 
-// syncMusicPlaybackEnd stops the local PCM stream player (and returns the
+// syncMusicPlaybackEnd stops the local player (and returns the
 // LED equalizer ring to idle) once the queue it belongs to has ended.
 //
 // The decision is a generation handshake, never a timing inference: every
@@ -2378,7 +2372,7 @@ func (c *Controller) syncMusicPlaybackEnd() {
 		return
 	}
 	if st.State == "stopped" {
-		log.Printf("music: remote queue gen %d ended (stopped); releasing local stream player", gen)
+		log.Printf("music: remote queue gen %d ended (stopped); releasing local player", gen)
 		c.musicPlayer.Stop()
 	}
 }

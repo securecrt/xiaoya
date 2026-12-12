@@ -31,7 +31,7 @@ func (s *Server) handleMusicStatus(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	st, _ := mc.Status(ctx)
+	st, _ := s.ctrl.MusicStatusMerged(ctx)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"configured": true,
 		"reachable":  true,
@@ -208,9 +208,7 @@ func (s *Server) handleMusicSeek(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid json")
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-	defer cancel()
-	if err := s.ctrl.MusicClient().Seek(ctx, req.PositionSeconds); err != nil {
+	if err := s.ctrl.MusicSeek(req.PositionSeconds); err != nil {
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}

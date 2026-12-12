@@ -1,7 +1,10 @@
 //! sodam-svc: headless Soda Music service for the xiaoya speaker.
 //!
-//! Wraps sodam-core (vendored, with a mixer-tap patch) in a small
-//! HTTP API:
+//! Wraps sodam-core (vendored, unpatched) in a small HTTP API. The
+//! service owns login, search, the queue, radio refills, lyrics and
+//! the audio cache; it never decodes or plays audio. The speaker
+//! fetches each track's m4a file and decodes/plays it locally,
+//! reporting position and end-of-track back over the same API:
 //!
 //!   GET  /health        service + login state
 //!   POST /login/qr      start QR login (returns the QR image)
@@ -13,28 +16,34 @@
 //!   POST /play_mode     {mode:"..."} start a mode radio (auto-refills)
 //!   GET  /lyrics?id=    lyric lines (default: current track)
 //!   POST /play          {tracks:[...], index:n} or {query:"..."}
-//!   POST /play_index    {index:n} jump inside the live queue
-//!   POST /pause /resume /toggle /stop /next /prev
-//!   POST /seek          {position_seconds:n}
-//!   POST /volume        {value: 0.0..=1.0}
-//!   GET  /status        playback snapshot + queue + mode name
-//!   GET  /stream.pcm    live PCM tap: 48 kHz stereo L16, chunked
+//!   POST /play_index    {index:n, position_seconds?} jump in queue
+//!   POST /next /prev    advance/rewind; body may carry
+//!                       {queue_gen, track_id, position_seconds,
+//!                       finished} — finished=true (natural end on
+//!                       the speaker) only advances for the live
+//!                       queue generation + current track
+//!   POST /stop          stop; queue and queue_gen are retained
+//!   GET  /status        queue snapshot + mode name + queue_gen
+//!   GET  /track.m4a?id= cached m4a file for local decode
+//!                       (Range supported; queued cache misses
+//!                       download synchronously first)
 //!
+//! Pause, seek and volume are speaker-local now and have no API.
 //! The speaker (xiaoya-ai) is the only intended client; the service
 //! is meant to run on a trusted LAN (e.g. Docker on the home NUC).
 //! Cookies and tokens are never logged.
 
-use std::collections::{HashSet, VecDeque};
-use std::io::Read;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::collections::HashSet;
+use std::io::{Read, Seek, SeekFrom};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use libresoda::MediaPlayed;
 use serde::{Deserialize, Serialize};
 use sodam_core::library::{self, RecommendationSource, RecommendedBatch, SearchScope};
 use sodam_core::login::LoginStatus;
-use sodam_core::{PlaybackEngine, Queue, Session, Settings, TrackItem};
+use sodam_core::{Queue, Session, Settings, TrackItem};
 
 /// Song search used for both /search and PlayQuery. The quick `Session::search`
 /// only returns a handful of hits (often 4), so prefer the official search
@@ -44,119 +53,6 @@ fn search_tracks(session: &Session, query: &str) -> Result<Vec<TrackItem>, Strin
     match session.search_scope(query, SearchScope::All) {
         Ok(results) if !results.tracks.is_empty() => Ok(results.tracks),
         _ => session.search(query).map_err(|e| e.to_string()),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// PCM tap: the drainer pulls the rodio mixer in real time (the pull
-// rate IS the playback clock) and fans samples out to stream clients
-// through a shared ring. Slow clients drop samples, never block.
-// ---------------------------------------------------------------------------
-
-const SAMPLE_RATE: u64 = 48_000;
-const RING_SAMPLES: usize = 48_000 * 2 * 8; // 8 s of stereo, interleaved
-
-struct Tap {
-    ring: Mutex<(VecDeque<i16>, u64)>, // (samples, total samples ever written)
-    cond: Condvar,
-    shutdown: AtomicBool,
-}
-
-impl Tap {
-    fn new() -> Self {
-        Self {
-            ring: Mutex::new((VecDeque::with_capacity(RING_SAMPLES), 0)),
-            cond: Condvar::new(),
-            shutdown: AtomicBool::new(false),
-        }
-    }
-
-    fn push(&self, samples: &[i16]) {
-        let mut guard = self.ring.lock().unwrap();
-        let (ring, total) = &mut *guard;
-        ring.extend(samples.iter().copied());
-        *total += samples.len() as u64;
-        while ring.len() > RING_SAMPLES {
-            ring.pop_front();
-        }
-        self.cond.notify_all();
-    }
-
-    /// Oldest sample index still retained.
-    fn oldest(&self, total: u64, len: usize) -> u64 {
-        total - len as u64
-    }
-}
-
-struct TapReader {
-    tap: Arc<Tap>,
-    cursor: u64, // next sample index to deliver
-}
-
-impl Read for TapReader {
-    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-        if out.is_empty() {
-            return Ok(0);
-        }
-        let mut guard = self.tap.ring.lock().unwrap();
-        loop {
-            if self.tap.shutdown.load(Ordering::Relaxed) {
-                return Ok(0);
-            }
-            let (ring, total) = &*guard;
-            let total = *total;
-            let oldest = self.tap.oldest(total, ring.len());
-            if self.cursor < oldest {
-                self.cursor = oldest; // fell behind: skip to live data
-            }
-            if self.cursor < total {
-                let start = (self.cursor - oldest) as usize;
-                let avail = ring.len() - start;
-                let want = (out.len() / 2).min(avail);
-                for i in 0..want {
-                    let s = ring[start + i];
-                    out[2 * i] = (s & 0xff) as u8;
-                    out[2 * i + 1] = ((s >> 8) & 0xff) as u8;
-                }
-                self.cursor += want as u64;
-                return Ok(want * 2);
-            }
-            let (g, _) = self
-                .tap
-                .cond
-                .wait_timeout(guard, Duration::from_millis(500))
-                .unwrap();
-            guard = g;
-        }
-    }
-}
-
-fn drainer(mut source: rodio::mixer::MixerSource, tap: Arc<Tap>) {
-    // Pull ~1024 frames per step and pace by absolute deadlines so
-    // long-run drift cannot accumulate.
-    const FRAMES: usize = 1024;
-    let step = Duration::from_secs_f64(FRAMES as f64 / SAMPLE_RATE as f64);
-    let mut deadline = Instant::now();
-    let mut chunk: Vec<i16> = Vec::with_capacity(FRAMES * 2);
-    loop {
-        chunk.clear();
-        for _ in 0..FRAMES * 2 {
-            // MixerSource yields None whenever no track source is
-            // active (idle / between tracks): that is silence, and
-            // the tap must keep emitting it so stream clients see a
-            // continuous real-time PCM flow.
-            let s = source.next().unwrap_or(0.0);
-            let v = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
-            chunk.push(v);
-        }
-        tap.push(&chunk);
-        deadline += step;
-        let now = Instant::now();
-        if deadline > now {
-            std::thread::sleep(deadline - now);
-        } else {
-            deadline = now; // fell behind (stall): resync, don't burst
-        }
     }
 }
 
@@ -176,7 +72,7 @@ struct LoginState {
 #[derive(Default, Clone, Serialize)]
 struct ServiceStatus {
     logged_in: bool,
-    state: String, // stopped | loading | playing | paused
+    state: String, // stopped | loading | playing (pause is speaker-local)
     track: Option<TrackItem>,
     position_seconds: f64,
     duration_seconds: f64,
@@ -196,7 +92,6 @@ struct Shared {
     login: Mutex<LoginState>,
     status: Mutex<ServiceStatus>,
     cmd_tx: std::sync::mpsc::Sender<PlayerCmd>,
-    tap: Arc<Tap>,
     next_queue_gen: AtomicU64,
     vip_cache: Mutex<Option<(bool, Instant)>>,
 }
@@ -204,7 +99,7 @@ struct Shared {
 impl Shared {
     /// Every new queue (play / play_mode request) claims the next
     /// generation number. The player adopts it, /status reports it,
-    /// and the speaker releases its stream player only for the
+    /// and the speaker releases its local player only for the
     /// generation it belongs to — queue identity is a handshake,
     /// never something inferred from timing.
     fn claim_queue_gen(&self) -> u64 {
@@ -234,32 +129,73 @@ impl Shared {
 }
 
 // ---------------------------------------------------------------------------
-// Player: owns the queue + engine; blocking session work (search /
-// download) runs on short-lived worker threads, mirroring how the
-// upstream GUI drives the same core.
+// Player: owns the queue and the radio-refill state. It does not
+// decode or play anything: "playing" means the current track's m4a
+// is in the local cache ready for the speaker to fetch and decode
+// itself. Blocking session work (search / download) runs on
+// short-lived worker threads, mirroring how the upstream GUI drives
+// the same core. State changes are event-driven (commands and
+// download completions); there is no heartbeat and no engine clock.
 // ---------------------------------------------------------------------------
+
+/// Outcome of a queue-advance request, replied to the HTTP handler
+/// after the status snapshot has been republished, so the handler
+/// can answer with the post-advance track/state.
+struct AdvanceOutcome {
+    advanced: bool,
+}
+
+type AdvanceReply = std::sync::mpsc::Sender<AdvanceOutcome>;
 
 enum PlayerCmd {
     PlayTracks(Vec<TrackItem>, usize, u64),
-    PlayIndex(usize),
+    PlayIndex {
+        index: usize,
+        position_seconds: Option<f64>,
+        reply: AdvanceReply,
+    },
     PlayModeTracks(Vec<TrackItem>, String, RecommendationSource, u64),
     AppendModeTracks(RecommendedBatch, u64),
     ModeRefillFailed(u64),
     PlayQuery(String, u64),
-    Next,
-    Prev,
-    Pause,
-    Resume,
-    Toggle,
-    StopPlayback,
-    Seek(f64),
-    SetVolume(f32),
-    LoadFailed(String),
+    /// Manual next, or the speaker reporting natural end-of-track
+    /// (`finished`). A finished report only advances when it names
+    /// the live queue generation and current track; anything else
+    /// is a stale handshake from a queue the user already left.
+    Next {
+        queue_gen: Option<u64>,
+        track_id: Option<String>,
+        position_seconds: Option<f64>,
+        finished: bool,
+        reply: AdvanceReply,
+    },
+    Prev {
+        queue_gen: Option<u64>,
+        track_id: Option<String>,
+        position_seconds: Option<f64>,
+        finished: bool,
+        reply: AdvanceReply,
+    },
+    StopPlayback {
+        reply: AdvanceReply,
+    },
+    /// The current track's file landed in cache (or was already
+    /// there): it is now fetchable by the speaker.
+    LoadReady {
+        gen: u64,
+        track_id: String,
+        quality: String,
+        preview: bool,
+    },
+    LoadFailed {
+        gen: u64,
+        track_id: String,
+        error: String,
+    },
 }
 
 struct Player {
     shared: Arc<Shared>,
-    engine: Arc<PlaybackEngine>,
     queue: Queue,
     queue_tracks: Vec<TrackItem>,
     queue_gen: u64,
@@ -271,76 +207,129 @@ struct Player {
     starved: bool,
     failed: HashSet<String>,
     load_gen: Arc<AtomicU64>,
-    last_finished_seq: u64,
+    /// Current track is still being downloaded into cache.
     loading: bool,
+    /// No queue is live for the speaker (initial state, /stop, or
+    /// the queue ran out). Queue contents and generation are kept
+    /// so the speaker can handshake its release against them.
+    stopped: bool,
+    /// Actual stream quality / preview flag of the current track's
+    /// cached file, once known.
+    quality: String,
+    preview: bool,
+    error: String,
+    /// Latest playback position the speaker reported for the
+    /// current track (seconds). Feeds recommendation played-media
+    /// records; reset whenever a new track becomes current.
+    last_position: f64,
 }
 
 impl Player {
     fn run(mut self, rx: std::sync::mpsc::Receiver<PlayerCmd>) {
-        let mut last_heartbeat = Instant::now();
-        loop {
-            match rx.recv_timeout(Duration::from_millis(20)) {
-                Ok(cmd) => {
-                    self.handle(cmd);
-                    last_heartbeat = Instant::now();
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
-            }
-            if last_heartbeat.elapsed() >= Duration::from_millis(200) {
-                self.heartbeat();
-                last_heartbeat = Instant::now();
+        self.publish_status();
+        while let Ok(cmd) = rx.recv() {
+            let reply = self.handle(cmd);
+            self.publish_status();
+            if let Some((reply, outcome)) = reply {
+                let _ = reply.send(outcome);
             }
         }
     }
 
-    fn handle(&mut self, cmd: PlayerCmd) {
+    /// A finished report is honoured only for the live queue: same
+    /// generation, same current track, and not already stopped.
+    /// Manual next/prev (finished=false) always apply.
+    fn finished_handshake_ok(
+        &self,
+        queue_gen: Option<u64>,
+        track_id: Option<&str>,
+        finished: bool,
+    ) -> bool {
+        if !finished {
+            return true;
+        }
+        !self.stopped
+            && queue_gen == Some(self.queue_gen)
+            && track_id.is_some()
+            && track_id == self.queue.current().map(|t| t.id.as_str())
+    }
+
+    fn note_position(&mut self, position_seconds: Option<f64>) {
+        if let Some(pos) = position_seconds {
+            if pos.is_finite() && pos >= 0.0 {
+                self.last_position = pos;
+            }
+        }
+    }
+
+    fn departed_ms(&self, finished: bool) -> i64 {
+        if finished && self.last_position <= 0.0 {
+            // Natural end with no position report: it played out.
+            self.queue
+                .current()
+                .map(|t| t.duration_seconds * 1000)
+                .unwrap_or(0)
+        } else {
+            (self.last_position * 1000.0) as i64
+        }
+    }
+
+    fn handle(&mut self, cmd: PlayerCmd) -> Option<(AdvanceReply, AdvanceOutcome)> {
         match cmd {
             PlayerCmd::PlayTracks(tracks, index, gen) => {
                 if gen < self.queue_gen {
-                    return; // superseded by a newer queue before it landed
+                    return None; // superseded by a newer queue before it landed
                 }
                 self.queue_gen = gen;
                 self.failed.clear();
                 self.clear_mode();
+                self.stopped = false;
+                self.error.clear();
                 self.queue_tracks = tracks.clone();
                 self.queue.replace(tracks, index);
-                self.load_current();
-                self.heartbeat();
+                self.ensure_current_cached();
             }
-            PlayerCmd::PlayIndex(index) => {
+            PlayerCmd::PlayIndex {
+                index,
+                position_seconds,
+                reply,
+            } => {
                 // Jump inside the live queue (a click on a queue row).
                 // Unlike PlayTracks this keeps everything about the
                 // current queue — above all a radio mode and its
                 // refill state — so an endless queue stays endless.
-                if index < self.queue.len() {
-                    self.starved = false;
-                    if index != self.queue.index() {
-                        let pos_ms =
-                            (self.engine.snapshot().position_seconds * 1000.0) as i64;
-                        self.note_departed(pos_ms);
-                        let tracks = self.queue_tracks.clone();
-                        self.queue.replace(tracks, index);
-                    }
-                    self.load_current();
-                    self.maybe_refill();
-                    self.heartbeat();
+                if index >= self.queue.len() {
+                    return Some((reply, AdvanceOutcome { advanced: false }));
                 }
+                self.note_position(position_seconds);
+                self.starved = false;
+                if index != self.queue.index() {
+                    let pos_ms = (self.last_position * 1000.0) as i64;
+                    self.note_departed(pos_ms);
+                    let tracks = self.queue_tracks.clone();
+                    self.queue.replace(tracks, index);
+                }
+                self.stopped = false;
+                self.error.clear();
+                self.ensure_current_cached();
+                self.maybe_refill();
+                return Some((reply, AdvanceOutcome { advanced: true }));
             }
             PlayerCmd::PlayModeTracks(tracks, mode_name, source, gen) => {
                 if gen < self.queue_gen {
-                    return; // superseded by a newer queue before it landed
+                    return None; // superseded by a newer queue before it landed
                 }
                 self.queue_gen = gen;
                 self.failed.clear();
                 self.clear_mode();
                 self.mode_name = mode_name;
                 self.mode_source = Some(source);
+                self.stopped = false;
+                self.error.clear();
                 self.queue_tracks = tracks.clone();
                 self.queue.replace(tracks, 0);
-                self.load_current();
+                self.ensure_current_cached();
                 self.maybe_refill();
-                self.heartbeat();
             }
             PlayerCmd::PlayQuery(query, gen) => {
                 self.clear_mode();
@@ -357,54 +346,111 @@ impl Player {
                     }
                 });
             }
-            PlayerCmd::Next => {
-                let pos_ms = (self.engine.snapshot().position_seconds * 1000.0) as i64;
+            PlayerCmd::Next {
+                queue_gen,
+                track_id,
+                position_seconds,
+                finished,
+                reply,
+            } => {
+                if !self.finished_handshake_ok(queue_gen, track_id.as_deref(), finished) {
+                    return Some((reply, AdvanceOutcome { advanced: false }));
+                }
+                self.note_position(position_seconds);
+                let pos_ms = self.departed_ms(finished);
                 self.note_departed(pos_ms);
-                if self
+                let advanced = if self
                     .queue
                     .advance_playable(|id| self.failed.contains(id))
                     .is_some()
                 {
-                    self.load_current();
+                    self.stopped = false;
+                    self.error.clear();
+                    self.ensure_current_cached();
                     self.maybe_refill();
+                    true
                 } else {
-                    self.on_queue_exhausted();
-                }
+                    self.on_queue_exhausted()
+                };
+                return Some((reply, AdvanceOutcome { advanced }));
             }
-            PlayerCmd::Prev => {
-                if self.queue.rewind().is_some() {
-                    self.load_current();
+            PlayerCmd::Prev {
+                queue_gen,
+                track_id,
+                position_seconds,
+                finished,
+                reply,
+            } => {
+                if !self.finished_handshake_ok(queue_gen, track_id.as_deref(), finished) {
+                    return Some((reply, AdvanceOutcome { advanced: false }));
                 }
-            }
-            PlayerCmd::Pause => self.engine.pause(),
-            PlayerCmd::Resume => self.engine.play(),
-            PlayerCmd::Toggle => {
-                if self.engine.snapshot().playing {
-                    self.engine.pause();
+                self.note_position(position_seconds);
+                let advanced = if self.queue.len() > 1 {
+                    let pos_ms = (self.last_position * 1000.0) as i64;
+                    self.note_departed(pos_ms);
+                    match self.queue.rewind() {
+                        Some(_) => {
+                            self.stopped = false;
+                            self.error.clear();
+                            self.ensure_current_cached();
+                            self.maybe_refill();
+                            true
+                        }
+                        None => false,
+                    }
                 } else {
-                    self.engine.play();
-                }
+                    false
+                };
+                return Some((reply, AdvanceOutcome { advanced }));
             }
-            PlayerCmd::StopPlayback => {
+            PlayerCmd::StopPlayback { reply } => {
+                // Keep the queue and its generation: the speaker
+                // releases its local player on (gen, stopped), and a
+                // late finished report for this queue must not
+                // resurrect it (see finished_handshake_ok).
                 self.load_gen.fetch_add(1, Ordering::SeqCst);
                 self.loading = false;
+                self.stopped = true;
                 self.clear_mode();
-                self.engine.stop_and_forget();
+                self.last_position = 0.0;
+                return Some((reply, AdvanceOutcome { advanced: false }));
             }
-            PlayerCmd::Seek(seconds) => {
-                self.engine.seek(seconds.max(0.0));
-                self.heartbeat();
+            PlayerCmd::LoadReady {
+                gen,
+                track_id,
+                quality,
+                preview,
+            } => {
+                if gen == self.load_gen.load(Ordering::SeqCst)
+                    && !self.stopped
+                    && self.queue.current().map(|t| t.id.as_str()) == Some(track_id.as_str())
+                {
+                    self.loading = false;
+                    self.quality = quality;
+                    self.preview = preview;
+                    self.error.clear();
+                }
             }
-            PlayerCmd::SetVolume(v) => self.engine.set_volume(v.clamp(0.0, 1.0)),
-            PlayerCmd::LoadFailed(track_id) => {
+            PlayerCmd::LoadFailed {
+                gen,
+                track_id,
+                error,
+            } => {
+                if gen != self.load_gen.load(Ordering::SeqCst)
+                    || self.stopped
+                    || self.queue.current().map(|t| t.id.as_str()) != Some(track_id.as_str())
+                {
+                    return None; // stale failure for a track already left
+                }
                 self.loading = false;
+                self.error = error;
                 self.failed.insert(track_id);
                 if self
                     .queue
                     .advance_playable(|id| self.failed.contains(id))
                     .is_some()
                 {
-                    self.load_current();
+                    self.ensure_current_cached();
                     self.maybe_refill();
                 } else {
                     self.on_queue_exhausted();
@@ -412,7 +458,7 @@ impl Player {
             }
             PlayerCmd::AppendModeTracks(batch, gen) => {
                 if gen != self.mode_gen || self.mode_source.is_none() {
-                    return; // stale refill from a queue the user already left
+                    return None; // stale refill from a queue the user already left
                 }
                 self.refill_in_flight = false;
                 self.mode_source = Some(batch.source);
@@ -433,9 +479,9 @@ impl Player {
                     if self.starved {
                         self.starved = false;
                         self.loading = false;
-                        self.engine.stop_and_forget();
+                        self.stopped = true;
                     }
-                    return;
+                    return None;
                 }
                 self.spawn_cache_batch(&fresh);
                 self.queue.append(fresh.clone());
@@ -447,14 +493,14 @@ impl Player {
                         .advance_playable(|id| self.failed.contains(id))
                         .is_some()
                     {
-                        self.load_current();
+                        self.stopped = false;
+                        self.ensure_current_cached();
                     } else {
                         self.loading = false;
-                        self.engine.stop_and_forget();
+                        self.stopped = true;
                     }
                 }
                 self.maybe_refill();
-                self.heartbeat();
             }
             PlayerCmd::ModeRefillFailed(gen) => {
                 if gen == self.mode_gen {
@@ -462,11 +508,12 @@ impl Player {
                     if self.starved {
                         self.starved = false;
                         self.loading = false;
-                        self.engine.stop_and_forget();
+                        self.stopped = true;
                     }
                 }
             }
         }
+        None
     }
 
     /// Leaving a recommendation mode (plain queue, search, or stop):
@@ -525,7 +572,9 @@ impl Player {
         // client reports it; departed tracks follow, newest first.
         let mut played = Vec::new();
         if let Some(track) = self.queue.current().cloned() {
-            let played_ms = (self.engine.snapshot().position_seconds * 1000.0) as i64;
+            // No engine clock any more: the speaker reports its
+            // position when it leaves a track; use the latest report.
+            let played_ms = (self.last_position * 1000.0) as i64;
             played.push(MediaPlayed::played(
                 track.id,
                 "track".to_string(),
@@ -554,18 +603,21 @@ impl Player {
 
     /// The queue ran out. In a recommendation mode that is not the
     /// end: hold (status reads as loading) while a refill lands and
-    /// resume into it. Anything else stops as before.
-    fn on_queue_exhausted(&mut self) {
+    /// resume into it. Anything else stops. Returns true when a
+    /// refill is on its way and playback will resume by itself.
+    fn on_queue_exhausted(&mut self) -> bool {
         if self.mode_source.as_ref().is_some_and(|s| s.has_more) {
             self.starved = true;
             self.loading = true;
+            self.stopped = false;
             self.maybe_refill();
             if self.refill_in_flight {
-                return;
+                return true;
             }
         }
         self.loading = false;
-        self.engine.stop_and_forget();
+        self.stopped = true;
+        false
     }
 
     /// Download a freshly appended batch in the background so
@@ -588,11 +640,25 @@ impl Player {
         });
     }
 
-    fn load_current(&mut self) {
+    /// Make sure the current track's m4a is in the local cache so
+    /// the speaker can fetch it via /track.m4a, and prefetch the
+    /// next few tracks behind it. Completion is reported back as
+    /// LoadReady / LoadFailed; a failure marks the track failed and
+    /// auto-advances. Concurrent downloads of the same track (this
+    /// loader, prefetch, a /track.m4a fetch) are serialised inside
+    /// sodam-core: download_to_cache takes a per-cache-file lock
+    /// and re-checks the cache after acquiring it, so joiners get
+    /// the finished file instead of downloading twice.
+    fn ensure_current_cached(&mut self) {
         let Some(track) = self.queue.current().cloned() else {
-            self.engine.stop_and_forget();
+            self.loading = false;
+            self.stopped = true;
             return;
         };
+        self.last_position = 0.0;
+        self.error.clear();
+        self.quality.clear();
+        self.preview = false;
         // Prefetch the next few tracks, not just one: clicking any
         // of the upcoming queue rows should hit the local cache.
         let idx = self.queue.index();
@@ -607,7 +673,6 @@ impl Player {
         self.loading = true;
         let settings = self.shared.settings_snapshot();
         let shared = self.shared.clone();
-        let engine = self.engine.clone();
         let tx = self.shared.cmd_tx.clone();
         let load_gen = self.load_gen.clone();
         std::thread::spawn(move || {
@@ -627,15 +692,18 @@ impl Player {
             };
             match result {
                 Ok(cached) => {
-                    if load_gen.load(Ordering::SeqCst) == gen {
-                        eprintln!(
-                            "[svc] load {} cache={} in {}ms",
-                            track.id,
-                            hit,
-                            started.elapsed().as_millis()
-                        );
-                        engine.load(track, cached);
-                    }
+                    eprintln!(
+                        "[svc] cache {} hit={} in {}ms",
+                        track.id,
+                        hit,
+                        started.elapsed().as_millis()
+                    );
+                    let _ = tx.send(PlayerCmd::LoadReady {
+                        gen,
+                        track_id: track.id.clone(),
+                        quality: cached.quality.clone(),
+                        preview: cached.preview,
+                    });
                     for next_track in &upcoming {
                         if load_gen.load(Ordering::SeqCst) != gen {
                             break;
@@ -657,62 +725,47 @@ impl Player {
                 }
                 Err(err) => {
                     eprintln!("[svc] download {} failed: {err}", track.id);
-                    let _ = tx.send(PlayerCmd::LoadFailed(track.id.clone()));
+                    let _ = tx.send(PlayerCmd::LoadFailed {
+                        gen,
+                        track_id: track.id.clone(),
+                        error: err.to_string(),
+                    });
                 }
             }
         });
     }
 
-    fn heartbeat(&mut self) {
-        let snap = self.engine.snapshot();
-        if snap.finished_seq != self.last_finished_seq {
-            self.last_finished_seq = snap.finished_seq;
-            self.loading = false;
-            let finished_ms = self
-                .queue
-                .current()
-                .map(|t| t.duration_seconds * 1000)
-                .unwrap_or(0);
-            self.note_departed(finished_ms);
-            if self
-                .queue
-                .advance_playable(|id| self.failed.contains(id))
-                .is_some()
-            {
-                self.load_current();
-                self.maybe_refill();
-            } else {
-                self.on_queue_exhausted();
-            }
-        }
-        // "loading" must outrank "stopped": while a fresh queue's
-        // first track is still downloading, the engine has no track
-        // yet, and reporting "stopped" here makes the speaker tear
-        // down its stream player before playback even starts.
-        let state = if snap.playing {
-            "playing"
+    /// Republish the status snapshot after every state change.
+    /// "playing" means the current track is cached and fetchable;
+    /// the speaker owns actual playback position, pause and volume,
+    /// so position reports 0 and volume 1.0 for compatibility.
+    fn publish_status(&mut self) {
+        let state = if self.stopped || self.queue.current().is_none() {
+            "stopped"
         } else if self.loading {
             "loading"
-        } else if snap.track_id.is_empty() {
-            "stopped"
         } else {
-            "paused"
+            "playing"
         };
         let mut status = self.shared.status.lock().unwrap();
         status.logged_in = self.shared.logged_in();
         status.state = state.to_string();
         status.track = self.queue.current().cloned();
-        status.position_seconds = snap.position_seconds;
-        status.duration_seconds = snap.duration_seconds;
-        status.volume = snap.volume;
-        status.quality = snap.quality.clone();
-        status.preview = snap.preview;
+        status.position_seconds = 0.0;
+        status.duration_seconds = self
+            .queue
+            .current()
+            .map(|t| t.duration_seconds as f64)
+            .unwrap_or(0.0);
+        status.volume = 1.0;
+        status.quality = self.quality.clone();
+        status.preview = self.preview;
         status.queue_index = self.queue.index();
         status.queue_len = self.queue.len();
         status.queue = self.queue_tracks.clone();
         status.mode_name = self.mode_name.clone();
         status.queue_gen = self.queue_gen;
-        status.error = snap.error.clone();
+        status.error = self.error.clone();
     }
 }
 
@@ -720,14 +773,18 @@ impl Player {
 // HTTP layer
 // ---------------------------------------------------------------------------
 
-#[derive(Deserialize)]
-struct SeekRequest {
-    position_seconds: f64,
+#[derive(Deserialize, Default)]
+struct AdvanceRequest {
+    queue_gen: Option<u64>,
+    track_id: Option<String>,
+    position_seconds: Option<f64>,
+    finished: Option<bool>,
 }
 
 #[derive(Deserialize)]
 struct PlayIndexRequest {
     index: usize,
+    position_seconds: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -740,11 +797,6 @@ struct PlayRequest {
     tracks: Option<Vec<TrackItem>>,
     index: Option<usize>,
     query: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct VolumeRequest {
-    value: f32,
 }
 
 fn json_response(status: u16, value: serde_json::Value) -> tiny_http::Response<std::io::Cursor<Vec<u8>>> {
@@ -1050,100 +1102,291 @@ fn handle_request(shared: &Arc<Shared>, mut req: tiny_http::Request) {
                 Err(err) => json_response(400, serde_json::json!({"error": format!("bad json: {err}")})),
             }
         }
-        ("POST", "/pause") => {
-            let _ = shared.cmd_tx.send(PlayerCmd::Pause);
-            json_response(200, serde_json::json!({"ok": true}))
-        }
-        ("POST", "/resume") => {
-            let _ = shared.cmd_tx.send(PlayerCmd::Resume);
-            json_response(200, serde_json::json!({"ok": true}))
-        }
-        ("POST", "/toggle") => {
-            let _ = shared.cmd_tx.send(PlayerCmd::Toggle);
-            json_response(200, serde_json::json!({"ok": true}))
-        }
         ("POST", "/stop") => {
-            let _ = shared.cmd_tx.send(PlayerCmd::StopPlayback);
-            json_response(200, serde_json::json!({"ok": true}))
+            let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+            let _ = shared.cmd_tx.send(PlayerCmd::StopPlayback { reply: reply_tx });
+            match reply_rx.recv_timeout(Duration::from_secs(10)) {
+                Ok(_) => {
+                    let status = shared.status.lock().unwrap().clone();
+                    json_response(
+                        200,
+                        serde_json::json!({
+                            "ok": true,
+                            "queue_gen": status.queue_gen,
+                            "state": status.state,
+                        }),
+                    )
+                }
+                Err(_) => json_response(502, serde_json::json!({"error": "player not responding"})),
+            }
         }
-        ("POST", "/next") => {
-            let _ = shared.cmd_tx.send(PlayerCmd::Next);
-            json_response(200, serde_json::json!({"ok": true}))
-        }
-        ("POST", "/prev") => {
-            let _ = shared.cmd_tx.send(PlayerCmd::Prev);
-            json_response(200, serde_json::json!({"ok": true}))
+        ("POST", "/next") | ("POST", "/prev") => {
+            let body = read_body(&mut req);
+            match parse_advance_request(&body) {
+                Ok(adv) => {
+                    let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+                    let cmd = if path == "/next" {
+                        PlayerCmd::Next {
+                            queue_gen: adv.queue_gen,
+                            track_id: adv.track_id,
+                            position_seconds: adv.position_seconds,
+                            finished: adv.finished.unwrap_or(false),
+                            reply: reply_tx,
+                        }
+                    } else {
+                        PlayerCmd::Prev {
+                            queue_gen: adv.queue_gen,
+                            track_id: adv.track_id,
+                            position_seconds: adv.position_seconds,
+                            finished: adv.finished.unwrap_or(false),
+                            reply: reply_tx,
+                        }
+                    };
+                    let _ = shared.cmd_tx.send(cmd);
+                    advance_response(&reply_rx, shared)
+                }
+                Err(err) => json_response(400, serde_json::json!({"error": format!("bad json: {err}")})),
+            }
         }
         ("POST", "/play_index") => {
             let body = read_body(&mut req);
             match serde_json::from_str::<PlayIndexRequest>(&body) {
                 Ok(p) => {
-                    let _ = shared.cmd_tx.send(PlayerCmd::PlayIndex(p.index));
-                    json_response(200, serde_json::json!({"ok": true}))
+                    let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+                    let _ = shared.cmd_tx.send(PlayerCmd::PlayIndex {
+                        index: p.index,
+                        position_seconds: p.position_seconds,
+                        reply: reply_tx,
+                    });
+                    advance_response(&reply_rx, shared)
                 }
                 Err(err) => json_response(400, serde_json::json!({"error": format!("bad json: {err}")})),
             }
         }
-        ("POST", "/seek") => {
-            let body = read_body(&mut req);
-            match serde_json::from_str::<SeekRequest>(&body) {
-                Ok(s) => {
-                    let _ = shared.cmd_tx.send(PlayerCmd::Seek(s.position_seconds));
-                    json_response(200, serde_json::json!({"ok": true}))
-                }
-                Err(err) => json_response(400, serde_json::json!({"error": format!("bad json: {err}")})),
-            }
-        }
-        ("POST", "/volume") => {
-            let body = read_body(&mut req);
-            match serde_json::from_str::<VolumeRequest>(&body) {
-                Ok(v) => {
-                    let _ = shared.cmd_tx.send(PlayerCmd::SetVolume(v.value));
-                    json_response(200, serde_json::json!({"ok": true}))
-                }
-                Err(err) => json_response(400, serde_json::json!({"error": format!("bad json: {err}")})),
-            }
+        ("GET", "/track.m4a") => {
+            serve_track(shared, &query, req);
+            return;
         }
         ("GET", "/status") => {
             let status = shared.status.lock().unwrap().clone();
             json_response(200, serde_json::to_value(status).unwrap_or_default())
         }
-        ("GET", "/stream.pcm") => {
-            let (total, len) = {
-                let guard = shared.tap.ring.lock().unwrap();
-                (guard.1, guard.0.len())
-            };
-            // Start slightly behind the live edge so the client has
-            // an immediate buffer to chew on. 100 ms is enough for
-            // the speaker's aplay buffer; the old 500 ms was pure
-            // added silence in front of every fresh stream.
-            let start = total.saturating_sub(len.min(9_600) as u64);
-            let reader = TapReader {
-                tap: shared.tap.clone(),
-                cursor: start,
-            };
-            let resp = tiny_http::Response::new(
-                tiny_http::StatusCode(200),
-                vec![
-                    tiny_http::Header::from_bytes(
-                        &b"Content-Type"[..],
-                        &b"audio/L16; rate=48000; channels=2"[..],
-                    )
+        _ => json_response(404, serde_json::json!({"error": "not found"})),
+    };
+    let _ = req.respond(resp);
+}
+
+
+fn parse_advance_request(body: &str) -> Result<AdvanceRequest, serde_json::Error> {
+    if body.trim().is_empty() {
+        Ok(AdvanceRequest::default())
+    } else {
+        serde_json::from_str(body)
+    }
+}
+
+/// Answer a queue-advance request from the snapshot the player
+/// published before replying: the track/state the speaker should
+/// act on next.
+fn advance_response(
+    reply_rx: &std::sync::mpsc::Receiver<AdvanceOutcome>,
+    shared: &Arc<Shared>,
+) -> tiny_http::Response<std::io::Cursor<Vec<u8>>> {
+    match reply_rx.recv_timeout(Duration::from_secs(10)) {
+        Ok(outcome) => {
+            let status = shared.status.lock().unwrap().clone();
+            json_response(
+                200,
+                serde_json::json!({
+                    "ok": true,
+                    "advanced": outcome.advanced,
+                    "queue_gen": status.queue_gen,
+                    "state": status.state,
+                    "track": status.track,
+                    "queue_index": status.queue_index,
+                }),
+            )
+        }
+        Err(_) => json_response(502, serde_json::json!({"error": "player not responding"})),
+    }
+}
+
+/// GET /track.m4a?id=<track_id>: serve the track's cached m4a for
+/// the speaker to decode locally, with single-range support so it
+/// can seek / resume. Cache misses for tracks in the live queue
+/// download synchronously first (joining any in-flight download of
+/// the same track inside sodam-core's per-file lock); anything else
+/// is a 404 — this endpoint is not a general download oracle.
+fn serve_track(shared: &Arc<Shared>, query: &str, req: tiny_http::Request) {
+    let id = query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("id="))
+        .map(|v| percent_decode(v.as_bytes()))
+        .unwrap_or_default();
+    if id.trim().is_empty() {
+        let _ = req.respond(json_response(400, serde_json::json!({"error": "missing id"})));
+        return;
+    }
+    let range_header = req
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv("range"))
+        .map(|h| h.value.as_str().to_string());
+
+    let session = Session::new(shared.settings_snapshot());
+    let cached = match session.cached_track(&id) {
+        Some(cached) => cached,
+        None => {
+            let queued = shared
+                .status
+                .lock()
+                .unwrap()
+                .queue
+                .iter()
+                .find(|t| t.id == id)
+                .cloned();
+            match queued {
+                Some(track) => {
+                    let vip = shared.vip(&session);
+                    match session.download_to_cache(&track, vip) {
+                        Ok(cached) => cached,
+                        Err(err) => {
+                            let _ = req.respond(json_response(
+                                502,
+                                serde_json::json!({"error": format!("下载失败: {err}")}),
+                            ));
+                            return;
+                        }
+                    }
+                }
+                None => {
+                    let _ = req.respond(json_response(
+                        404,
+                        serde_json::json!({"error": "track not cached and not in queue"}),
+                    ));
+                    return;
+                }
+            }
+        }
+    };
+
+    // Keep `cached` (and its cache lease) alive until the response
+    // has been written, so eviction cannot unlink the file mid-send.
+    let mut file = match std::fs::File::open(&cached.path) {
+        Ok(file) => file,
+        Err(err) => {
+            let _ = req.respond(json_response(
+                502,
+                serde_json::json!({"error": format!("读取缓存失败: {err}")}),
+            ));
+            return;
+        }
+    };
+    let total = match file.metadata() {
+        Ok(meta) => meta.len(),
+        Err(err) => {
+            let _ = req.respond(json_response(
+                502,
+                serde_json::json!({"error": format!("读取缓存失败: {err}")}),
+            ));
+            return;
+        }
+    };
+
+    let (status, start, len) = match range_header.as_deref().map(|r| parse_range(r, total)) {
+        None => (200, 0, total),
+        Some(Some((start, end))) => (206, start, end - start + 1),
+        Some(None) => {
+            let resp = tiny_http::Response::from_data(
+                serde_json::to_vec(&serde_json::json!({"error": "range not satisfiable"}))
+                    .unwrap_or_default(),
+            )
+            .with_status_code(416)
+            .with_header(
+                tiny_http::Header::from_bytes(
+                    &b"Content-Range"[..],
+                    format!("bytes */{total}").as_bytes(),
+                )
+                .unwrap(),
+            )
+            .with_header(
+                tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..])
                     .unwrap(),
-                    tiny_http::Header::from_bytes(&b"Cache-Control"[..], &b"no-cache"[..]).unwrap(),
-                    tiny_http::Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..])
-                        .unwrap(),
-                ],
-                reader,
-                None,
-                None,
             );
             let _ = req.respond(resp);
             return;
         }
-        _ => json_response(404, serde_json::json!({"error": "not found"})),
     };
+    if start > 0 && file.seek(SeekFrom::Start(start)).is_err() {
+        let _ = req.respond(json_response(
+            502,
+            serde_json::json!({"error": "读取缓存失败: seek"}),
+        ));
+        return;
+    }
+    let mut headers = vec![
+        tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"audio/mp4"[..]).unwrap(),
+        tiny_http::Header::from_bytes(&b"Accept-Ranges"[..], &b"bytes"[..]).unwrap(),
+        tiny_http::Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]).unwrap(),
+    ];
+    if status == 206 {
+        headers.push(
+            tiny_http::Header::from_bytes(
+                &b"Content-Range"[..],
+                format!("bytes {}-{}/{}", start, start + len - 1, total).as_bytes(),
+            )
+            .unwrap(),
+        );
+    }
+    // Length is known up front: never fall back to chunked
+    // encoding (tiny_http switches at 32 KiB by default), so the
+    // speaker always gets a Content-Length to plan against.
+    let resp = tiny_http::Response::new(
+        tiny_http::StatusCode(status),
+        headers,
+        file.take(len),
+        Some(len as usize),
+        None,
+    )
+    .with_chunked_threshold(usize::MAX);
     let _ = req.respond(resp);
+    drop(cached);
+}
+
+/// Parse a single HTTP byte range against a file length, returning
+/// inclusive (start, end). Multi-range and malformed headers are
+/// rejected (the caller answers 416); the speaker only ever asks
+/// for one contiguous span.
+fn parse_range(header: &str, total: u64) -> Option<(u64, u64)> {
+    let spec = header.trim().strip_prefix("bytes=")?.trim();
+    if spec.contains(',') || total == 0 {
+        return None;
+    }
+    let (start_s, end_s) = spec.split_once('-')?;
+    let (start_s, end_s) = (start_s.trim(), end_s.trim());
+    if start_s.is_empty() {
+        // Suffix range: the last N bytes.
+        let suffix: u64 = end_s.parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let start = total.saturating_sub(suffix);
+        Some((start, total - 1))
+    } else {
+        let start: u64 = start_s.parse().ok()?;
+        if start >= total {
+            return None;
+        }
+        let end = if end_s.is_empty() {
+            total - 1
+        } else {
+            end_s.parse::<u64>().ok()?.min(total - 1)
+        };
+        if end < start {
+            return None;
+        }
+        Some((start, end))
+    }
 }
 
 fn percent_decode(bytes: &[u8]) -> String {
@@ -1173,21 +1416,6 @@ fn percent_decode(bytes: &[u8]) -> String {
 
 fn main() {
     let settings = Settings::load().merged_with_env();
-    let volume = settings.volume.clamp(0.0, 1.0);
-
-    let (mixer, source) = rodio::mixer::mixer(
-        std::num::NonZero::new(2).unwrap(),
-        std::num::NonZero::new(SAMPLE_RATE as u32).unwrap(),
-    );
-    let tap = Arc::new(Tap::new());
-    {
-        let tap = tap.clone();
-        std::thread::Builder::new()
-            .name("pcm-drainer".to_string())
-            .spawn(move || drainer(source, tap))
-            .expect("spawn drainer");
-    }
-    let engine = Arc::new(PlaybackEngine::with_shared_mixer(volume, mixer));
 
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
     let shared = Arc::new(Shared {
@@ -1196,9 +1424,12 @@ fn main() {
             phase: "none".to_string(),
             ..Default::default()
         }),
-        status: Mutex::new(ServiceStatus::default()),
+        status: Mutex::new(ServiceStatus {
+            state: "stopped".to_string(),
+            volume: 1.0,
+            ..Default::default()
+        }),
         cmd_tx,
-        tap,
         vip_cache: Mutex::new(None),
         // Seeded from the clock so generations stay monotonic across
         // service restarts: a restarted service must never reissue a
@@ -1214,7 +1445,6 @@ fn main() {
     {
         let player = Player {
             shared: shared.clone(),
-            engine: engine.clone(),
             queue: Queue::new(vec![]),
             queue_tracks: Vec::new(),
             queue_gen: 0,
@@ -1226,8 +1456,12 @@ fn main() {
             starved: false,
             failed: HashSet::new(),
             load_gen: Arc::new(AtomicU64::new(0)),
-            last_finished_seq: 0,
             loading: false,
+            stopped: true,
+            quality: String::new(),
+            preview: false,
+            error: String::new(),
+            last_position: 0.0,
         };
         std::thread::Builder::new()
             .name("player".to_string())

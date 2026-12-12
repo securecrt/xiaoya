@@ -7,9 +7,9 @@ rust-version = "1.85"
 license = "AGPL-3.0-or-later"
 
 # Vendored copy of sodahub-org/sodam crates/sodam-core (main @ 6895b29),
-# with workspace-inherited fields expanded and one local patch:
-# PlaybackEngine::with_shared_mixer (see src/audio.rs) lets a headless
-# service tap the mixer's PCM instead of opening a sound device.
+# with workspace-inherited fields expanded. No local code patches:
+# the service never instantiates the playback engine (the speaker
+# decodes locally), but the audio module still compiles as upstream.
 
 [dependencies]
 libresoda = { git = "https://github.com/sodahub-org/libresoda.git", rev = "b60422e" }

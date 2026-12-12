@@ -171,7 +171,7 @@ cd searxng && docker compose up -d
   - [x] 工具路由框架落地（`internal/app/tools.go` 注册表 + 异步分发），已内置 `end_conversation`（结束对话）、`set_volume`（`120~220` 线性音量调节）、`switch_persona`（对话内临时人设切换，唤醒/重启自动恢复默认小雅管家）、`get_weather`（Open-Meteo 实时与 3 日预报）、`web_search`（可配置局域网 SearXNG `general`/`news` 频道 + 网页正文摘录）、`control_music`（汽水音乐点歌/暂停/继续/切歌/停止）、`manage_task`（统一任务/闹钟/倒计时/提醒管理）、`get_stock_quote`（Yahoo/Nasdaq 双源股价）、`get_exchange_rate`（欧洲央行/exchangerate-api 双源汇率）、`get_air_quality`（Open-Meteo CAMS 空气质量）、`convert_units`（本地精确单位换算，oz 与 fl oz 严格区分）
   - [x] 统一任务调度引擎（`internal/tasks`，持久化 `/data/xiaoya/tasks.json`）：NTP 校时保护、开机检测完成后启动调度器、DST 夏令时安全重复周期、支持 `ring`/`speak`/`play_music`/`stop_music`/`agent` 五类动作、原厂/自定义铃声上传与试听、发声任务临时提音至 75% 并自动恢复，并提供 `/api/tasks*` REST API 供外部 Webhook / Muse 读写
   - [x] 混合决策架构：Live 只负责对话 + 一个 `delegate_to_agent` 转交工具，后台默认 `gemini-3-flash-preview`（`internal/decider`，支持单轮多工具并行执行复合指令、候选模型自动降级、`google_search` 关闭时单次直答），Live VAD 调优（`END_SENSITIVITY_LOW` + `1200ms` 静音判定）与播报排空收尾
-  - [x] 汽水音乐端到端落地：PVE Docker 部署 `sodam-svc`（`medium` 音质 + 下一首自动预缓存），音箱侧独立 `48kHz` 立体声 `pacat` 播放通道（`internal/music`）、对话自动暂停/恢复仲裁、点歌/切歌后自动退出对话、Web 后台「音乐」页扫码登录与播控
+  - [x] 汽水音乐端到端落地：PVE Docker 部署 `sodam-svc`（`medium` 音质 + 下一首自动预缓存），音箱侧本地解码播放（sodam-svc 只供原始 m4a，音箱 demux+faad 解码+重采样 48kHz，`internal/music`）、对话自动暂停/恢复仲裁、点歌/切歌后自动退出对话、Web 后台「音乐」页扫码登录与播控
   - [x] 原厂开机音效：Gemini Live 联网就绪后本地播放 `/etc/activation/custom/res/startup0.ogg`
   - 通过 Gemini Function Calling / MCP 接入 Home Assistant 与局域网设备控制
 - [ ] **Phase 5 — 多助手分流（小雅小雅 / 贾维斯）**（注：魔镜魔镜为助手自行添加、用户从未要求，2026-12-11 已移除）

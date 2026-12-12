@@ -9,212 +9,644 @@ import (
 	"math"
 	"net"
 	"net/http"
-	"strings"
+	"net/url"
+	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"xiaoya-ai/internal/audio"
+	"xiaoya-ai/internal/executil"
 )
 
-// StreamPlayer pulls the 48kHz stereo S16_LE PCM stream from sodam-svc's
-// /stream.pcm endpoint and pipes it to a dedicated playback sink process
-// (pacat on stock firmware, aplay hw:0,2 on the mainline rootfs — see
-// audio.ResolveSink). The stream is already PCM: zero decoding on-device.
-// Keeping this separate from audio.Playback (24kHz mono Gemini TTS) lets music
-// and voice playback stay completely decoupled.
-type StreamPlayer struct {
-	// lifecycleMu serializes whole Start/Stop transitions (including
-	// waiting for the previous stream goroutine to exit) so concurrent
-	// callers cannot interleave cancel/wait/replace steps and leak a
-	// stream or resurrect a stopped one. mu only guards the fields.
-	lifecycleMu   sync.Mutex
-	mu            sync.Mutex
-	active        bool
-	startedAt     time.Time
-	baseURL       string
-	cancel        context.CancelFunc
-	doneCh        chan struct{}
-	hardware      bool
+// LocalPlayer plays Soda Music tracks on the speaker itself:
+// sodam-svc serves the untouched upstream m4a file, this player
+// demuxes AAC frames out of the MP4 container as bytes arrive,
+// wraps them in ADTS, decodes with faad, resamples to 48 kHz and
+// feeds the ALSA sink. Pause/seek/position are local; the service
+// only owns the queue. Playback position is counted from PCM
+// frames written to the sink, so lyrics sync to what is heard.
+type LocalPlayer struct {
+	lifecycleMu sync.Mutex
+	mu          sync.Mutex
+	hardware    bool
+	session     *playSession
+	seq         uint64
+	demuxCache  map[string]demuxCacheEntry
+
 	onSpectrum    func([6]float64)
 	onStateChange func(bool)
+	// onFinished fires once per track that ends on its own
+	// (natural EOF or decode failure), never for Stop/Seek/replace.
+	// The controller advances the service queue with the
+	// (queueGen, trackID) handshake.
+	onFinished func(trackID string, queueGen uint64, positionSeconds float64, err error)
 }
 
-func NewStreamPlayer(hardwareEnabled bool) *StreamPlayer {
-	return &StreamPlayer{hardware: hardwareEnabled}
+type playSession struct {
+	seq       uint64
+	track     Track
+	queueGen  uint64
+	baseURL   string
+	offsetSec float64
+	cancel    context.CancelFunc
+	done      chan struct{}
+
+	pauseMu   sync.Mutex
+	pauseCond *sync.Cond
+	paused    bool
+	loading   atomic.Bool
+	// framesWritten counts 48 kHz stereo frames handed to the sink.
+	framesWritten atomic.Int64
+	durationSec   atomic.Uint64 // float64 bits; 0 = unknown
 }
 
-// SetCallbacks registers optional callbacks for real-time 6-band spectrum
-// frames and active-state transitions (used to drive the LED ring equalizer).
-func (p *StreamPlayer) SetCallbacks(onSpectrum func([6]float64), onStateChange func(bool)) {
+func NewLocalPlayer(hardwareEnabled bool) *LocalPlayer {
+	return &LocalPlayer{hardware: hardwareEnabled, demuxCache: map[string]demuxCacheEntry{}}
+}
+
+func (p *LocalPlayer) SetCallbacks(onSpectrum func([6]float64), onStateChange func(bool), onFinished func(string, uint64, float64, error)) {
 	p.mu.Lock()
 	p.onSpectrum = onSpectrum
 	p.onStateChange = onStateChange
+	p.onFinished = onFinished
 	p.mu.Unlock()
 }
 
-// Start begins streaming from baseURL/stream.pcm. Calling Start when already
-// streaming from the same URL is a no-op.
-func (p *StreamPlayer) Start(baseURL string) {
-	u := strings.TrimRight(strings.TrimSpace(baseURL), "/")
-	if u == "" || !p.hardware {
+// Play starts track from offsetSec, replacing any current session.
+func (p *LocalPlayer) Play(baseURL string, track Track, queueGen uint64, offsetSec float64) {
+	if baseURL == "" || track.ID == "" || !p.hardware {
 		return
 	}
 	p.lifecycleMu.Lock()
 	defer p.lifecycleMu.Unlock()
-	p.mu.Lock()
-	if p.active && p.baseURL == u {
-		p.mu.Unlock()
-		return
-	}
-	prevCancel := p.cancel
-	prevDone := p.doneCh
-	p.active = false
-	p.cancel = nil
-	p.doneCh = nil
-	p.mu.Unlock()
-
-	if prevCancel != nil {
-		prevCancel()
-		if prevDone != nil {
-			<-prevDone
-		}
-	}
-
+	p.stopLocked()
 	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
 	p.mu.Lock()
-	p.active = true
-	p.startedAt = time.Now()
-	p.baseURL = u
-	p.cancel = cancel
-	p.doneCh = done
+	p.seq++
+	s := &playSession{
+		seq:       p.seq,
+		track:     track,
+		queueGen:  queueGen,
+		baseURL:   baseURL,
+		offsetSec: offsetSec,
+		cancel:    cancel,
+		done:      make(chan struct{}),
+	}
+	s.pauseCond = sync.NewCond(&s.pauseMu)
+	s.loading.Store(true)
+	if track.DurationSeconds > 0 {
+		s.durationSec.Store(float64bits(float64(track.DurationSeconds)))
+	}
+	p.session = s
 	cb := p.onStateChange
 	p.mu.Unlock()
-
 	if cb != nil {
 		cb(true)
 	}
-	go p.run(ctx, u, done)
+	go p.run(ctx, s)
 }
 
-// Stop terminates the HTTP stream and kills the sink immediately.
-func (p *StreamPlayer) Stop() {
+// Stop ends playback immediately (sink killed, download cancelled).
+func (p *LocalPlayer) Stop() {
 	p.lifecycleMu.Lock()
 	defer p.lifecycleMu.Unlock()
+	p.stopLocked()
+}
+
+func (p *LocalPlayer) stopLocked() {
 	p.mu.Lock()
-	wasActive := p.active
-	cancel := p.cancel
-	done := p.doneCh
-	p.active = false
-	p.cancel = nil
-	p.doneCh = nil
+	s := p.session
+	p.session = nil
 	specCb := p.onSpectrum
 	stateCb := p.onStateChange
 	p.mu.Unlock()
-
-	if cancel != nil {
-		cancel()
-		if done != nil {
-			<-done
-		}
+	if s == nil {
+		return
 	}
+	s.cancel()
+	s.wakePaused()
+	<-s.done
 	if specCb != nil {
 		specCb([6]float64{})
 	}
-	if wasActive && stateCb != nil {
+	if stateCb != nil {
 		stateCb(false)
 	}
 }
 
-func (p *StreamPlayer) IsActive() bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.active
+// Pause freezes the pipeline in place: the sink buffer drains
+// (~120 ms) and everything upstream blocks on pipe backpressure.
+// Returns false when nothing is playing.
+func (p *LocalPlayer) Pause() bool {
+	s := p.current()
+	if s == nil {
+		return false
+	}
+	s.pauseMu.Lock()
+	was := s.paused
+	s.paused = true
+	s.pauseMu.Unlock()
+	return !was
 }
 
-func (p *StreamPlayer) StartedAt() time.Time {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.startedAt
+func (p *LocalPlayer) Resume() bool {
+	s := p.current()
+	if s == nil {
+		return false
+	}
+	s.pauseMu.Lock()
+	was := s.paused
+	s.paused = false
+	s.pauseCond.Broadcast()
+	s.pauseMu.Unlock()
+	return was
 }
 
-func (p *StreamPlayer) run(ctx context.Context, baseURL string, done chan struct{}) {
-	defer close(done)
-	streamURL := baseURL + "/stream.pcm"
-	// No http.Client.Timeout: the PCM stream is indefinite. Bound the
-	// connect and response-header phases instead; streamOnce bounds
-	// stalls between body reads.
-	client := &http.Client{Transport: &http.Transport{
-		DialContext:           (&net.Dialer{Timeout: 10 * time.Second}).DialContext,
-		TLSHandshakeTimeout:   10 * time.Second,
-		ResponseHeaderTimeout: 10 * time.Second,
-	}}
+func (s *playSession) wakePaused() {
+	s.pauseMu.Lock()
+	s.pauseCond.Broadcast()
+	s.pauseMu.Unlock()
+}
 
-	for {
-		if ctx.Err() != nil {
-			return
-		}
-		if err := p.streamOnce(ctx, client, streamURL); err != nil && ctx.Err() == nil {
-			log.Printf("music stream error (%s): %v", streamURL, err)
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(1 * time.Second):
-		}
+// waitWhilePaused blocks the PCM writer while paused; ctx
+// cancellation (Stop/Seek/replace) releases it.
+func (s *playSession) waitWhilePaused(ctx context.Context) {
+	s.pauseMu.Lock()
+	for s.paused && ctx.Err() == nil {
+		s.pauseCond.Wait()
+	}
+	s.pauseMu.Unlock()
+}
+
+func (p *LocalPlayer) current() *playSession {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.session
+}
+
+// IsActive reports whether a track session exists (loading,
+// playing or paused) — the wake-barge-in and LED gates key on it.
+func (p *LocalPlayer) IsActive() bool { return p.current() != nil }
+
+func (p *LocalPlayer) IsPaused() bool {
+	s := p.current()
+	if s == nil {
+		return false
+	}
+	s.pauseMu.Lock()
+	defer s.pauseMu.Unlock()
+	return s.paused
+}
+
+// Seek restarts the current track at the given position.
+func (p *LocalPlayer) Seek(seconds float64) bool {
+	s := p.current()
+	if s == nil {
+		return false
+	}
+	if seconds < 0 {
+		seconds = 0
+	}
+	wasPaused := p.IsPaused()
+	p.Play(s.baseURL, s.track, s.queueGen, seconds)
+	if wasPaused {
+		p.Pause()
+	}
+	return true
+}
+
+type PlayerSnapshot struct {
+	Active          bool
+	State           string // stopped | loading | playing | paused
+	TrackID         string
+	QueueGen        uint64
+	PositionSeconds float64
+	DurationSeconds float64
+}
+
+const sinkBufferSeconds = 0.12
+
+func (s *playSession) position() float64 {
+	pos := s.offsetSec + float64(s.framesWritten.Load())/48000 - sinkBufferSeconds
+	if pos < s.offsetSec {
+		pos = s.offsetSec
+	}
+	if pos < 0 {
+		pos = 0
+	}
+	return pos
+}
+
+func (p *LocalPlayer) Snapshot() PlayerSnapshot {
+	s := p.current()
+	if s == nil {
+		return PlayerSnapshot{State: "stopped"}
+	}
+	state := "playing"
+	if s.loading.Load() {
+		state = "loading"
+	}
+	s.pauseMu.Lock()
+	if s.paused {
+		state = "paused"
+	}
+	s.pauseMu.Unlock()
+	return PlayerSnapshot{
+		Active:          true,
+		State:           state,
+		TrackID:         s.track.ID,
+		QueueGen:        s.queueGen,
+		PositionSeconds: s.position(),
+		DurationSeconds: float64frombits(s.durationSec.Load()),
 	}
 }
 
-// streamReadTimeout bounds a stall between PCM chunks: a healthy
-// stream delivers continuously (silence included), so no data for
-// this long means the connection is wedged and run should reconnect.
-const streamReadTimeout = 15 * time.Second
+func float64bits(f float64) uint64 { return math.Float64bits(f) }
 
-func (p *StreamPlayer) streamOnce(ctx context.Context, client *http.Client, streamURL string) error {
-	reqCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, streamURL, nil)
+func float64frombits(u uint64) float64 { return math.Float64frombits(u) }
+
+func (p *LocalPlayer) run(ctx context.Context, s *playSession) {
+	defer close(s.done)
+	err := p.playOnce(ctx, s)
+	if ctx.Err() != nil {
+		return // stopped/replaced/seeked: not a finish
+	}
+	// Natural end or failure: clear ourselves if still current,
+	// then hand the queue advance to the controller.
+	p.mu.Lock()
+	if p.session == s {
+		p.session = nil
+	}
+	cb := p.onFinished
+	specCb := p.onSpectrum
+	stateCb := p.onStateChange
+	p.mu.Unlock()
+	if specCb != nil {
+		specCb([6]float64{})
+	}
+	if stateCb != nil {
+		stateCb(false)
+	}
+	if err != nil {
+		log.Printf("music: track %s ended with error: %v", s.track.ID, err)
+	}
+	if cb != nil {
+		cb(s.track.ID, s.queueGen, s.position(), err)
+	}
+}
+
+func trackFileURL(baseURL, trackID string) string {
+	return baseURL + "/track.m4a?id=" + url.QueryEscape(trackID)
+}
+
+func newHTTPClient() *http.Client {
+	return &http.Client{Transport: &http.Transport{
+		DialContext:         (&net.Dialer{Timeout: 10 * time.Second}).DialContext,
+		TLSHandshakeTimeout: 10 * time.Second,
+		// /track.m4a may block while the service downloads an
+		// uncached track from upstream before first byte.
+		ResponseHeaderTimeout: 90 * time.Second,
+	}}
+}
+
+// fetchDemux gets the sample table: cached per track, otherwise a
+// Range read of the file head (moov sits before mdat).
+type demuxCacheEntry struct {
+	demux    *mp4Demux
+	fileSize int64
+}
+
+func (p *LocalPlayer) fetchDemux(ctx context.Context, client *http.Client, s *playSession) (*mp4Demux, error) {
+	fileURL := trackFileURL(s.baseURL, s.track.ID)
+	head, total, err := rangeGet(ctx, client, fileURL, 0, 256*1024-1)
+	if err != nil {
+		return nil, err
+	}
+	moov, moovEnd, err := locateMoov(head)
+	if err != nil {
+		return nil, err
+	}
+	// A cached table is only valid for the exact file it came
+	// from: the same track id can resolve to a different quality
+	// tier (preview vs full) with a different sample table.
+	p.mu.Lock()
+	if entry, ok := p.demuxCache[s.track.ID]; ok && total > 0 && entry.fileSize == total {
+		p.mu.Unlock()
+		return entry.demux, nil
+	}
+	p.mu.Unlock()
+	if moovEnd > int64(len(head)) {
+		head, total, err = rangeGet(ctx, client, fileURL, 0, moovEnd-1)
+		if err != nil {
+			return nil, err
+		}
+		moov, _, err = locateMoov(head)
+		if err != nil {
+			return nil, err
+		}
+	}
+	d, err := parseMoov(head[moov.start:moov.end])
+	if err != nil {
+		return nil, err
+	}
+	p.mu.Lock()
+	// Keep only the latest few tables; queues move forward.
+	if len(p.demuxCache) >= 4 {
+		p.demuxCache = map[string]demuxCacheEntry{}
+	}
+	p.demuxCache[s.track.ID] = demuxCacheEntry{demux: d, fileSize: total}
+	p.mu.Unlock()
+	return d, nil
+}
+
+// locateMoov finds the moov box in a file-head buffer. It returns
+// the box (payload offsets into head) and the absolute end offset
+// of the box, which may exceed len(head) when the head was short.
+func locateMoov(head []byte) (mp4Box, int64, error) {
+	off := 0
+	for off+8 <= len(head) {
+		size := int64(binary.BigEndian.Uint32(head[off : off+4]))
+		typ := string(head[off+4 : off+8])
+		header := int64(8)
+		if size == 1 {
+			if off+16 > len(head) {
+				break
+			}
+			size = int64(binary.BigEndian.Uint64(head[off+8 : off+16]))
+			header = 16
+		}
+		if size < header {
+			return mp4Box{}, 0, fmt.Errorf("music demux: bad box %s size %d", typ, size)
+		}
+		if typ == "moov" {
+			end := int64(off) + size
+			boxEnd := end
+			if boxEnd > int64(len(head)) {
+				boxEnd = int64(len(head))
+			}
+			return mp4Box{typ: typ, start: off + int(header), end: int(boxEnd)}, end, nil
+		}
+		if typ == "mdat" {
+			break // moov after mdat: not faststart, unsupported
+		}
+		off += int(size)
+	}
+	return mp4Box{}, 0, fmt.Errorf("music demux: moov not found in file head")
+}
+
+func rangeGet(ctx context.Context, client *http.Client, url string, start, end int64) ([]byte, int64, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
+		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
+		return nil, 0, fmt.Errorf("music track file: HTTP %d: %s", resp.StatusCode, snippet)
+	}
+	var total int64
+	if cr := resp.Header.Get("Content-Range"); cr != "" {
+		var lo, hi int64
+		if _, err := fmt.Sscanf(cr, "bytes %d-%d/%d", &lo, &hi, &total); err != nil {
+			total = 0
+		}
+	} else if resp.ContentLength > 0 && start == 0 {
+		total = resp.ContentLength
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 8*1024*1024))
+	return data, total, err
+}
+
+func faadPath() string {
+	if p := os.Getenv("XIAOYA_FAAD_PATH"); p != "" {
+		return p
+	}
+	if resolved := executil.Resolve("faad"); resolved != "faad" {
+		return resolved
+	}
+	if _, err := os.Stat("/usr/local/share/faad"); err == nil {
+		return "/usr/local/share/faad"
+	}
+	return "faad"
+}
+
+const pcmStallTimeout = 20 * time.Second
+
+func (p *LocalPlayer) playOnce(ctx context.Context, s *playSession) error {
+	client := newHTTPClient()
+	demux, err := p.fetchDemux(ctx, client, s)
 	if err != nil {
 		return err
 	}
+	if demux.durationSeconds > 0 {
+		s.durationSec.Store(float64bits(demux.durationSeconds))
+	}
+	startIdx := demux.sampleIndexAt(s.offsetSec)
+	if startIdx >= len(demux.samples) {
+		return nil // seeked past the end: counts as finished
+	}
+	// The true start position is the frame boundary we jump to.
+	s.offsetSec = float64(startIdx) * 1024 / float64(demux.sampleRate)
+
+	// Stream the file from the first needed frame. Samples are in
+	// file order; gaps between chunks are skipped forward.
+	fileURL := trackFileURL(s.baseURL, s.track.ID)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fileURL, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Range", fmt.Sprintf("bytes=%d-", demux.samples[startIdx].offset))
 	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
+	if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
 		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
-		return fmt.Errorf("music stream: HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(snippet)))
+		return fmt.Errorf("music track file: HTTP %d: %s", resp.StatusCode, snippet)
+	}
+	// A 200 means the service ignored Range; then the body starts
+	// at file offset 0 and the feeder skips to the first frame.
+	bodyStart := demux.samples[startIdx].offset
+	if resp.StatusCode == http.StatusOK {
+		bodyStart = 0
 	}
 
-	cmd := audio.SinkCommand(ctx, audio.SinkSpec{Rate: 48000, Channels: 2, LatencyMs: 120})
-	stdin, err := cmd.StdinPipe()
+	faad := executil.CommandContext(ctx, faadPath(), "-q", "-w", "-")
+	faadIn, err := faad.StdinPipe()
 	if err != nil {
 		return err
 	}
-	if err := cmd.Start(); err != nil {
-		_ = stdin.Close()
+	faadOut, err := faad.StdoutPipe()
+	if err != nil {
 		return err
 	}
+	if err := faad.Start(); err != nil {
+		return fmt.Errorf("music: start faad: %w", err)
+	}
+	feedDone := make(chan error, 1)
+	go func() {
+		feedDone <- feedFrames(ctx, resp.Body, bodyStart, demux, startIdx, faadIn)
+		_ = faadIn.Close()
+	}()
 
-	// Read on a goroutine so a stalled body can time out instead of
-	// blocking forever; cancelling reqCtx unblocks the pending Read.
+	// faad emits a WAV header, then S16 stereo PCM at source rate.
+	rate, channels, err := readWAVHeader(faadOut)
+	if err != nil {
+		_ = resp.Body.Close()
+		feedErr := <-feedDone
+		waitErr := faad.Wait()
+		return fmt.Errorf("%w (feed: %v, faad exit: %v)", err, feedErr, waitErr)
+	}
+	if channels != 2 {
+		_ = resp.Body.Close()
+		<-feedDone
+		_ = faad.Wait()
+		return fmt.Errorf("music: faad output %d channels, want stereo", channels)
+	}
+
+	sink := audio.SinkCommand(ctx, audio.SinkSpec{Rate: 48000, Channels: 2, LatencyMs: 120})
+	sinkIn, err := sink.StdinPipe()
+	if err != nil {
+		return err
+	}
+	if err := sink.Start(); err != nil {
+		return fmt.Errorf("music: start sink: %w", err)
+	}
+	s.loading.Store(false)
+
+	resamp := newResampler(rate, 48000)
+	var analyzer spectrumAnalyzer
+	readErr := p.pumpPCM(ctx, s, faadOut, sinkIn, resamp, &analyzer)
+	_ = sinkIn.Close()
+	_ = resp.Body.Close()
+	feedErr := <-feedDone
+	_ = faad.Wait()
+	sinkErr := sink.Wait()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if readErr != nil {
+		return readErr
+	}
+	if feedErr != nil {
+		return feedErr
+	}
+	if sinkErr != nil {
+		return fmt.Errorf("music sink: %w", sinkErr)
+	}
+	return nil
+}
+
+// feedFrames copies AAC frames from the file body into faad as
+// ADTS. It blocks on faad stdin when downstream is paused or the
+// sink paces playback, which throttles the download naturally.
+func feedFrames(ctx context.Context, body io.Reader, bodyStart int64, demux *mp4Demux, startIdx int, w io.Writer) error {
+	pos := bodyStart
+	buf := make([]byte, 64*1024)
+	for i := startIdx; i < len(demux.samples); i++ {
+		sample := demux.samples[i]
+		if sample.offset < pos {
+			return fmt.Errorf("music demux: sample %d offset %d behind stream %d", i, sample.offset, pos)
+		}
+		if gap := sample.offset - pos; gap > 0 {
+			if _, err := io.CopyN(io.Discard, body, gap); err != nil {
+				return fmt.Errorf("music track file skip: %w", err)
+			}
+			pos += gap
+		}
+		if cap(buf) < sample.size {
+			buf = make([]byte, sample.size)
+		}
+		frame := buf[:sample.size]
+		if _, err := io.ReadFull(body, frame); err != nil {
+			return fmt.Errorf("music track file read frame %d: %w", i, err)
+		}
+		pos += int64(sample.size)
+		header, err := demux.adtsHeader(sample.size)
+		if err != nil {
+			return err
+		}
+		if _, err := w.Write(header[:]); err != nil {
+			return err
+		}
+		if _, err := w.Write(frame); err != nil {
+			return err
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
+func readWAVHeader(r io.Reader) (rate, channels int, err error) {
+	// Walk RIFF chunks until data; faad writes a plain 44-byte
+	// header, but do not depend on that.
+	var riff [12]byte
+	if _, err := io.ReadFull(r, riff[:]); err != nil {
+		return 0, 0, fmt.Errorf("music: read faad WAV header: %w", err)
+	}
+	if string(riff[0:4]) != "RIFF" || string(riff[8:12]) != "WAVE" {
+		return 0, 0, fmt.Errorf("music: faad output is not WAV")
+	}
+	for {
+		var hdr [8]byte
+		if _, err := io.ReadFull(r, hdr[:]); err != nil {
+			return 0, 0, fmt.Errorf("music: read faad WAV chunk: %w", err)
+		}
+		size := int64(binary.LittleEndian.Uint32(hdr[4:8]))
+		switch string(hdr[0:4]) {
+		case "fmt ":
+			body := make([]byte, size)
+			if _, err := io.ReadFull(r, body); err != nil {
+				return 0, 0, err
+			}
+			if len(body) >= 16 {
+				channels = int(binary.LittleEndian.Uint16(body[2:4]))
+				rate = int(binary.LittleEndian.Uint32(body[4:8]))
+			}
+		case "data":
+			if rate == 0 {
+				return 0, 0, fmt.Errorf("music: faad WAV has no fmt chunk")
+			}
+			return rate, channels, nil
+		default:
+			if _, err := io.CopyN(io.Discard, r, size); err != nil {
+				return 0, 0, err
+			}
+		}
+		if size%2 == 1 {
+			if _, err := io.CopyN(io.Discard, r, 1); err != nil {
+				return 0, 0, err
+			}
+		}
+	}
+}
+
+func (p *LocalPlayer) pumpPCM(ctx context.Context, s *playSession, src io.Reader, sinkIn io.Writer, resamp *resampler, analyzer *spectrumAnalyzer) error {
 	type readResult struct {
 		data []byte
 		err  error
 	}
 	reads := make(chan readResult, 1)
 	go func() {
-		buf := make([]byte, 8192)
+		buf := make([]byte, 16384)
 		for {
-			n, rerr := resp.Body.Read(buf)
+			n, rerr := src.Read(buf)
 			var chunk []byte
 			if n > 0 {
 				chunk = append(chunk, buf[:n]...)
 			}
 			select {
 			case reads <- readResult{data: chunk, err: rerr}:
-			case <-reqCtx.Done():
+			case <-ctx.Done():
 				return
 			}
 			if rerr != nil {
@@ -222,11 +654,28 @@ func (p *StreamPlayer) streamOnce(ctx context.Context, client *http.Client, stre
 			}
 		}
 	}()
-
-	var analyzer spectrumAnalyzer
-	var copyErr error
-	stall := time.NewTimer(streamReadTimeout)
-loop:
+	write := func(pcm []byte) error {
+		if len(pcm) == 0 {
+			return nil
+		}
+		s.waitWhilePaused(ctx)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if _, err := sinkIn.Write(pcm); err != nil {
+			return err
+		}
+		s.framesWritten.Add(int64(len(pcm) / 4))
+		p.mu.Lock()
+		specCb := p.onSpectrum
+		p.mu.Unlock()
+		if specCb != nil {
+			specCb(analyzer.analyzePCM48kStereo(pcm))
+		}
+		return nil
+	}
+	stall := time.NewTimer(pcmStallTimeout)
+	defer stall.Stop()
 	for {
 		if !stall.Stop() {
 			select {
@@ -234,111 +683,31 @@ loop:
 			default:
 			}
 		}
-		stall.Reset(streamReadTimeout)
+		// The stall watchdog only runs while actually playing;
+		// paused sessions may sit silent indefinitely.
+		if !p.IsPaused() {
+			stall.Reset(pcmStallTimeout)
+		}
 		select {
 		case <-ctx.Done():
-			break loop
+			return ctx.Err()
 		case <-stall.C:
-			copyErr = fmt.Errorf("music stream: no data for %s", streamReadTimeout)
-			break loop
+			if p.IsPaused() {
+				continue
+			}
+			return fmt.Errorf("music: no decoded PCM for %s", pcmStallTimeout)
 		case r := <-reads:
 			if len(r.data) > 0 {
-				if _, werr := stdin.Write(r.data); werr != nil {
-					copyErr = werr
-					break loop
-				}
-				p.mu.Lock()
-				specCb := p.onSpectrum
-				p.mu.Unlock()
-				if specCb != nil {
-					specCb(analyzer.analyzePCM48kStereo(r.data))
+				if err := write(resamp.process(r.data, false)); err != nil {
+					return err
 				}
 			}
 			if r.err != nil {
-				if r.err != io.EOF {
-					copyErr = r.err
+				if r.err == io.EOF {
+					return write(resamp.process(nil, true))
 				}
-				break loop
+				return r.err
 			}
 		}
 	}
-	stall.Stop()
-	cancel() // unblock the reader goroutine
-	_ = stdin.Close()
-	if waitErr := cmd.Wait(); copyErr == nil && ctx.Err() == nil && waitErr != nil {
-		copyErr = fmt.Errorf("music sink: %w", waitErr)
-	}
-	return copyErr
-}
-
-// spectrumAnalyzer computes 6 real-time frequency bands (bass -> treble) from
-// 48kHz stereo S16_LE PCM chunks using lightweight Goertzel filters + adaptive
-// peak tracking.
-type spectrumAnalyzer struct {
-	smooth [6]float64
-	peak   [6]float64
-}
-
-// 6 target frequencies (Hz) analyzed at 8kHz decimated mono (6x decimation from 48kHz).
-var eqFreqs = [6]float64{90, 220, 520, 1100, 2200, 3400}
-
-func (a *spectrumAnalyzer) analyzePCM48kStereo(pcm []byte) [6]float64 {
-	// 1 stereo frame = 4 bytes (L int16 + R int16). Decimate by 6 -> 8kHz mono.
-	const decimate = 6
-	const sampleRate = 8000.0
-	const maxSamples = 128
-
-	var samples [maxSamples]float64
-	count := 0
-	for off := 0; off+3 < len(pcm) && count < maxSamples; off += 4 * decimate {
-		l := int16(binary.LittleEndian.Uint16(pcm[off : off+2]))
-		r := int16(binary.LittleEndian.Uint16(pcm[off+2 : off+4]))
-		samples[count] = (float64(l) + float64(r)) / 65536.0
-		count++
-	}
-	if count < 16 {
-		return a.smooth
-	}
-
-	var out [6]float64
-	invN := 1.0 / float64(count)
-	for b, freq := range eqFreqs {
-		omega := 2.0 * math.Pi * freq / sampleRate
-		coeff := 2.0 * math.Cos(omega)
-		var s0, s1, s2 float64
-		for i := 0; i < count; i++ {
-			// Simple Hann-like windowing isn't needed for LED visuals; raw Goertzel is crisp and fast.
-			s0 = samples[i] + coeff*s1 - s2
-			s2 = s1
-			s1 = s0
-		}
-		power := s1*s1 + s2*s2 - coeff*s1*s2
-		if power < 0 {
-			power = 0
-		}
-		mag := math.Sqrt(power) * invN
-
-		// Adaptive per-band peak tracker so quiet and loud songs both dance vividly.
-		if a.peak[b] < 0.015 {
-			a.peak[b] = 0.015
-		}
-		if mag > a.peak[b] {
-			a.peak[b] = mag
-		} else {
-			a.peak[b] = a.peak[b]*0.985 + 0.015*0.015
-		}
-
-		norm := mag / a.peak[b]
-		if norm > 1 {
-			norm = 1
-		}
-		// Fast attack, smooth decay.
-		if norm > a.smooth[b] {
-			a.smooth[b] = a.smooth[b]*0.30 + norm*0.70
-		} else {
-			a.smooth[b] = a.smooth[b]*0.72 + norm*0.28
-		}
-		out[b] = a.smooth[b]
-	}
-	return out
 }

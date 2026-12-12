@@ -3,6 +3,10 @@
 # runtime image only carries the binary and its shared libs.
 
 FROM rust:1.89-bookworm AS build
+# libasound2 is a link-time requirement only: vendored sodam-core
+# still compiles its upstream rodio/cpal playback engine (the
+# service never instantiates it or opens a sound device — the
+# speaker decodes m4a locally), and cpal links ALSA on Linux.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends libasound2-dev pkg-config \
     && rm -rf /var/lib/apt/lists/*
