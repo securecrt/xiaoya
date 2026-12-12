@@ -454,6 +454,16 @@
       <div class="kv"><span>最近唤醒</span><span id="wakeLast">暂无</span></div>
     </div>
 
+    <!-- Bluetooth A2DP sink: default off, persisted switch -->
+    <div class="card">
+      <h2>蓝牙音箱</h2>
+      <div class="switch-row">
+        <span>启用蓝牙音箱 (默认关，开启后手机/电脑可连接 xiaoya 放歌)</span>
+        <input id="bluetoothEnabled" type="checkbox" onchange="toggleBluetoothSwitch(this.checked)" />
+      </div>
+      <div class="kv" style="margin-top:8px;"><span>蓝牙状态</span><span id="bluetoothStatus">检测中</span></div>
+    </div>
+
   </div>
 
   <div class="tab-panel" id="panel-music">
@@ -792,7 +802,21 @@ async function sendVol(v) {
 }
 function toggleBT() {
   const next = !(currentSnap && currentSnap.bluetooth_active);
-  postJSON('/api/bluetooth', {enabled: next});
+  toggleBluetoothSwitch(next);
+}
+let btSwitchPending = false;
+async function toggleBluetoothSwitch(enabled) {
+  btSwitchPending = true;
+  const sw = document.getElementById('bluetoothEnabled');
+  if (sw) sw.checked = enabled;
+  const data = await postJSON('/api/bluetooth', {enabled});
+  btSwitchPending = false;
+  if (!data || data.ok === false) {
+    // Actuation failed: fall back to the persisted config value.
+    if (sw && currentSnap && currentSnap.config) {
+      sw.checked = !!(currentSnap.config.bluetooth && currentSnap.config.bluetooth.enabled);
+    }
+  }
 }
 function sendSpeak(e) {
   e.preventDefault();
@@ -875,6 +899,10 @@ function applySnapshot(s) {
   }
   updateMeters(s.mic_level, s.speaker_level);
   updateSystem(s.system, s.bluetooth, s.wake_word, s.debug);
+  if (!btSwitchPending && s.config) {
+    const sw = document.getElementById('bluetoothEnabled');
+    if (sw) sw.checked = !!(s.config.bluetooth && s.config.bluetooth.enabled);
+  }
   renderTranscripts(s.transcripts || []);
 
   const alarmBtn = document.getElementById('btnDismissAlarm');
@@ -964,9 +992,11 @@ function updateSystem(sys, bt, wake, dbg) {
     document.getElementById('sysDiskBar').style.width = pct(diskUsed, sys.disk_total_mb) + '%';
     document.getElementById('sysWifi').textContent = sys.wifi_ssid || '未连接';
     document.getElementById('sysWifiSub').textContent = [sys.wifi_ip, sys.wifi_signal_dbm ? sys.wifi_signal_dbm + ' dBm' : '', sys.wifi_mac].filter(Boolean).join(' · ') || '无数据';
-    const btTxt = bt && bt.a2dp_active ? 'A2DP 开启' : (bt && bt.server_running ? '待机' : '关闭');
+    const btTxt = bt && bt.connected ? '已连接' : (bt && bt.a2dp_active ? 'A2DP 开启' : (bt && bt.server_running ? '待机' : '关闭'));
     document.getElementById('sysBt').textContent = btTxt;
-    document.getElementById('sysBtSub').textContent = bt && bt.a2dp_active ? '正在播放蓝牙音频' : (bt && bt.server_running ? '等待连接' : '蓝牙服务未运行');
+    document.getElementById('sysBtSub').textContent = bt && bt.connected ? '设备已连接' : (bt && bt.a2dp_active ? '等待连接' : (bt && bt.server_running ? '等待连接' : '蓝牙服务未运行'));
+    const btSt = document.getElementById('bluetoothStatus');
+    if (btSt) btSt.textContent = bt && bt.connected ? '已开启 · 设备已连接' : (bt && bt.a2dp_active ? '已开启 · 等待连接 (灯环闪烁蓝)' : (bt && bt.server_running ? '已开启 · 等待连接' : '已关闭'));
     const upMin = Math.floor((sys.uptime_sec || 0) / 60);
     document.getElementById('sysUptime').textContent = upMin >= 1440 ? Math.floor(upMin / 1440) + ' 天 ' + Math.floor(upMin % 1440 / 60) + ' 小时' : upMin >= 60 ? Math.floor(upMin / 60) + ' 小时 ' + (upMin % 60) + ' 分钟' : upMin + ' 分钟';
     document.getElementById('sysUptimeSub').textContent = '自开机累计';
@@ -1410,6 +1440,9 @@ function populateForm(s) {
 
   const m = s.config.music || {};
   document.getElementById('musicUrl').value = m.url || '';
+
+  const b = s.config.bluetooth || {};
+  document.getElementById('bluetoothEnabled').checked = !!b.enabled;
 }
 
 async function saveConfig() {
@@ -1467,6 +1500,9 @@ async function saveConfig() {
     },
     music: {
       url: document.getElementById('musicUrl').value.trim()
+    },
+    bluetooth: {
+      enabled: document.getElementById('bluetoothEnabled').checked
     }
   };
   const res = await fetch('/api/config', {

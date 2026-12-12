@@ -84,3 +84,26 @@ func TestResumeTTLMinutesDefaultZeroAndClamp(t *testing.T) {
 		t.Fatalf("over-range resume TTL = %d, want clamp 120", got)
 	}
 }
+
+func TestBluetoothDefaultsOffAndPersists(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	m, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if m.Get().Bluetooth.Enabled {
+		t.Fatalf("bluetooth should default to off")
+	}
+	if _, err := m.Update(func(c *Config) {
+		c.Bluetooth.Enabled = true
+	}); err != nil {
+		t.Fatalf("Update failed: %v", err)
+	}
+	reloaded, err := Load(path)
+	if err != nil {
+		t.Fatalf("reload failed: %v", err)
+	}
+	if !reloaded.Get().Bluetooth.Enabled {
+		t.Fatalf("bluetooth enabled should persist across reload")
+	}
+}

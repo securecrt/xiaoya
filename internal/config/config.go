@@ -119,12 +119,21 @@ type MusicConfig struct {
 	URL string `json:"url"`
 }
 
+// BluetoothConfig controls the BlueZ A2DP sink speaker service
+// (bluez-service: bluetoothd + bluealsa). Default off: the
+// service only runs when the user flips the web switch, and the
+// persisted value is re-applied on startup.
+type BluetoothConfig struct {
+	Enabled bool `json:"enabled"`
+}
+
 type Config struct {
-	Gemini   GeminiConfig   `json:"gemini"`
-	Audio    AudioConfig    `json:"audio"`
-	LED      LEDConfig      `json:"led"`
-	WakeWord WakeWordConfig `json:"wake_word"`
-	Music    MusicConfig    `json:"music"`
+	Gemini    GeminiConfig    `json:"gemini"`
+	Audio     AudioConfig     `json:"audio"`
+	LED       LEDConfig       `json:"led"`
+	WakeWord  WakeWordConfig  `json:"wake_word"`
+	Music     MusicConfig     `json:"music"`
+	Bluetooth BluetoothConfig `json:"bluetooth"`
 }
 
 // BuiltInPresets returns the curated persona presets for Xiaoya Mini.

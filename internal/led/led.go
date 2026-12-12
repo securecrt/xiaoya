@@ -67,23 +67,24 @@ type Controller struct {
 	available   bool
 	// ringNodes: 36 channel nodes ring:pos<N>:ch<M>; pos/3 is the
 	// LED index, pos%3 the B,G,R component.
-	ringNodes  []ringNode
-	ringCache  map[string]uint8
-	cfg        config.LEDConfig
-	state      State
-	musicBands [6]float64
-	musicHue   float64
-	volLevel   int
-	volUntil   time.Time
-	demoUntil  time.Time
-	errorUntil time.Time
-	frameCount int
-	flashUntil map[string]time.Time
-	lastStatus map[string]uint8
-	cacheInit  bool
-	stopCh     chan struct{}
-	doneCh     chan struct{}
-	nowFunc    func() time.Time
+	ringNodes   []ringNode
+	ringCache   map[string]uint8
+	cfg         config.LEDConfig
+	state       State
+	btConnected bool
+	musicBands  [6]float64
+	musicHue    float64
+	volLevel    int
+	volUntil    time.Time
+	demoUntil   time.Time
+	errorUntil  time.Time
+	frameCount  int
+	flashUntil  map[string]time.Time
+	lastStatus  map[string]uint8
+	cacheInit   bool
+	stopCh      chan struct{}
+	doneCh      chan struct{}
+	nowFunc     func() time.Time
 }
 
 // New creates an LED controller. If sysfsPath is empty, /sys/class/leds is used.
@@ -114,6 +115,11 @@ func New(sysfsPath string, cfg config.LEDConfig) *Controller {
 // rendered as a steady frame, which the frame cache then sends once.
 func blinkOn(elapsed float64) bool {
 	return math.Mod(elapsed*2.5, 1.0) < 0.5
+}
+
+// slowBlinkOn is the Bluetooth pairing blink: 1 Hz, 50% duty.
+func slowBlinkOn(elapsed float64) bool {
+	return math.Mod(elapsed, 1.0) < 0.5
 }
 
 // buildChannelFrame renders the ring into 36 channel values in
@@ -170,6 +176,15 @@ func (c *Controller) UpdateConfig(cfg config.LEDConfig) {
 func (c *Controller) SetState(st State) {
 	c.mu.Lock()
 	c.state = st
+	c.mu.Unlock()
+}
+
+// SetBluetoothConnected drives the Bluetooth ring signal:
+// blinking blue while the sink waits for a connection, steady
+// blue once a device is connected.
+func (c *Controller) SetBluetoothConnected(connected bool) {
+	c.mu.Lock()
+	c.btConnected = connected
 	c.mu.Unlock()
 }
 
@@ -276,6 +291,7 @@ func (c *Controller) renderFrame(now time.Time, elapsed float64) {
 	c.mu.Lock()
 	cfg := c.cfg
 	st := c.state
+	btConnected := c.btConnected
 	bands := c.musicBands
 	if st == StateMusic {
 		// Advance melody-reactive hue smoothly: slow base drift plus an extra
@@ -348,8 +364,12 @@ func (c *Controller) renderFrame(now time.Time, elapsed float64) {
 			ring[i] = [3]uint8{220, 15, 15}
 		}
 	case st == StateBluetooth:
-		for i := 0; i < numRingLEDs; i++ {
-			ring[i] = [3]uint8{90, 60, 255}
+		// Bluetooth sink: blinking blue while waiting for a
+		// connection, steady blue once a device is connected.
+		if btConnected || slowBlinkOn(elapsed) {
+			for i := 0; i < numRingLEDs; i++ {
+				ring[i] = [3]uint8{0, 90, 255}
+			}
 		}
 	case st == StateConnecting:
 		// Connecting is waiting on the AI, so it shares the thinking

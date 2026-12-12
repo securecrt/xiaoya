@@ -434,6 +434,9 @@ func (c *Controller) Start() {
 		c.buttons.Start()
 	}
 	c.syncLEDState()
+	if c.wakeClient != nil {
+		go c.syncBluetoothOnStart()
+	}
 	go c.housekeepLoop()
 	go c.playBootSound()
 	go c.playStartupGreeting()
@@ -702,7 +705,7 @@ func (c *Controller) startConversation(source string, origin time.Time, wakeAck 
 	}
 	if c.state == StateBluetooth {
 		c.mu.Unlock()
-		_ = c.SetBluetooth(false)
+		_ = c.setBluetooth(false, false)
 		c.mu.Lock()
 	}
 	if c.session != nil {
@@ -989,8 +992,42 @@ func (c *Controller) SetVolume(vol int, persist bool) (int, error) {
 	return vol, errors.Join(hwErr, persistErr)
 }
 
-// SetBluetooth enables or disables A2DP Sink speaker mode.
+// syncBluetoothOnStart applies the persisted bluetooth switch
+// once at startup. Default is off, so a service left running by
+// hand is stopped; an enabled switch brings the sink back after
+// a reboot without touching the web UI.
+func (c *Controller) syncBluetoothOnStart() {
+	enabled := c.cfgMgr.Get().Bluetooth.Enabled
+	if enabled {
+		if err := c.btMgr.Enable(); err != nil {
+			log.Printf("bluetooth: restore enabled state failed: %v", err)
+			return
+		}
+		c.mu.Lock()
+		if c.state == StateIdle {
+			c.state = StateBluetooth
+		}
+		c.mu.Unlock()
+	} else if err := c.btMgr.Disable(); err != nil {
+		log.Printf("bluetooth: enforce disabled state failed: %v", err)
+		return
+	}
+	c.refreshSysStatus()
+	c.syncLEDState()
+	c.broadcastStatus()
+}
+
+// SetBluetooth enables or disables A2DP Sink speaker mode and
+// persists the switch, so it survives restarts. This is the
+// web-switch / button path: explicit user intent.
 func (c *Controller) SetBluetooth(enabled bool) error {
+	return c.setBluetooth(enabled, true)
+}
+
+// setBluetooth actuates the service. persist=false is for
+// temporary interruptions (wake/conversation taking over): the
+// service stops but the user's switch stays as configured.
+func (c *Controller) setBluetooth(enabled, persist bool) error {
 	if enabled {
 		c.playback.Flush()
 		c.StopAlarm()
@@ -1014,9 +1051,15 @@ func (c *Controller) SetBluetooth(enabled bool) error {
 		c.musicPausedByConv = false
 		c.mu.Unlock()
 		c.musicPlayer.Stop()
+		if persist {
+			c.persistBluetooth(true)
+		}
 	} else {
 		if err := c.btMgr.Disable(); err != nil {
 			return err
+		}
+		if persist {
+			c.persistBluetooth(false)
 		}
 		c.mu.Lock()
 		if c.muted {
@@ -1035,6 +1078,14 @@ func (c *Controller) SetBluetooth(enabled bool) error {
 	return nil
 }
 
+func (c *Controller) persistBluetooth(enabled bool) {
+	if _, err := c.cfgMgr.Update(func(cfg *config.Config) {
+		cfg.Bluetooth.Enabled = enabled
+	}); err != nil {
+		log.Printf("bluetooth: persist enabled=%v failed: %v", enabled, err)
+	}
+}
+
 // ApplyConfig applies updated configuration to live subsystems and resets Gemini session if needed.
 func (c *Controller) ApplyConfig(oldCfg, newCfg config.Config) {
 	// A config save clears the error banner (the user may have just
@@ -1048,6 +1099,15 @@ func (c *Controller) ApplyConfig(oldCfg, newCfg config.Config) {
 		_, _ = c.SetVolume(newCfg.Audio.Volume, true)
 	}
 	c.ledCtrl.UpdateConfig(newCfg.LED)
+	if oldCfg.Bluetooth.Enabled != newCfg.Bluetooth.Enabled {
+		// Config already persisted by the save; just actuate.
+		// Async: bluez-service start/stop sleeps for seconds.
+		go func(enabled bool) {
+			if err := c.setBluetooth(enabled, false); err != nil {
+				log.Printf("bluetooth: apply config enabled=%v: %v", enabled, err)
+			}
+		}(newCfg.Bluetooth.Enabled)
+	}
 	if newCfg.Music.URL != oldCfg.Music.URL {
 		c.musicClient.SetURL(newCfg.Music.URL)
 		if newCfg.Music.URL == "" {
@@ -1570,7 +1630,7 @@ func (c *Controller) onButtonEvent(ev input.EventType) {
 		c.mu.Unlock()
 		switch st {
 		case StateBluetooth:
-			_ = c.SetBluetooth(false)
+			_ = c.setBluetooth(false, false)
 			_ = c.StartConversation()
 		case StateIdle, StateMuted:
 			_ = c.StartConversation()
@@ -2231,9 +2291,24 @@ func (c *Controller) broadcastStatus() {
 	c.broadcast("status", c.Snapshot())
 }
 
+// syncBluetoothLED keeps the ring's Bluetooth signal truthful:
+// blinking blue while waiting, steady blue when a device is
+// connected. Cheap when Bluetooth is off; the connection check
+// itself is cached inside the bluetooth manager.
+func (c *Controller) syncBluetoothLED() {
+	c.mu.Lock()
+	st := c.state
+	c.mu.Unlock()
+	if st != StateBluetooth {
+		return
+	}
+	c.ledCtrl.SetBluetoothConnected(c.btMgr.Status().Connected)
+}
+
 func (c *Controller) refreshSysStatus() (system.Status, bluetooth.Status) {
 	sys := system.Collect()
 	bt := c.btMgr.Status()
+	c.ledCtrl.SetBluetoothConnected(bt.Connected)
 	c.sysMu.Lock()
 	c.cachedSys = sys
 	c.cachedBT = bt
@@ -2254,6 +2329,7 @@ func (c *Controller) housekeepLoop() {
 			return
 		case <-meterTick.C:
 			c.syncWakeMode()
+			c.syncBluetoothLED()
 			c.onMeterTick()
 		case <-sysTick.C:
 			c.syncMusicPlaybackEnd()

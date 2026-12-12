@@ -1,11 +1,14 @@
-// Package bluetooth manages Bluetooth A2DP sink speaker mode via bsa_server and bt_demo.
+// Package bluetooth manages Bluetooth A2DP sink speaker mode via
+// the bluez-service script (BlueZ bluetoothd + bluez-alsa). The
+// stock bt_demo/bsa_server stack is gone with the stock firmware;
+// bluez-service owns the whole chain (dbus, bluetoothd, bluealsad,
+// bluealsa-aplay, pairing agent, watchdog).
 package bluetooth
 
 import (
 	"context"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -15,122 +18,157 @@ import (
 	"xiaoya-ai/internal/executil"
 )
 
-const btWorkDir = "/data/bluetooth"
+const serviceScript = "/usr/local/bin/bluez-service"
+
+// DeviceName is the advertised Bluetooth name (main.conf).
+const DeviceName = "xiaoya"
 
 type Status struct {
-	ServerRunning bool   `json:"server_running"`
-	A2DPActive    bool   `json:"a2dp_active"`
-	DeviceName    string `json:"device_name,omitempty"`
-	Address       string `json:"address,omitempty"`
+	ServerRunning bool `json:"server_running"`
+	A2DPActive    bool `json:"a2dp_active"`
+	// Connected: a device holds an A2DP sink PCM (paired and
+	// connected, whether or not it is streaming right now).
+	Connected  bool   `json:"connected"`
+	DeviceName string `json:"device_name,omitempty"`
+	Address    string `json:"address,omitempty"`
 }
 
 type Manager struct {
-	mu         sync.Mutex
-	active     atomic.Bool
-	cmd        *exec.Cmd
-	cachedName string
-	cachedAddr string
+	mu     sync.Mutex
+	active atomic.Bool
+
+	connMu        sync.Mutex
+	connCheckedAt time.Time
+	connCached    bool
 }
 
 func NewManager() *Manager {
 	return &Manager{}
 }
 
-// Enable starts A2DP Sink speaker mode using /usr/bin/bt_demo a2dpsink on.
+// Enable starts the BlueZ A2DP sink service and waits until both
+// bluetoothd and bluealsad are up. Idempotent.
 func (m *Manager) Enable() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if m.active.Load() && m.cmd != nil && m.cmd.Process != nil {
+	if m.active.Load() && isProcessRunning("bluetoothd") {
 		return nil
 	}
-
-	if !isProcessRunning("bsa_server") {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = executil.CommandContext(ctx, "systemctl", "start", "bsa_server.service").Run()
-		cancel()
-		time.Sleep(800 * time.Millisecond)
+	if err := runService("start", 30*time.Second); err != nil {
+		return err
 	}
-
-	// Ensure any leftover bt_demo instance is cleaned up before starting ours.
-	_ = executil.Command("killall", "bt_demo").Run()
-
-	cmd := executil.Command("/usr/bin/bt_demo", "a2dpsink", "on")
-	cmd.Dir = btWorkDir
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("start bt_demo a2dpsink: %w", err)
-	}
-
-	m.cmd = cmd
-	m.active.Store(true)
-
-	go func(c *exec.Cmd) {
-		_ = c.Wait()
-		m.mu.Lock()
-		if m.cmd == c {
-			m.active.Store(false)
-			m.cmd = nil
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if isProcessRunning("bluetoothd") && isProcessRunning("bluealsad") {
+			m.active.Store(true)
+			return nil
 		}
-		m.mu.Unlock()
-	}(cmd)
-
-	return nil
+		if time.Now().After(deadline) {
+			m.active.Store(false)
+			return fmt.Errorf("bluez-service start: bluetoothd/bluealsad did not come up")
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
 }
 
-// Disable turns off A2DP Sink mode and cleans up bt_demo.
+// Disable stops the BlueZ A2DP sink service. Idempotent.
 func (m *Manager) Disable() error {
 	m.mu.Lock()
-	cmd := m.cmd
-	m.cmd = nil
+	defer m.mu.Unlock()
+
 	m.active.Store(false)
-	m.mu.Unlock()
-
-	if cmd != nil && cmd.Process != nil {
-		_ = cmd.Process.Kill()
+	if !isProcessRunning("bluetoothd") && !isProcessRunning("bluealsad") {
+		return nil
 	}
-	_ = executil.Command("killall", "bt_demo").Run()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	offCmd := executil.CommandContext(ctx, "/usr/bin/bt_demo", "a2dpsink", "off")
-	offCmd.Dir = btWorkDir
-	_ = offCmd.Run()
-
-	return nil
+	return runService("stop", 15*time.Second)
 }
 
-// IsActive reports whether A2DP Sink mode is currently enabled (lock-free).
+// IsActive reports whether A2DP sink mode is enabled (lock-free).
+// Status() reconciles it against the real processes.
 func (m *Manager) IsActive() bool {
 	return m.active.Load()
 }
 
-// Status returns current Bluetooth server/A2DP state and cached adapter identity.
+// Status returns current Bluetooth service/A2DP state.
 func (m *Manager) Status() Status {
-	running := isProcessRunning("bsa_server")
-	active := m.active.Load()
-
-	m.mu.Lock()
+	running := isProcessRunning("bluetoothd")
+	if m.active.Load() && !running {
+		// Service died (or was stopped) outside our control:
+		// do not keep claiming Bluetooth mode.
+		m.active.Store(false)
+	}
 	st := Status{
 		ServerRunning: running,
-		A2DPActive:    active,
-		DeviceName:    m.cachedName,
-		Address:       m.cachedAddr,
+		A2DPActive:    m.active.Load() && isProcessRunning("bluealsad"),
 	}
-	needQuery := running && !active && st.Address == ""
-	m.mu.Unlock()
-
-	if needQuery {
-		name, addr := queryBTAddr()
-		if name != "" || addr != "" {
-			m.mu.Lock()
-			m.cachedName = name
-			m.cachedAddr = addr
-			st.DeviceName = name
-			st.Address = addr
-			m.mu.Unlock()
-		}
+	if st.A2DPActive {
+		st.Connected = m.connected()
+	}
+	if running {
+		st.DeviceName = DeviceName
+		st.Address = adapterAddress()
 	}
 	return st
+}
+
+// connected reports whether a device holds an A2DP sink PCM,
+// via bluealsactl list-pcms (empty when nothing is connected,
+// one a2dpsnk/source line per connected device; verified on
+// hardware). Cached for 2s: Status is polled for the LED and
+// the web UI, spawning a process every poll is wasteful.
+func (m *Manager) connected() bool {
+	m.connMu.Lock()
+	defer m.connMu.Unlock()
+	if time.Since(m.connCheckedAt) < 2*time.Second {
+		return m.connCached
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := executil.CommandContext(ctx,
+		"/usr/local/lib/bluez/root/usr/bin/bluealsactl",
+		"list-pcms").Output()
+	m.connCheckedAt = time.Now()
+	m.connCached = err == nil && strings.Contains(string(out), "a2dpsnk")
+	return m.connCached
+}
+
+func runService(action string, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	// Output goes to a file, not a pipe: bluez-service start
+	// leaves a watchdog loop running that inherits stdout, and
+	// CombinedOutput would block on the pipe until it exits
+	// (i.e. forever).
+	logFile, err := os.OpenFile("/tmp/bluez-service.log",
+		os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return fmt.Errorf("bluez-service %s: %w", action, err)
+	}
+	defer logFile.Close()
+	cmd := executil.CommandContext(ctx, serviceScript, action)
+	cmd.Stdout = logFile
+	cmd.Stderr = logFile
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("bluez-service %s: %w (see /tmp/bluez-service.log)",
+			action, err)
+	}
+	return nil
+}
+
+// adapterAddress reads the adapter MAC from BlueZ's storage dir
+// (/var/lib/bluetooth/<AA:BB:CC:DD:EE:FF>/...).
+func adapterAddress() string {
+	entries, err := os.ReadDir("/var/lib/bluetooth")
+	if err != nil {
+		return ""
+	}
+	for _, e := range entries {
+		if e.IsDir() && strings.Count(e.Name(), ":") == 5 {
+			return e.Name()
+		}
+	}
+	return ""
 }
 
 func isProcessRunning(name string) bool {
@@ -155,23 +193,4 @@ func isProcessRunning(name string) bool {
 		}
 	}
 	return false
-}
-
-func queryBTAddr() (name, addr string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	cmd := executil.CommandContext(ctx, "/usr/bin/bt_demo", "addr")
-	cmd.Dir = btWorkDir
-	out, _ := cmd.CombinedOutput()
-	for _, line := range strings.Split(string(out), "\n") {
-		line = strings.TrimSpace(line)
-		if strings.Contains(line, "BT MAC:") {
-			parts := strings.SplitN(line, "BT MAC:", 2)
-			addr = strings.TrimSpace(parts[1])
-		} else if strings.Contains(line, "BT NAME:") {
-			parts := strings.SplitN(line, "BT NAME:", 2)
-			name = strings.TrimSpace(parts[1])
-		}
-	}
-	return name, addr
 }

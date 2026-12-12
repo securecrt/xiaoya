@@ -193,6 +193,7 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		c.Audio.PrerollSeedMs = seedMs
 		c.LED = incoming.LED
 		c.WakeWord = incoming.WakeWord
+		c.Bluetooth = incoming.Bluetooth
 		c.Music.URL = strings.TrimSpace(incoming.Music.URL)
 	})
 	if err != nil {

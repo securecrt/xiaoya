@@ -90,3 +90,16 @@ func TestButtonLEDState(t *testing.T) {
 		t.Fatalf("expired flash: mic LED = %d, want 0", st[ButtonMic])
 	}
 }
+
+func TestSlowBlinkOn(t *testing.T) {
+	// Bluetooth pairing blink: 1 Hz, 50% duty.
+	if !slowBlinkOn(0) || !slowBlinkOn(0.49) {
+		t.Fatalf("slow blink should be on in first half second")
+	}
+	if slowBlinkOn(0.5) || slowBlinkOn(0.99) {
+		t.Fatalf("slow blink should be off in second half second")
+	}
+	if !slowBlinkOn(1.0) || slowBlinkOn(1.5) {
+		t.Fatalf("slow blink should repeat every second")
+	}
+}
