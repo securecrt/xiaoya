@@ -1,40 +1,52 @@
 package music
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
-	"fmt"
 	"io"
 	"log"
 	"math"
-	"net"
-	"net/http"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/hajimehoshi/go-mp3"
+
 	"xiaoya-ai/internal/audio"
 )
 
-// StreamPlayer pulls the 48kHz stereo S16_LE PCM stream from sodam-svc's
-// /stream.pcm endpoint and pipes it to a dedicated playback sink process
-// (pacat on stock firmware, aplay hw:0,2 on the mainline rootfs — see
-// audio.ResolveSink). The stream is already PCM: zero decoding on-device.
-// Keeping this separate from audio.Playback (24kHz mono Gemini TTS) lets music
-// and voice playback stay completely decoupled.
+// StreamPlayer plays whole tracks from memory. sodam-svc owns the
+// queue and serves each track as one MP3 file (/track.mp3, 48 kHz
+// stereo); the player downloads the current track (3-4 MB, about a
+// second on the LAN), decodes it locally to the playback sink
+// (aplay hw:0,2 on the mainline rootfs — see audio.ResolveSink),
+// prefetches the next track while playing, and drops the bytes
+// when the queue moves on. The old design pulled a real-time
+// 1.5 Mbps PCM stream, so every Wi-Fi stall (seconds long on this
+// chip) was an audible stutter; a whole file in RAM cannot stall.
+// Keeping this separate from audio.Playback (24kHz mono Gemini
+// TTS) lets music and voice playback stay decoupled.
 type StreamPlayer struct {
 	// lifecycleMu serializes whole Start/Stop transitions (including
 	// waiting for the previous stream goroutine to exit) so concurrent
 	// callers cannot interleave cancel/wait/replace steps and leak a
 	// stream or resurrect a stopped one. mu only guards the fields.
-	lifecycleMu   sync.Mutex
-	mu            sync.Mutex
-	active        bool
-	startedAt     time.Time
-	baseURL       string
-	cancel        context.CancelFunc
-	doneCh        chan struct{}
-	hardware      bool
+	lifecycleMu sync.Mutex
+	mu          sync.Mutex
+	active      bool
+	startedAt   time.Time
+	baseURL     string
+	cancel      context.CancelFunc
+	doneCh      chan struct{}
+	hardware    bool
+	// cache holds whole-track MP3 bytes by track id: current plus
+	// prefetched next, nothing more. It survives Stop so a
+	// conversation pause/resume does not re-download; entries are
+	// pruned to the live queue window on every download.
+	cacheMu       sync.Mutex
+	downloadMu    sync.Mutex
+	cache         map[string][]byte
 	onSpectrum    func([6]float64)
 	onStateChange func(bool)
 }
@@ -52,8 +64,9 @@ func (p *StreamPlayer) SetCallbacks(onSpectrum func([6]float64), onStateChange f
 	p.mu.Unlock()
 }
 
-// Start begins streaming from baseURL/stream.pcm. Calling Start when already
-// streaming from the same URL is a no-op.
+// Start begins following sodam-svc playback state at baseURL and
+// playing whole tracks from memory. Calling Start when already
+// active on the same URL is a no-op.
 func (p *StreamPlayer) Start(baseURL string) {
 	u := strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	if u == "" || !p.hardware {
@@ -138,137 +151,280 @@ func (p *StreamPlayer) StartedAt() time.Time {
 	return p.startedAt
 }
 
+// statusPollInterval bounds how quickly pause/seek/track changes
+// on sodam-svc reach the local player. The status document is
+// small; even on the stall-prone Wi-Fi this is negligible load.
+const statusPollInterval = 700 * time.Millisecond
+
+// seekJumpSeconds is the position discontinuity (service position
+// vs locally expected position) treated as a user seek rather
+// than clock drift between the two players.
+const seekJumpSeconds = 2.5
+
 func (p *StreamPlayer) run(ctx context.Context, baseURL string, done chan struct{}) {
 	defer close(done)
-	streamURL := baseURL + "/stream.pcm"
-	// No http.Client.Timeout: the PCM stream is indefinite. Bound the
-	// connect and response-header phases instead; streamOnce bounds
-	// stalls between body reads.
-	client := &http.Client{Transport: &http.Transport{
-		DialContext:           (&net.Dialer{Timeout: 10 * time.Second}).DialContext,
-		TLSHandshakeTimeout:   10 * time.Second,
-		ResponseHeaderTimeout: 10 * time.Second,
-	}}
-
-	for {
-		if ctx.Err() != nil {
-			return
+	client := NewClient(baseURL)
+	for ctx.Err() == nil {
+		st, err := client.Status(ctx)
+		if err != nil {
+			if ctx.Err() == nil {
+				log.Printf("music: status poll failed: %v", err)
+				sleepCtx(ctx, time.Second)
+			}
+			continue
 		}
-		if err := p.streamOnce(ctx, client, streamURL); err != nil && ctx.Err() == nil {
-			log.Printf("music stream error (%s): %v", streamURL, err)
+		if st.Track == nil || (st.State != "playing" && st.State != "loading") {
+			sleepCtx(ctx, statusPollInterval)
+			continue
 		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(1 * time.Second):
+		outcome := p.playTrack(ctx, client, st)
+		switch outcome {
+		case playFinished:
+			// Local EOF: tell sodam-svc to advance the queue,
+			// then wait for the track/state to change instead
+			// of replaying the same track.
+			reportCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if err := client.ReportFinished(reportCtx, st.QueueGen, st.Track.ID); err != nil {
+				log.Printf("music: report finished %s: %v", st.Track.ID, err)
+			}
+			cancel()
+			p.waitTrackChange(ctx, client, st.Track.ID)
+		case playInterrupted:
+			// Pause/seek/track change: outer loop re-reads
+			// status and does the right thing.
+		case playFailed:
+			sleepCtx(ctx, time.Second)
 		}
 	}
 }
 
-// streamReadTimeout bounds a stall between PCM chunks: a healthy
-// stream delivers continuously (silence included), so no data for
-// this long means the connection is wedged and run should reconnect.
-const streamReadTimeout = 15 * time.Second
+type playOutcome int
 
-func (p *StreamPlayer) streamOnce(ctx context.Context, client *http.Client, streamURL string) error {
-	reqCtx, cancel := context.WithCancel(ctx)
+const (
+	playFinished playOutcome = iota
+	playInterrupted
+	playFailed
+)
+
+func sleepCtx(ctx context.Context, d time.Duration) {
+	select {
+	case <-ctx.Done():
+	case <-time.After(d):
+	}
+}
+
+func (p *StreamPlayer) waitTrackChange(ctx context.Context, client *Client, trackID string) {
+	for ctx.Err() == nil {
+		st, err := client.Status(ctx)
+		if err == nil && (st.Track == nil || st.Track.ID != trackID ||
+			(st.State != "playing" && st.State != "loading")) {
+			return
+		}
+		sleepCtx(ctx, statusPollInterval)
+	}
+}
+
+// trackBytes returns the whole MP3 for id, downloading it into
+// memory on a cache miss. keep lists the track ids worth
+// retaining (current + next); everything else is dropped.
+func (p *StreamPlayer) trackBytes(ctx context.Context, client *Client, id string, keep map[string]bool) ([]byte, error) {
+	p.cacheMu.Lock()
+	if p.cache == nil {
+		p.cache = make(map[string][]byte)
+	}
+	for cachedID := range p.cache {
+		if !keep[cachedID] {
+			delete(p.cache, cachedID)
+		}
+	}
+	data, ok := p.cache[id]
+	p.cacheMu.Unlock()
+	if ok {
+		return data, nil
+	}
+	// Serialize downloads: a prefetch and the track transition
+	// must not pull the same file twice over the weak Wi-Fi.
+	p.downloadMu.Lock()
+	defer p.downloadMu.Unlock()
+	p.cacheMu.Lock()
+	data, ok = p.cache[id]
+	p.cacheMu.Unlock()
+	if ok {
+		return data, nil
+	}
+	dlCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, streamURL, nil)
+	started := time.Now()
+	data, err := client.DownloadTrackMP3(dlCtx, id)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	resp, err := client.Do(req)
+	log.Printf("music: downloaded track %s: %d bytes in %s", id, len(data),
+		time.Since(started).Round(time.Millisecond))
+	p.cacheMu.Lock()
+	p.cache[id] = data
+	p.cacheMu.Unlock()
+	return data, nil
+}
+
+// prefetchNext downloads the queue's next track into memory while
+// the current one plays, so the transition needs no network.
+func (p *StreamPlayer) prefetchNext(ctx context.Context, client *Client, st Status) {
+	next := st.QueueIndex + 1
+	if next < 0 || next >= len(st.Queue) {
+		return
+	}
+	nextID := st.Queue[next].ID
+	keep := map[string]bool{st.Track.ID: true, nextID: true}
+	go func() {
+		if _, err := p.trackBytes(ctx, client, nextID, keep); err != nil && ctx.Err() == nil {
+			log.Printf("music: prefetch %s failed: %v", nextID, err)
+		}
+	}()
+}
+
+func (p *StreamPlayer) playTrack(ctx context.Context, client *Client, st Status) playOutcome {
+	trackID := st.Track.ID
+	keep := map[string]bool{trackID: true}
+	if next := st.QueueIndex + 1; next >= 0 && next < len(st.Queue) {
+		keep[st.Queue[next].ID] = true
+	}
+	data, err := p.trackBytes(ctx, client, trackID, keep)
 	if err != nil {
-		return err
+		if ctx.Err() == nil {
+			log.Printf("music: download %s failed: %v", trackID, err)
+		}
+		return playFailed
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
-		return fmt.Errorf("music stream: HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(snippet)))
+	// Re-read status after the download: the service clock kept
+	// running (or the user paused/skipped) while bytes crossed.
+	if fresh, err := client.Status(ctx); err == nil {
+		st = fresh
+		if st.Track == nil || st.Track.ID != trackID ||
+			(st.State != "playing" && st.State != "loading") {
+			return playInterrupted
+		}
+	}
+	p.prefetchNext(ctx, client, st)
+
+	dec, err := mp3.NewDecoder(bytes.NewReader(data))
+	if err != nil {
+		log.Printf("music: mp3 decode %s: %v", trackID, err)
+		return playFailed
+	}
+	if dec.SampleRate() != 48000 {
+		log.Printf("music: track %s sample rate %d, want 48000", trackID, dec.SampleRate())
+		return playFailed
+	}
+	startPos := st.PositionSeconds
+	if startPos > 0 {
+		offset := int64(startPos*48000) * 4
+		if _, err := dec.Seek(offset, io.SeekStart); err != nil {
+			log.Printf("music: seek %s to %.1fs: %v", trackID, startPos, err)
+			return playFailed
+		}
 	}
 
-	cmd := audio.SinkCommand(ctx, audio.SinkSpec{Rate: 48000, Channels: 2, LatencyMs: 120})
+	sinkCtx, cancelSink := context.WithCancel(ctx)
+	defer cancelSink()
+	cmd := audio.SinkCommand(sinkCtx, audio.SinkSpec{Rate: 48000, Channels: 2, LatencyMs: 120})
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
-		return err
+		return playFailed
 	}
 	if err := cmd.Start(); err != nil {
 		_ = stdin.Close()
-		return err
+		log.Printf("music: start sink: %v", err)
+		return playFailed
 	}
+	defer func() {
+		_ = stdin.Close()
+		cancelSink()
+		_ = cmd.Wait()
+	}()
 
-	// Read on a goroutine so a stalled body can time out instead of
-	// blocking forever; cancelling reqCtx unblocks the pending Read.
-	type readResult struct {
-		data []byte
-		err  error
-	}
-	reads := make(chan readResult, 1)
+	// Monitor service state while decoding: pause, stop, track
+	// change and seeks all interrupt local playback; the outer
+	// loop then reconciles from fresh status.
+	interrupt := make(chan struct{}, 1)
+	monitorDone := make(chan struct{})
+	var framesWritten int64
+	var framesMu sync.Mutex
 	go func() {
-		buf := make([]byte, 8192)
+		defer close(monitorDone)
+		ticker := time.NewTicker(statusPollInterval)
+		defer ticker.Stop()
 		for {
-			n, rerr := resp.Body.Read(buf)
-			var chunk []byte
-			if n > 0 {
-				chunk = append(chunk, buf[:n]...)
-			}
 			select {
-			case reads <- readResult{data: chunk, err: rerr}:
-			case <-reqCtx.Done():
+			case <-sinkCtx.Done():
 				return
+			case <-ticker.C:
 			}
-			if rerr != nil {
+			fresh, err := client.Status(sinkCtx)
+			if err != nil {
+				continue // Wi-Fi stall: local playback carries on
+			}
+			framesMu.Lock()
+			expected := startPos + float64(framesWritten)/48000.0
+			framesMu.Unlock()
+			// Keep service status in step with the local clock.
+			reportCtx, cancel := context.WithTimeout(sinkCtx, 2*time.Second)
+			_ = client.ReportPosition(reportCtx, st.QueueGen, trackID, expected)
+			cancel()
+			if fresh.Track == nil || fresh.Track.ID != trackID ||
+				(fresh.State != "playing" && fresh.State != "loading") ||
+				fresh.PlaybackSeq != st.PlaybackSeq ||
+				math.Abs(fresh.PositionSeconds-expected) > seekJumpSeconds {
+				select {
+				case interrupt <- struct{}{}:
+				default:
+				}
 				return
 			}
 		}
 	}()
+	defer func() {
+		cancelSink()
+		<-monitorDone
+	}()
 
 	var analyzer spectrumAnalyzer
-	var copyErr error
-	stall := time.NewTimer(streamReadTimeout)
-loop:
+	buf := make([]byte, 16384)
 	for {
-		if !stall.Stop() {
-			select {
-			case <-stall.C:
-			default:
-			}
-		}
-		stall.Reset(streamReadTimeout)
 		select {
 		case <-ctx.Done():
-			break loop
-		case <-stall.C:
-			copyErr = fmt.Errorf("music stream: no data for %s", streamReadTimeout)
-			break loop
-		case r := <-reads:
-			if len(r.data) > 0 {
-				if _, werr := stdin.Write(r.data); werr != nil {
-					copyErr = werr
-					break loop
+			return playInterrupted
+		case <-interrupt:
+			return playInterrupted
+		default:
+		}
+		n, rerr := dec.Read(buf)
+		if n > 0 {
+			if _, werr := stdin.Write(buf[:n]); werr != nil {
+				if ctx.Err() != nil {
+					return playInterrupted
 				}
-				p.mu.Lock()
-				specCb := p.onSpectrum
-				p.mu.Unlock()
-				if specCb != nil {
-					specCb(analyzer.analyzePCM48kStereo(r.data))
-				}
+				log.Printf("music: sink write: %v", werr)
+				return playFailed
 			}
-			if r.err != nil {
-				if r.err != io.EOF {
-					copyErr = r.err
-				}
-				break loop
+			framesMu.Lock()
+			framesWritten += int64(n / 4)
+			framesMu.Unlock()
+			p.mu.Lock()
+			specCb := p.onSpectrum
+			p.mu.Unlock()
+			if specCb != nil {
+				specCb(analyzer.analyzePCM48kStereo(buf[:n]))
 			}
 		}
+		if rerr == io.EOF {
+			return playFinished
+		}
+		if rerr != nil {
+			log.Printf("music: decode %s: %v", trackID, rerr)
+			return playFailed
+		}
 	}
-	stall.Stop()
-	cancel() // unblock the reader goroutine
-	_ = stdin.Close()
-	if waitErr := cmd.Wait(); copyErr == nil && ctx.Err() == nil && waitErr != nil {
-		copyErr = fmt.Errorf("music sink: %w", waitErr)
-	}
-	return copyErr
 }
 
 // spectrumAnalyzer computes 6 real-time frequency bands (bass -> treble) from

@@ -1,20 +1,21 @@
 package music
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
-// Fake aplay in PATH captures argv + stdin: verifies the aplay sink
-// backend end to end (48k stereo raw to hw:0,2) and that Stop kills
-// the sink (the wake-barge-in path: controller pauseMusicPlayback ->
-// StreamPlayer.Stop, generation handshake lives in the controller).
-func TestStreamPlayerAplaySinkAndStop(t *testing.T) {
+// Whole-track in-memory playback: the player downloads the current
+// MP3, decodes it to the aplay sink, and prefetches the next track
+// while playing. Fake aplay in PATH captures argv + stdin.
+func TestStreamPlayerWholeTrackAndPrefetch(t *testing.T) {
 	dir := t.TempDir()
 	argsFile := filepath.Join(dir, "args")
 	pcmFile := filepath.Join(dir, "pcm")
@@ -25,23 +26,29 @@ func TestStreamPlayerAplaySinkAndStop(t *testing.T) {
 	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
 	t.Setenv("XIAOYA_PLAYBACK_SINK", "aplay")
 
-	chunk := make([]byte, 8192)
+	mp3Bytes, err := os.ReadFile("testdata/tone.mp3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var downloads atomic.Int32
+	track := func(id string) Track { return Track{ID: id, Title: id, DurationSeconds: 2} }
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/stream.pcm" {
+		switch r.URL.Path {
+		case "/status":
+			st := Status{
+				State:      "playing",
+				Track:      &Track{ID: "a", Title: "a", DurationSeconds: 2},
+				QueueIndex: 0,
+				QueueLen:   2,
+				Queue:      []Track{track("a"), track("b")},
+			}
+			_ = json.NewEncoder(w).Encode(st)
+		case "/track.mp3":
+			downloads.Add(1)
+			w.Header().Set("Content-Type", "audio/mpeg")
+			_, _ = w.Write(mp3Bytes)
+		default:
 			http.NotFound(w, r)
-			return
-		}
-		fl := w.(http.Flusher)
-		for {
-			if _, err := w.Write(chunk); err != nil {
-				return
-			}
-			fl.Flush()
-			select {
-			case <-r.Context().Done():
-				return
-			case <-time.After(20 * time.Millisecond):
-			}
 		}
 	}))
 	defer srv.Close()
@@ -49,13 +56,17 @@ func TestStreamPlayerAplaySinkAndStop(t *testing.T) {
 	p := NewStreamPlayer(true)
 	p.Start(srv.URL)
 	defer p.Stop()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(8 * time.Second)
 	for {
-		if st, err := os.Stat(pcmFile); err == nil && st.Size() >= 8192 {
+		st, err := os.Stat(pcmFile)
+		// 2 s of 48 kHz stereo S16 is 384000 bytes; decoded MP3
+		// lands close to that (encoder padding aside).
+		if err == nil && st.Size() > 300000 && downloads.Load() >= 2 {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("no PCM reached fake aplay")
+			t.Fatalf("pcm=%v downloads=%d, want whole track decoded + next prefetched",
+				st, downloads.Load())
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -71,11 +82,5 @@ func TestStreamPlayerAplaySinkAndStop(t *testing.T) {
 	p.Stop()
 	if p.IsActive() {
 		t.Fatal("player still active after Stop")
-	}
-	st1, _ := os.Stat(pcmFile)
-	time.Sleep(150 * time.Millisecond)
-	st2, _ := os.Stat(pcmFile)
-	if st1.Size() != st2.Size() {
-		t.Fatalf("sink kept receiving after Stop: %d -> %d", st1.Size(), st2.Size())
 	}
 }

@@ -18,23 +18,27 @@
 //!   POST /seek          {position_seconds:n}
 //!   POST /volume        {value: 0.0..=1.0}
 //!   GET  /status        playback snapshot + queue + mode name
-//!   GET  /stream.pcm    live PCM tap: 48 kHz stereo L16, chunked
+//!   GET  /track.mp3?id= whole track as MP3 (48 kHz stereo): the
+//!                       speaker downloads it into memory and plays
+//!                       locally, so Wi-Fi stalls cannot stutter it
+//!   POST /playback/finished  speaker reports track end (advance)
+//!   POST /playback/position  speaker reports playback position
 //!
 //! The speaker (xiaoya-ai) is the only intended client; the service
 //! is meant to run on a trusted LAN (e.g. Docker on the home NUC).
 //! Cookies and tokens are never logged.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 use std::io::Read;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use libresoda::MediaPlayed;
 use serde::{Deserialize, Serialize};
 use sodam_core::library::{self, RecommendationSource, RecommendedBatch, SearchScope};
 use sodam_core::login::LoginStatus;
-use sodam_core::{PlaybackEngine, Queue, Session, Settings, TrackItem};
+use sodam_core::{Queue, Session, Settings, TrackItem};
 
 /// Song search used for both /search and PlayQuery. The quick `Session::search`
 /// only returns a handful of hits (often 4), so prefer the official search
@@ -44,119 +48,6 @@ fn search_tracks(session: &Session, query: &str) -> Result<Vec<TrackItem>, Strin
     match session.search_scope(query, SearchScope::All) {
         Ok(results) if !results.tracks.is_empty() => Ok(results.tracks),
         _ => session.search(query).map_err(|e| e.to_string()),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// PCM tap: the drainer pulls the rodio mixer in real time (the pull
-// rate IS the playback clock) and fans samples out to stream clients
-// through a shared ring. Slow clients drop samples, never block.
-// ---------------------------------------------------------------------------
-
-const SAMPLE_RATE: u64 = 48_000;
-const RING_SAMPLES: usize = 48_000 * 2 * 8; // 8 s of stereo, interleaved
-
-struct Tap {
-    ring: Mutex<(VecDeque<i16>, u64)>, // (samples, total samples ever written)
-    cond: Condvar,
-    shutdown: AtomicBool,
-}
-
-impl Tap {
-    fn new() -> Self {
-        Self {
-            ring: Mutex::new((VecDeque::with_capacity(RING_SAMPLES), 0)),
-            cond: Condvar::new(),
-            shutdown: AtomicBool::new(false),
-        }
-    }
-
-    fn push(&self, samples: &[i16]) {
-        let mut guard = self.ring.lock().unwrap();
-        let (ring, total) = &mut *guard;
-        ring.extend(samples.iter().copied());
-        *total += samples.len() as u64;
-        while ring.len() > RING_SAMPLES {
-            ring.pop_front();
-        }
-        self.cond.notify_all();
-    }
-
-    /// Oldest sample index still retained.
-    fn oldest(&self, total: u64, len: usize) -> u64 {
-        total - len as u64
-    }
-}
-
-struct TapReader {
-    tap: Arc<Tap>,
-    cursor: u64, // next sample index to deliver
-}
-
-impl Read for TapReader {
-    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-        if out.is_empty() {
-            return Ok(0);
-        }
-        let mut guard = self.tap.ring.lock().unwrap();
-        loop {
-            if self.tap.shutdown.load(Ordering::Relaxed) {
-                return Ok(0);
-            }
-            let (ring, total) = &*guard;
-            let total = *total;
-            let oldest = self.tap.oldest(total, ring.len());
-            if self.cursor < oldest {
-                self.cursor = oldest; // fell behind: skip to live data
-            }
-            if self.cursor < total {
-                let start = (self.cursor - oldest) as usize;
-                let avail = ring.len() - start;
-                let want = (out.len() / 2).min(avail);
-                for i in 0..want {
-                    let s = ring[start + i];
-                    out[2 * i] = (s & 0xff) as u8;
-                    out[2 * i + 1] = ((s >> 8) & 0xff) as u8;
-                }
-                self.cursor += want as u64;
-                return Ok(want * 2);
-            }
-            let (g, _) = self
-                .tap
-                .cond
-                .wait_timeout(guard, Duration::from_millis(500))
-                .unwrap();
-            guard = g;
-        }
-    }
-}
-
-fn drainer(mut source: rodio::mixer::MixerSource, tap: Arc<Tap>) {
-    // Pull ~1024 frames per step and pace by absolute deadlines so
-    // long-run drift cannot accumulate.
-    const FRAMES: usize = 1024;
-    let step = Duration::from_secs_f64(FRAMES as f64 / SAMPLE_RATE as f64);
-    let mut deadline = Instant::now();
-    let mut chunk: Vec<i16> = Vec::with_capacity(FRAMES * 2);
-    loop {
-        chunk.clear();
-        for _ in 0..FRAMES * 2 {
-            // MixerSource yields None whenever no track source is
-            // active (idle / between tracks): that is silence, and
-            // the tap must keep emitting it so stream clients see a
-            // continuous real-time PCM flow.
-            let s = source.next().unwrap_or(0.0);
-            let v = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
-            chunk.push(v);
-        }
-        tap.push(&chunk);
-        deadline += step;
-        let now = Instant::now();
-        if deadline > now {
-            std::thread::sleep(deadline - now);
-        } else {
-            deadline = now; // fell behind (stall): resync, don't burst
-        }
     }
 }
 
@@ -188,6 +79,7 @@ struct ServiceStatus {
     queue: Vec<TrackItem>,
     mode_name: String,
     queue_gen: u64,
+    playback_seq: u64,
     error: String,
 }
 
@@ -196,9 +88,9 @@ struct Shared {
     login: Mutex<LoginState>,
     status: Mutex<ServiceStatus>,
     cmd_tx: std::sync::mpsc::Sender<PlayerCmd>,
-    tap: Arc<Tap>,
     next_queue_gen: AtomicU64,
     vip_cache: Mutex<Option<(bool, Instant)>>,
+    transcode_lock: Mutex<()>,
 }
 
 impl Shared {
@@ -234,7 +126,9 @@ impl Shared {
 }
 
 // ---------------------------------------------------------------------------
-// Player: owns the queue + engine; blocking session work (search /
+// Player: owns the queue and desired playback state. The speaker
+// owns the playback clock (whole track in memory); this service
+// never decodes audio. Blocking session work (search /
 // download) runs on short-lived worker threads, mirroring how the
 // upstream GUI drives the same core.
 // ---------------------------------------------------------------------------
@@ -255,11 +149,13 @@ enum PlayerCmd {
     Seek(f64),
     SetVolume(f32),
     LoadFailed(String),
+    TrackReady(String, String, bool),
+    Finished(u64, String),
+    ReportPosition(u64, String, f64),
 }
 
 struct Player {
     shared: Arc<Shared>,
-    engine: Arc<PlaybackEngine>,
     queue: Queue,
     queue_tracks: Vec<TrackItem>,
     queue_gen: u64,
@@ -271,8 +167,16 @@ struct Player {
     starved: bool,
     failed: HashSet<String>,
     load_gen: Arc<AtomicU64>,
-    last_finished_seq: u64,
     loading: bool,
+    // Desired state the speaker reconciles against. playback_seq
+    // bumps on every directive (play/pause/seek/track change) so
+    // the speaker can tell a seek from clock drift.
+    state: String,
+    position_seconds: f64,
+    volume: f32,
+    quality: String,
+    preview: bool,
+    playback_seq: u64,
 }
 
 impl Player {
@@ -317,7 +221,7 @@ impl Player {
                     self.starved = false;
                     if index != self.queue.index() {
                         let pos_ms =
-                            (self.engine.snapshot().position_seconds * 1000.0) as i64;
+                            (self.position_seconds * 1000.0) as i64;
                         self.note_departed(pos_ms);
                         let tracks = self.queue_tracks.clone();
                         self.queue.replace(tracks, index);
@@ -358,7 +262,7 @@ impl Player {
                 });
             }
             PlayerCmd::Next => {
-                let pos_ms = (self.engine.snapshot().position_seconds * 1000.0) as i64;
+                let pos_ms = (self.position_seconds * 1000.0) as i64;
                 self.note_departed(pos_ms);
                 if self
                     .queue
@@ -376,26 +280,92 @@ impl Player {
                     self.load_current();
                 }
             }
-            PlayerCmd::Pause => self.engine.pause(),
-            PlayerCmd::Resume => self.engine.play(),
-            PlayerCmd::Toggle => {
-                if self.engine.snapshot().playing {
-                    self.engine.pause();
-                } else {
-                    self.engine.play();
+            PlayerCmd::Pause => {
+                if self.state == "playing" || self.state == "loading" {
+                    self.state = "paused".to_string();
+                    self.playback_seq += 1;
                 }
+                self.heartbeat();
+            }
+            PlayerCmd::Resume => {
+                if self.state == "paused" {
+                    self.state = "playing".to_string();
+                    self.playback_seq += 1;
+                }
+                self.heartbeat();
+            }
+            PlayerCmd::Toggle => {
+                if self.state == "playing" || self.state == "loading" {
+                    self.state = "paused".to_string();
+                } else if self.state == "paused" {
+                    self.state = "playing".to_string();
+                }
+                self.playback_seq += 1;
+                self.heartbeat();
             }
             PlayerCmd::StopPlayback => {
                 self.load_gen.fetch_add(1, Ordering::SeqCst);
                 self.loading = false;
                 self.clear_mode();
-                self.engine.stop_and_forget();
-            }
-            PlayerCmd::Seek(seconds) => {
-                self.engine.seek(seconds.max(0.0));
+                self.state = "stopped".to_string();
+                self.position_seconds = 0.0;
+                self.playback_seq += 1;
                 self.heartbeat();
             }
-            PlayerCmd::SetVolume(v) => self.engine.set_volume(v.clamp(0.0, 1.0)),
+            PlayerCmd::Seek(seconds) => {
+                self.position_seconds = seconds.max(0.0);
+                self.playback_seq += 1;
+                self.heartbeat();
+            }
+            PlayerCmd::SetVolume(v) => {
+                self.volume = v.clamp(0.0, 1.0);
+                self.heartbeat();
+            }
+            PlayerCmd::TrackReady(track_id, quality, preview) => {
+                if self.queue.current().is_some_and(|t| t.id == track_id) {
+                    self.quality = quality;
+                    self.preview = preview;
+                    self.loading = false;
+                    if self.state == "loading" {
+                        self.state = "playing".to_string();
+                    }
+                }
+                self.heartbeat();
+            }
+            PlayerCmd::Finished(gen, track_id) => {
+                // The speaker's clock reached the end of the track.
+                // Generation + track handshake: a stale report from
+                // a queue the user already left must not advance
+                // the new one.
+                if gen == self.queue_gen
+                    && self.queue.current().is_some_and(|t| t.id == track_id)
+                {
+                    let finished_ms = self
+                        .queue
+                        .current()
+                        .map(|t| t.duration_seconds * 1000)
+                        .unwrap_or(0);
+                    self.note_departed(finished_ms);
+                    if self
+                        .queue
+                        .advance_playable(|id| self.failed.contains(id))
+                        .is_some()
+                    {
+                        self.load_current();
+                        self.maybe_refill();
+                    } else {
+                        self.on_queue_exhausted();
+                    }
+                    self.heartbeat();
+                }
+            }
+            PlayerCmd::ReportPosition(gen, track_id, position) => {
+                if gen == self.queue_gen
+                    && self.queue.current().is_some_and(|t| t.id == track_id)
+                {
+                    self.position_seconds = position.max(0.0);
+                }
+            }
             PlayerCmd::LoadFailed(track_id) => {
                 self.loading = false;
                 self.failed.insert(track_id);
@@ -433,7 +403,8 @@ impl Player {
                     if self.starved {
                         self.starved = false;
                         self.loading = false;
-                        self.engine.stop_and_forget();
+                        self.state = "stopped".to_string();
+                        self.playback_seq += 1;
                     }
                     return;
                 }
@@ -450,7 +421,8 @@ impl Player {
                         self.load_current();
                     } else {
                         self.loading = false;
-                        self.engine.stop_and_forget();
+                        self.state = "stopped".to_string();
+                        self.playback_seq += 1;
                     }
                 }
                 self.maybe_refill();
@@ -462,7 +434,8 @@ impl Player {
                     if self.starved {
                         self.starved = false;
                         self.loading = false;
-                        self.engine.stop_and_forget();
+                        self.state = "stopped".to_string();
+                        self.playback_seq += 1;
                     }
                 }
             }
@@ -525,7 +498,7 @@ impl Player {
         // client reports it; departed tracks follow, newest first.
         let mut played = Vec::new();
         if let Some(track) = self.queue.current().cloned() {
-            let played_ms = (self.engine.snapshot().position_seconds * 1000.0) as i64;
+            let played_ms = (self.position_seconds * 1000.0) as i64;
             played.push(MediaPlayed::played(
                 track.id,
                 "track".to_string(),
@@ -565,7 +538,9 @@ impl Player {
             }
         }
         self.loading = false;
-        self.engine.stop_and_forget();
+        self.state = "stopped".to_string();
+        self.position_seconds = 0.0;
+        self.playback_seq += 1;
     }
 
     /// Download a freshly appended batch in the background so
@@ -588,13 +563,22 @@ impl Player {
         });
     }
 
+    /// Point the speaker at the current track: reset position,
+    /// bump the directive sequence, and prepare whole-track MP3s
+    /// (current first, then upcoming) in the background so the
+    /// speaker's download and next-track prefetch are pure LAN
+    /// transfers. Playback itself happens on the speaker.
     fn load_current(&mut self) {
         let Some(track) = self.queue.current().cloned() else {
-            self.engine.stop_and_forget();
+            self.state = "stopped".to_string();
+            self.position_seconds = 0.0;
+            self.playback_seq += 1;
             return;
         };
-        // Prefetch the next few tracks, not just one: clicking any
-        // of the upcoming queue rows should hit the local cache.
+        self.position_seconds = 0.0;
+        self.state = "loading".to_string();
+        self.loading = true;
+        self.playback_seq += 1;
         let idx = self.queue.index();
         let upcoming: Vec<TrackItem> = self
             .queue_tracks
@@ -604,18 +588,13 @@ impl Player {
             .cloned()
             .collect();
         let gen = self.load_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        self.loading = true;
         let settings = self.shared.settings_snapshot();
         let shared = self.shared.clone();
-        let engine = self.engine.clone();
         let tx = self.shared.cmd_tx.clone();
         let load_gen = self.load_gen.clone();
         std::thread::spawn(move || {
             let started = Instant::now();
             let session = Session::new(settings);
-            // Cache hit first, with no network at all: probing VIP
-            // state before this check used to delay even songs that
-            // were already on local disk.
             let cached = session.cached_track(&track.id);
             let hit = cached.is_some();
             let result = match cached {
@@ -627,30 +606,43 @@ impl Player {
             };
             match result {
                 Ok(cached) => {
-                    if load_gen.load(Ordering::SeqCst) == gen {
-                        eprintln!(
-                            "[svc] load {} cache={} in {}ms",
+                    // Transcode now so /track.mp3 is a plain file
+                    // transfer when the speaker asks.
+                    match track_mp3(&shared, &track.id) {
+                        Ok((bytes, _, _)) => eprintln!(
+                            "[svc] load {} cache={} mp3={}B in {}ms",
                             track.id,
                             hit,
+                            bytes.len(),
                             started.elapsed().as_millis()
-                        );
-                        engine.load(track, cached);
+                        ),
+                        Err(err) => eprintln!("[svc] transcode {} failed: {err}", track.id),
+                    }
+                    if load_gen.load(Ordering::SeqCst) == gen {
+                        let _ = tx.send(PlayerCmd::TrackReady(
+                            track.id.clone(),
+                            cached.quality.clone(),
+                            cached.preview,
+                        ));
                     }
                     for next_track in &upcoming {
                         if load_gen.load(Ordering::SeqCst) != gen {
                             break;
                         }
-                        if session.is_cached(&next_track.id) {
-                            continue;
+                        if !session.is_cached(&next_track.id) {
+                            let vip = shared.vip(&session);
+                            if let Err(err) = session.download_to_cache(next_track, vip) {
+                                eprintln!("[svc] prefetch {} failed: {err}", next_track.id);
+                                continue;
+                            }
                         }
-                        let vip = shared.vip(&session);
-                        match session.download_to_cache(next_track, vip) {
+                        match track_mp3(&shared, &next_track.id) {
                             Ok(_) => eprintln!(
-                                "[svc] prefetched: {} - {}",
+                                "[svc] prefetched mp3: {} - {}",
                                 next_track.title, next_track.artist
                             ),
                             Err(err) => {
-                                eprintln!("[svc] prefetch {} failed: {err}", next_track.id)
+                                eprintln!("[svc] prefetch transcode {} failed: {err}", next_track.id)
                             }
                         }
                     }
@@ -664,55 +656,26 @@ impl Player {
     }
 
     fn heartbeat(&mut self) {
-        let snap = self.engine.snapshot();
-        if snap.finished_seq != self.last_finished_seq {
-            self.last_finished_seq = snap.finished_seq;
-            self.loading = false;
-            let finished_ms = self
-                .queue
-                .current()
-                .map(|t| t.duration_seconds * 1000)
-                .unwrap_or(0);
-            self.note_departed(finished_ms);
-            if self
-                .queue
-                .advance_playable(|id| self.failed.contains(id))
-                .is_some()
-            {
-                self.load_current();
-                self.maybe_refill();
-            } else {
-                self.on_queue_exhausted();
-            }
-        }
-        // "loading" must outrank "stopped": while a fresh queue's
-        // first track is still downloading, the engine has no track
-        // yet, and reporting "stopped" here makes the speaker tear
-        // down its stream player before playback even starts.
-        let state = if snap.playing {
-            "playing"
-        } else if self.loading {
-            "loading"
-        } else if snap.track_id.is_empty() {
-            "stopped"
-        } else {
-            "paused"
-        };
         let mut status = self.shared.status.lock().unwrap();
         status.logged_in = self.shared.logged_in();
-        status.state = state.to_string();
+        status.state = self.state.clone();
         status.track = self.queue.current().cloned();
-        status.position_seconds = snap.position_seconds;
-        status.duration_seconds = snap.duration_seconds;
-        status.volume = snap.volume;
-        status.quality = snap.quality.clone();
-        status.preview = snap.preview;
+        status.position_seconds = self.position_seconds;
+        status.duration_seconds = self
+            .queue
+            .current()
+            .map(|t| t.duration_seconds as f64)
+            .unwrap_or(0.0);
+        status.volume = self.volume;
+        status.quality = self.quality.clone();
+        status.preview = self.preview;
         status.queue_index = self.queue.index();
         status.queue_len = self.queue.len();
         status.queue = self.queue_tracks.clone();
         status.mode_name = self.mode_name.clone();
         status.queue_gen = self.queue_gen;
-        status.error = snap.error.clone();
+        status.playback_seq = self.playback_seq;
+        status.error = String::new();
     }
 }
 
@@ -849,6 +812,96 @@ fn start_login(shared: &Arc<Shared>) -> Result<serde_json::Value, String> {
     }))
 }
 
+
+/// Whole-track MP3 for the speaker's in-memory player.
+///
+/// The source cache is AAC/m4a (~3 MB); the speaker has no AAC
+/// decoder but decodes MP3 in pure Go, so transcode once here
+/// (48 kHz stereo, matching the speaker sink exactly) and cache
+/// the MP3 next to the source cache. A 3-4 MB file crosses the
+/// LAN in about a second; after that playback is immune to the
+/// Wi-Fi stalls that made the real-time PCM stream stutter.
+fn track_mp3(shared: &Arc<Shared>, track_id: &str) -> Result<(Vec<u8>, String, bool), String> {
+    if track_id.trim().is_empty() {
+        return Err("missing id".to_string());
+    }
+    let session = Session::new(shared.settings_snapshot());
+    let cached = match session.cached_track(track_id) {
+        Some(cached) => cached,
+        None => {
+            // Only queue tracks can be fetched on demand: download
+            // needs the full TrackItem, which /status queue holds.
+            let track = shared
+                .status
+                .lock()
+                .unwrap()
+                .queue
+                .iter()
+                .find(|t| t.id == track_id)
+                .cloned()
+                .ok_or_else(|| format!("track {track_id} not in queue and not cached"))?;
+            let vip = shared.vip(&session);
+            session
+                .download_to_cache(&track, vip)
+                .map_err(|err| format!("download {track_id} failed: {err}"))?
+        }
+    };
+    // Serialize transcodes: current track first, prefetch after;
+    // a duplicate request waits, then hits the finished MP3.
+    let _guard = shared.transcode_lock.lock().unwrap();
+    let mp3_dir = cached
+        .path
+        .parent()
+        .and_then(|audio| audio.parent())
+        .map(|cache| cache.join("mp3"))
+        .ok_or_else(|| "bad cache path".to_string())?;
+    std::fs::create_dir_all(&mp3_dir).map_err(|err| format!("mkdir mp3 cache: {err}"))?;
+    let safe_id: String = track_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    let mp3_path = mp3_dir.join(format!("{safe_id}-128k.mp3"));
+    let fresh = match (
+        std::fs::metadata(&mp3_path).and_then(|m| m.modified()),
+        std::fs::metadata(&cached.path).and_then(|m| m.modified()),
+    ) {
+        (Ok(mp3_at), Ok(src_at)) => mp3_at >= src_at,
+        _ => false,
+    };
+    if !fresh {
+        let tmp_path = mp3_dir.join(format!("{safe_id}-128k.mp3.tmp"));
+        let started = Instant::now();
+        let output = std::process::Command::new("ffmpeg")
+            .args([
+                "-v", "error", "-y", "-i",
+            ])
+            .arg(&cached.path)
+            .args([
+                "-vn", "-codec:a", "libmp3lame", "-b:a", "128k",
+                "-ar", "48000", "-ac", "2", "-f", "mp3",
+            ])
+            .arg(&tmp_path)
+            .output()
+            .map_err(|err| format!("run ffmpeg (is it installed?): {err}"))?;
+        if !output.status.success() {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!(
+                "ffmpeg transcode {track_id} failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        std::fs::rename(&tmp_path, &mp3_path)
+            .map_err(|err| format!("store mp3 cache: {err}"))?;
+        eprintln!(
+            "[svc] transcoded {} to mp3 in {}ms",
+            track_id,
+            started.elapsed().as_millis()
+        );
+    }
+    let bytes = std::fs::read(&mp3_path).map_err(|err| format!("read mp3 cache: {err}"))?;
+    Ok((bytes, cached.quality.clone(), cached.preview))
+}
+
 fn handle_request(shared: &Arc<Shared>, mut req: tiny_http::Request) {
     let method = req.method().as_str().to_uppercase();
     let url = req.url().to_string();
@@ -862,6 +915,61 @@ fn handle_request(shared: &Arc<Shared>, mut req: tiny_http::Request) {
             tiny_http::Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]).unwrap(),
         );
         let _ = req.respond(resp);
+        return;
+    }
+
+
+    if method == "GET" && path == "/track.mp3" {
+        let id = query
+            .split('&')
+            .find_map(|kv| kv.strip_prefix("id="))
+            .map(|v| percent_decode(v.as_bytes()))
+            .unwrap_or_default();
+        match track_mp3(shared, &id) {
+            Ok((bytes, quality, preview)) => {
+                let len = bytes.len();
+                let resp = tiny_http::Response::new(
+                    tiny_http::StatusCode(200),
+                    vec![
+                        tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"audio/mpeg"[..])
+                            .unwrap(),
+                        tiny_http::Header::from_bytes(
+                            &b"X-Track-Id"[..],
+                            id.as_bytes(),
+                        )
+                        .unwrap(),
+                        tiny_http::Header::from_bytes(
+                            &b"X-Quality"[..],
+                            quality.as_bytes(),
+                        )
+                        .unwrap_or_else(|_| {
+                            tiny_http::Header::from_bytes(&b"X-Quality"[..], &b"unknown"[..])
+                                .unwrap()
+                        }),
+                        tiny_http::Header::from_bytes(
+                            &b"X-Preview"[..],
+                            if preview { &b"1"[..] } else { &b"0"[..] },
+                        )
+                        .unwrap(),
+                        tiny_http::Header::from_bytes(
+                            &b"Access-Control-Allow-Origin"[..],
+                            &b"*"[..],
+                        )
+                        .unwrap(),
+                    ],
+                    std::io::Cursor::new(bytes),
+                    Some(len),
+                    None,
+                );
+                let _ = req.respond(resp);
+            }
+            Err(msg) => {
+                let _ = req.respond(json_response(
+                    502,
+                    serde_json::json!({"error": msg}),
+                ));
+            }
+        }
         return;
     }
 
@@ -1104,42 +1212,50 @@ fn handle_request(shared: &Arc<Shared>, mut req: tiny_http::Request) {
                 Err(err) => json_response(400, serde_json::json!({"error": format!("bad json: {err}")})),
             }
         }
+        ("POST", "/playback/finished") => {
+            let body = read_body(&mut req);
+            #[derive(Deserialize)]
+            struct FinishedRequest {
+                queue_gen: u64,
+                track_id: String,
+            }
+            match serde_json::from_str::<FinishedRequest>(&body) {
+                Ok(f) => {
+                    let _ = shared
+                        .cmd_tx
+                        .send(PlayerCmd::Finished(f.queue_gen, f.track_id));
+                    json_response(200, serde_json::json!({"ok": true}))
+                }
+                Err(err) => {
+                    json_response(400, serde_json::json!({"error": format!("bad json: {err}")}))
+                }
+            }
+        }
+        ("POST", "/playback/position") => {
+            let body = read_body(&mut req);
+            #[derive(Deserialize)]
+            struct PositionRequest {
+                queue_gen: u64,
+                track_id: String,
+                position_seconds: f64,
+            }
+            match serde_json::from_str::<PositionRequest>(&body) {
+                Ok(p) => {
+                    let _ = shared.cmd_tx.send(PlayerCmd::ReportPosition(
+                        p.queue_gen,
+                        p.track_id,
+                        p.position_seconds,
+                    ));
+                    json_response(200, serde_json::json!({"ok": true}))
+                }
+                Err(err) => {
+                    json_response(400, serde_json::json!({"error": format!("bad json: {err}")}))
+                }
+            }
+        }
         ("GET", "/status") => {
             let status = shared.status.lock().unwrap().clone();
             json_response(200, serde_json::to_value(status).unwrap_or_default())
-        }
-        ("GET", "/stream.pcm") => {
-            let (total, len) = {
-                let guard = shared.tap.ring.lock().unwrap();
-                (guard.1, guard.0.len())
-            };
-            // Start slightly behind the live edge so the client has
-            // an immediate buffer to chew on. 100 ms is enough for
-            // the speaker's aplay buffer; the old 500 ms was pure
-            // added silence in front of every fresh stream.
-            let start = total.saturating_sub(len.min(9_600) as u64);
-            let reader = TapReader {
-                tap: shared.tap.clone(),
-                cursor: start,
-            };
-            let resp = tiny_http::Response::new(
-                tiny_http::StatusCode(200),
-                vec![
-                    tiny_http::Header::from_bytes(
-                        &b"Content-Type"[..],
-                        &b"audio/L16; rate=48000; channels=2"[..],
-                    )
-                    .unwrap(),
-                    tiny_http::Header::from_bytes(&b"Cache-Control"[..], &b"no-cache"[..]).unwrap(),
-                    tiny_http::Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..])
-                        .unwrap(),
-                ],
-                reader,
-                None,
-                None,
-            );
-            let _ = req.respond(resp);
-            return;
         }
         _ => json_response(404, serde_json::json!({"error": "not found"})),
     };
@@ -1175,20 +1291,6 @@ fn main() {
     let settings = Settings::load().merged_with_env();
     let volume = settings.volume.clamp(0.0, 1.0);
 
-    let (mixer, source) = rodio::mixer::mixer(
-        std::num::NonZero::new(2).unwrap(),
-        std::num::NonZero::new(SAMPLE_RATE as u32).unwrap(),
-    );
-    let tap = Arc::new(Tap::new());
-    {
-        let tap = tap.clone();
-        std::thread::Builder::new()
-            .name("pcm-drainer".to_string())
-            .spawn(move || drainer(source, tap))
-            .expect("spawn drainer");
-    }
-    let engine = Arc::new(PlaybackEngine::with_shared_mixer(volume, mixer));
-
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
     let shared = Arc::new(Shared {
         settings: Mutex::new(settings),
@@ -1198,8 +1300,8 @@ fn main() {
         }),
         status: Mutex::new(ServiceStatus::default()),
         cmd_tx,
-        tap,
         vip_cache: Mutex::new(None),
+        transcode_lock: Mutex::new(()),
         // Seeded from the clock so generations stay monotonic across
         // service restarts: a restarted service must never reissue a
         // generation the speaker already saw end.
@@ -1214,7 +1316,6 @@ fn main() {
     {
         let player = Player {
             shared: shared.clone(),
-            engine: engine.clone(),
             queue: Queue::new(vec![]),
             queue_tracks: Vec::new(),
             queue_gen: 0,
@@ -1226,8 +1327,13 @@ fn main() {
             starved: false,
             failed: HashSet::new(),
             load_gen: Arc::new(AtomicU64::new(0)),
-            last_finished_seq: 0,
             loading: false,
+            state: "stopped".to_string(),
+            position_seconds: 0.0,
+            volume,
+            quality: String::new(),
+            preview: false,
+            playback_seq: 0,
         };
         std::thread::Builder::new()
             .name("player".to_string())

@@ -62,6 +62,7 @@ type Status struct {
 	Queue           []Track `json:"queue,omitempty"`
 	ModeName        string  `json:"mode_name,omitempty"`
 	QueueGen        uint64  `json:"queue_gen,omitempty"`
+	PlaybackSeq     uint64  `json:"playback_seq,omitempty"`
 	Error           string  `json:"error,omitempty"`
 }
 
@@ -212,6 +213,63 @@ func (c *Client) PlayMode(ctx context.Context, mode string) (string, int, uint64
 		return "", 0, 0, err
 	}
 	return out.Mode, out.Count, out.QueueGen, nil
+}
+
+// DownloadTrackMP3 fetches one whole track as MP3 bytes. The
+// speaker holds it in memory and plays locally: a 3-4 MB file
+// crosses the LAN in about a second, after which Wi-Fi stalls
+// cannot stutter playback the way the real-time PCM stream did.
+func (c *Client) DownloadTrackMP3(ctx context.Context, trackID string) ([]byte, error) {
+	base := c.URL()
+	if base == "" {
+		return nil, fmt.Errorf("music: sodam-svc url is not configured")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
+		base+"/track.mp3?id="+url.QueryEscape(trackID), nil)
+	if err != nil {
+		return nil, err
+	}
+	// Whole-file transfer over a stall-prone Wi-Fi link: no short
+	// client timeout (the caller bounds ctx), just dial/header.
+	transport := c.http.Transport.(*http.Transport).Clone()
+	transport.ResponseHeaderTimeout = 0 // source download + transcode can take >10s
+	client := &http.Client{Transport: transport}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return nil, &HTTPError{StatusCode: resp.StatusCode, Message: strings.TrimSpace(string(snippet))}
+	}
+	const maxTrackBytes = 32 << 20
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxTrackBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxTrackBytes {
+		return nil, fmt.Errorf("music: track %s exceeds %d bytes", trackID, maxTrackBytes)
+	}
+	if len(data) == 0 {
+		return nil, fmt.Errorf("music: track %s is empty", trackID)
+	}
+	return data, nil
+}
+
+// ReportFinished tells sodam-svc the speaker's in-memory player
+// reached the end of a track; the service advances the queue.
+// Generation + track id form the handshake against stale reports.
+func (c *Client) ReportFinished(ctx context.Context, queueGen uint64, trackID string) error {
+	return c.doJSON(ctx, http.MethodPost, "/playback/finished",
+		map[string]any{"queue_gen": queueGen, "track_id": trackID}, nil)
+}
+
+// ReportPosition keeps the service status (web progress bar,
+// lyrics) in step with the speaker's playback clock.
+func (c *Client) ReportPosition(ctx context.Context, queueGen uint64, trackID string, positionSeconds float64) error {
+	return c.doJSON(ctx, http.MethodPost, "/playback/position",
+		map[string]any{"queue_gen": queueGen, "track_id": trackID, "position_seconds": positionSeconds}, nil)
 }
 
 func (c *Client) Lyrics(ctx context.Context, trackID string) ([]LyricLine, error) {
