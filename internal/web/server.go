@@ -122,7 +122,10 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
 			return
-		case ev := <-ch:
+		case ev, ok := <-ch:
+			if !ok {
+				return
+			}
 			b := ev.Payload
 			if b == nil {
 				var err error
@@ -130,7 +133,9 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 					continue
 				}
 			}
-			_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.Type, b)
+			if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.Type, b); err != nil {
+				return
+			}
 			flusher.Flush()
 		}
 	}
@@ -144,7 +149,7 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 	s.configMu.Lock()
 	defer s.configMu.Unlock()
 	var incoming config.Config
-	if err := json.NewDecoder(r.Body).Decode(&incoming); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256<<10)).Decode(&incoming); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
 		return
 	}

@@ -1,6 +1,9 @@
 package music
 
-import "math"
+import (
+	"math"
+	"sync"
+)
 
 // resampler converts interleaved stereo S16 PCM between sample
 // rates with a windowed-sinc (Blackman) kernel. The speaker sink
@@ -33,11 +36,24 @@ const (
 	resamplePhases   = 1024
 )
 
-func newResampler(inRate, outRate int) *resampler {
-	r := &resampler{inRate: inRate, outRate: outRate}
-	if inRate == outRate {
-		return r
+type resamplerRateKey struct {
+	inRate, outRate int
+}
+
+var (
+	resamplerTableMu    sync.Mutex
+	resamplerTableCache = map[resamplerRateKey][][]float64{}
+)
+
+func getResamplerTable(inRate, outRate int) [][]float64 {
+	key := resamplerRateKey{inRate: inRate, outRate: outRate}
+	resamplerTableMu.Lock()
+	if tbl, ok := resamplerTableCache[key]; ok {
+		resamplerTableMu.Unlock()
+		return tbl
 	}
+	resamplerTableMu.Unlock()
+
 	ratio := float64(inRate) / float64(outRate)
 	cutoff := 1.0
 	if ratio > 1 {
@@ -45,7 +61,7 @@ func newResampler(inRate, outRate int) *resampler {
 	}
 	half := float64(resampleHalfTaps)
 	taps := 2*resampleHalfTaps + 1
-	r.table = make([][]float64, resamplePhases)
+	tbl := make([][]float64, resamplePhases)
 	for phase := 0; phase < resamplePhases; phase++ {
 		frac := float64(phase) / resamplePhases
 		row := make([]float64, taps)
@@ -63,8 +79,21 @@ func newResampler(inRate, outRate int) *resampler {
 		for tap := range row {
 			row[tap] /= norm
 		}
-		r.table[phase] = row
+		tbl[phase] = row
 	}
+
+	resamplerTableMu.Lock()
+	resamplerTableCache[key] = tbl
+	resamplerTableMu.Unlock()
+	return tbl
+}
+
+func newResampler(inRate, outRate int) *resampler {
+	r := &resampler{inRate: inRate, outRate: outRate}
+	if inRate == outRate {
+		return r
+	}
+	r.table = getResamplerTable(inRate, outRate)
 	return r
 }
 
@@ -93,19 +122,19 @@ func (r *resampler) process(in []byte, flush bool) []byte {
 	for {
 		center := float64(r.nextOut) * ratio
 		centerIdx := int64(math.Floor(center))
-		// Need input up to centerIdx+half; wait for more unless
-		// flushing (zero-pad past the end).
-		if !r.flushed && centerIdx+half >= availEnd {
-			break
-		}
-		if r.flushed && centerIdx-half >= availEnd {
-			break
-		}
 		frac := center - float64(centerIdx)
 		phase := int(frac*resamplePhases + 0.5)
 		if phase >= resamplePhases {
 			phase = 0
 			centerIdx++
+		}
+		// Need input up to centerIdx+half (checked after phase rounding
+		// so the rightmost tap is never prematurely zero-padded).
+		if !r.flushed && centerIdx+half >= availEnd {
+			break
+		}
+		if r.flushed && centerIdx-half >= availEnd {
+			break
 		}
 		weights := r.table[phase]
 		var accL, accR float64

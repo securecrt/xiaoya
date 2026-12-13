@@ -108,10 +108,16 @@ func (w *Watcher) readDevice() error {
 	log.Printf("buttons: listening on %s", w.devPath)
 	defer f.Close()
 
-	// Close fd when stopCh closes so blocking Read unblocks immediately.
+	// Close fd when stopCh closes so blocking Read unblocks immediately,
+	// and exit cleanly when readDevice returns so neither goroutine nor fd leaks.
+	done := make(chan struct{})
+	defer close(done)
 	go func() {
-		<-w.stopCh
-		_ = f.Close()
+		select {
+		case <-w.stopCh:
+			_ = f.Close()
+		case <-done:
+		}
 	}()
 
 	var (
@@ -119,6 +125,14 @@ func (w *Watcher) readDevice() error {
 		powerTimer     *time.Timer
 		powerLongFired bool
 	)
+	defer func() {
+		mu.Lock()
+		if powerTimer != nil {
+			powerTimer.Stop()
+			powerTimer = nil
+		}
+		mu.Unlock()
+	}()
 
 	var buf [24]byte
 	for {

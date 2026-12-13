@@ -132,6 +132,7 @@ func parseLoadAvg(st *Status) {
 var cpuMu sync.Mutex
 var cpuPrevTotal, cpuPrevIdle uint64
 var cpuPrevAt time.Time
+var cpuLastPct float64 = -1
 
 // parseCPU derives usage from /proc/stat deltas between Collect
 // calls (the status endpoint polls regularly).
@@ -160,18 +161,31 @@ func parseCPU(st *Status) {
 		}
 		now := time.Now()
 		cpuMu.Lock()
-		if cpuPrevTotal > 0 && total > cpuPrevTotal && now.Sub(cpuPrevAt) > 50*time.Millisecond {
-			dTotal := float64(total - cpuPrevTotal)
-			dIdle := float64(idle - cpuPrevIdle)
-			st.CPUUsagePct = 100 * (1 - dIdle/dTotal)
-			if st.CPUUsagePct < 0 {
-				st.CPUUsagePct = 0
+		if cpuPrevTotal == 0 {
+			cpuPrevTotal, cpuPrevIdle, cpuPrevAt = total, idle, now
+		} else if now.Sub(cpuPrevAt) >= 50*time.Millisecond {
+			if total > cpuPrevTotal {
+				dTotal := float64(total - cpuPrevTotal)
+				var dIdle float64
+				if idle > cpuPrevIdle {
+					dIdle = float64(idle - cpuPrevIdle)
+				}
+				pct := 100 * (1 - dIdle/dTotal)
+				if pct < 0 {
+					pct = 0
+				}
+				if pct > 100 {
+					pct = 100
+				}
+				cpuLastPct = pct
+				st.CPUUsagePct = pct
+			} else {
+				st.CPUUsagePct = cpuLastPct
 			}
-			if st.CPUUsagePct > 100 {
-				st.CPUUsagePct = 100
-			}
+			cpuPrevTotal, cpuPrevIdle, cpuPrevAt = total, idle, now
+		} else if cpuLastPct >= 0 {
+			st.CPUUsagePct = cpuLastPct
 		}
-		cpuPrevTotal, cpuPrevIdle, cpuPrevAt = total, idle, now
 		cpuMu.Unlock()
 		return
 	}

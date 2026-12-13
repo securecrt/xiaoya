@@ -636,12 +636,19 @@ func PlayFileContext(ctx context.Context, path string) error {
 	// wav header itself). No paplay/PulseAudio involved.
 	if ResolveSink() == SinkAplay {
 		aplayPath := executil.Resolve("aplay")
+		// Local WAV/alarm/startup files are 24kHz mono while raw hw:0,2
+		// only accepts 48kHz stereo; route through plughw: so ALSA plug
+		// converts transparently without requiring ffmpeg.
+		dev := ALSADevice()
+		if strings.HasPrefix(dev, "hw:") {
+			dev = "plug" + dev
+		}
 		if strings.EqualFold(filepath.Ext(path), ".wav") {
-			return exec.CommandContext(ctx, aplayPath, "-q", "-D", ALSADevice(), path).Run()
+			return exec.CommandContext(ctx, aplayPath, "-q", "-D", dev, path).Run()
 		}
 		ffmpegPath := executil.Resolve("ffmpeg")
 		ff := exec.CommandContext(ctx, ffmpegPath, "-v", "error", "-i", path, "-f", "wav", "-")
-		pa := exec.CommandContext(ctx, aplayPath, "-q", "-D", ALSADevice())
+		pa := exec.CommandContext(ctx, aplayPath, "-q", "-D", dev)
 		return pipeThrough(ctx, ff, pa)
 	}
 	paplayPath := executil.Resolve("paplay")

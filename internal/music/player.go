@@ -43,6 +43,7 @@ type LocalPlayer struct {
 	// The controller advances the service queue with the
 	// (queueGen, trackID) handshake.
 	onFinished func(trackID string, queueGen uint64, positionSeconds float64, err error)
+	httpClient *http.Client
 }
 
 type playSession struct {
@@ -74,7 +75,11 @@ type playSession struct {
 }
 
 func NewLocalPlayer(hardwareEnabled bool) *LocalPlayer {
-	return &LocalPlayer{hardware: hardwareEnabled, demuxCache: map[string]demuxCacheEntry{}}
+	return &LocalPlayer{
+		hardware:   hardwareEnabled,
+		demuxCache: map[string]demuxCacheEntry{},
+		httpClient: newHTTPClient(),
+	}
 }
 
 func (p *LocalPlayer) SetCallbacks(onSpectrum func([6]float64), onStateChange func(bool), onFinished func(string, uint64, float64, error)) {
@@ -353,6 +358,16 @@ type demuxCacheEntry struct {
 
 func (p *LocalPlayer) fetchDemux(ctx context.Context, client *http.Client, s *playSession) (*mp4Demux, error) {
 	fileURL := trackFileURL(s.baseURL, s.track.ID)
+	// On cache hit, probe total size with a 1-byte Range request instead
+	// of downloading 256 KiB before checking the cache.
+	p.mu.Lock()
+	cached, hasCached := p.demuxCache[s.track.ID]
+	p.mu.Unlock()
+	if hasCached && cached.fileSize > 0 {
+		if _, total, err := rangeGet(ctx, client, fileURL, 0, 0); err == nil && total == cached.fileSize {
+			return cached.demux, nil
+		}
+	}
 	head, total, err := rangeGet(ctx, client, fileURL, 0, 256*1024-1)
 	if err != nil {
 		return nil, err
@@ -361,15 +376,6 @@ func (p *LocalPlayer) fetchDemux(ctx context.Context, client *http.Client, s *pl
 	if err != nil {
 		return nil, err
 	}
-	// A cached table is only valid for the exact file it came
-	// from: the same track id can resolve to a different quality
-	// tier (preview vs full) with a different sample table.
-	p.mu.Lock()
-	if entry, ok := p.demuxCache[s.track.ID]; ok && total > 0 && entry.fileSize == total {
-		p.mu.Unlock()
-		return entry.demux, nil
-	}
-	p.mu.Unlock()
 	if moovEnd > int64(len(head)) {
 		head, total, err = rangeGet(ctx, client, fileURL, 0, moovEnd-1)
 		if err != nil {
@@ -473,7 +479,10 @@ func faadPath() string {
 const pcmStallTimeout = 20 * time.Second
 
 func (p *LocalPlayer) playOnce(ctx context.Context, s *playSession) error {
-	client := newHTTPClient()
+	client := p.httpClient
+	if client == nil {
+		client = newHTTPClient()
+	}
 	demux, err := p.fetchDemux(ctx, client, s)
 	if err != nil {
 		return err
