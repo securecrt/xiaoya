@@ -402,14 +402,6 @@
         <input id="chimeEnabled" type="checkbox" />
       </div>
       <div class="switch-row">
-        <span>回声防自打断模式</span>
-        <select id="echoGateMode" style="width:auto;min-width:170px;">
-          <option value="auto">自动自适应 (推荐)</option>
-          <option value="on">始终开启 (半双工)</option>
-          <option value="off">关闭 (全双工)</option>
-        </select>
-      </div>
-      <div class="switch-row">
         <span>开机音效 (Gemini 联网就绪后播放 startup0)</span>
         <input id="greetingEnabled" type="checkbox" />
       </div>
@@ -1427,8 +1419,6 @@ function populateForm(s) {
 
   const a = s.config.audio;
   document.getElementById('chimeEnabled').checked = !!a.chime_enabled;
-  const egMode = a.echo_gate_mode || (a.echo_gate === false ? 'off' : 'auto');
-  document.getElementById('echoGateMode').value = egMode;
   document.getElementById('greetingEnabled').checked = !!a.greeting_enabled;
   document.getElementById('wakeAckEnabled').checked = !!a.wake_ack_enabled;
   document.getElementById('wakeAckText').value = a.wake_ack_text || '';
@@ -1495,7 +1485,6 @@ async function saveConfig() {
     },
     audio: {
       volume: volActual !== null ? volActual : parseInt(document.getElementById('volSlider').value, 10),
-      echo_gate_mode: document.getElementById('echoGateMode').value,
       chime_enabled: document.getElementById('chimeEnabled').checked,
       greeting_enabled: document.getElementById('greetingEnabled').checked,
       greeting_text: currentSnap ? (currentSnap.config.audio.greeting_text || '') : '',

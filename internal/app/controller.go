@@ -218,7 +218,6 @@ type Controller struct {
 	volFadeGen          uint64             // bumped by every volume change outside the fader; cancels any in-flight fade
 	micHoldUntil        time.Time
 	echoGateHoldUntil   time.Time
-	echoInterrupts      echoInterruptTracker
 	// preroll buffers tap frames from a wake/manual start until the
 	// session can hear (setupComplete, plus the wake ack when one
 	// runs); nil when the mic routes live. See preroll.go.
@@ -869,7 +868,6 @@ func (c *Controller) StopConversation() {
 	c.activeUserIdx = -1
 	c.activeModelIdx = -1
 	c.activePersonaPrompt = ""
-	c.echoInterrupts.reset()
 	c.echoGateHoldUntil = time.Time{}
 	resumeMusic := c.musicPausedByConv && !c.btMgr.IsActive() && c.musicClient.Configured()
 	c.musicPausedByConv = false
@@ -1604,15 +1602,11 @@ func (c *Controller) onMicFrame(f wake.Frame) {
 	speaking := st == StateSpeaking || c.playback.IsPlaying()
 	c.mu.Lock()
 	volRaw := c.volume
-	latched := c.echoInterrupts.isLatched(now)
 	wantGate, _ := shouldEchoGate(echoGateInput{
 		Mode:          mode,
 		VolumeRaw:     volRaw,
 		WakeConnected: wakeSt.Connected,
 		AEC:           wakeSt.AEC,
-		ErleWinDB:     wakeSt.ErleWinDB,
-		ErleCumDB:     wakeSt.ErleCumDB,
-		Latched:       latched,
 	})
 	echoGated := false
 	if wantGate {
@@ -1831,18 +1825,11 @@ func (c *Controller) onGeminiInterrupted(gen uint64) {
 	// the user never heard (barge-in or echo self-interruption)
 	// must be distinguishable from a sink failure in the log.
 	log.Printf("gemini: interrupted, flushing playback")
-	wasPlaying := c.playback.IsPlaying()
 	c.playback.Flush()
 	c.mu.Lock()
 	if gen != c.sessionGen {
 		c.mu.Unlock()
 		return
-	}
-	now := time.Now()
-	if wasPlaying || c.state == StateSpeaking || now.Sub(c.lastModelAudioAt) < 1500*time.Millisecond {
-		if c.echoInterrupts.record(now) {
-			log.Printf("echo gate: auto-latched half-duplex for %s after repeated interrupts", echoInterruptLatchDuration)
-		}
 	}
 	c.activeModelIdx = -1
 	if c.session != nil && !c.muted {
