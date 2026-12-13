@@ -130,8 +130,15 @@ func TestDirectSetupPayloadSize(t *testing.T) {
 	}
 	c := &Controller{cfgMgr: mgr}
 	decls := c.toolDeclarations()
-	if len(decls) != 11 {
-		t.Fatalf("direct declarations = %d, want 11", len(decls))
+	// Built-in Google Search is on, so self-hosted web_search
+	// must not be declared alongside it.
+	if len(decls) != 10 {
+		t.Fatalf("direct declarations = %d, want 10", len(decls))
+	}
+	for _, d := range decls {
+		if d.Name == "web_search" {
+			t.Fatal("web_search declared despite built-in search")
+		}
 	}
 	msg := gemini.BuildSetupMessage(gemini.SetupOptions{
 		Model:         cfg.Gemini.Model,

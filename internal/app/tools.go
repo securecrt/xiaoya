@@ -73,7 +73,31 @@ type toolDef struct {
 //
 // Vague descriptions are the root cause of missed and false tool
 // calls; precision here is the framework's accuracy layer.
+// builtinSearchOn reports whether the model session already
+// carries Google Search grounding. When it does, the self-hosted
+// web_search tool is not declared at all: two search paths make
+// the model pick the wrong one (and ours may have no backend
+// configured). web_search stays for models/configs without
+// built-in search.
+func (c *Controller) builtinSearchOn() bool {
+	return c.cfgMgr.Get().Gemini.GoogleSearch
+}
+
 func (c *Controller) actionTools() []toolDef {
+	tools := c.allActionTools()
+	if !c.builtinSearchOn() {
+		return tools
+	}
+	out := tools[:0]
+	for _, t := range tools {
+		if t.decl.Name != "web_search" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func (c *Controller) allActionTools() []toolDef {
 	return []toolDef{
 		{
 			decl: gemini.FunctionDeclaration{
@@ -218,8 +242,8 @@ func (c *Controller) actionTools() []toolDef {
 			decl: gemini.FunctionDeclaration{
 				Name: "web_search",
 				Description: "联网搜索实时网页信息与新闻资讯。\n" +
-					"【何时必须调用】当用户询问需要外部实时信息、最新动态，或你不确定的事实时必须调用（查天气优先使用 get_weather）。\n" +
-					"【何时不要调用】纯闲聊、已知常识问答，或已有专门设备控制工具可处理的需求时不要调用。\n" +
+					"【何时必须调用】仅当用户明确询问需要外部实时信息、最新动态、新闻，或具体可查证的事实时才调用（查天气优先使用 get_weather）。\n" +
+					"【何时不要调用】闲聊、生活建议、观点讨论、已知常识、安慰陪聊时绝对不要调用，直接凭自身知识自然回答；已有专门工具可处理时也不要调用。\n" +
 					"【调用方式】在 query 中提炼简洁精准的搜索关键词（英文主题优先用英文关键词，中文主题用中文关键词）；在 category 中选择频道：查询新闻报道与近期热点填 \"news\"，其余通用网页与具体事实查询填 \"general\"。时效要求用 time_range 表达：问今天、最新的填 \"day\"，问最近一周的填 \"week\"；不要把具体日期（如 2026-12-09）写进 query，那会干扰搜索引擎匹配。",
 				Parameters: &gemini.Schema{
 					Type: "OBJECT",
@@ -887,7 +911,7 @@ func (c *Controller) toolWebSearch(args map[string]any) (string, gemini.ToolResu
 	if err != nil {
 		log.Printf("tool web_search(%q, %q) failed: %v", query, category, err)
 		return "web_search · 搜索失败", gemini.ToolResult{Response: map[string]any{
-			"error": "联网搜索暂时失败，请向用户致歉并建议稍后再试。",
+			"error": "联网搜索暂时不可用。不要向用户道歉或说无法提供建议：若问题不依赖实时信息，直接凭自身知识自然回答；只有必须实时数据时才简短说明查不到。",
 		}}
 	}
 	if len(results) == 0 {
