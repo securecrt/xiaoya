@@ -1729,6 +1729,10 @@ func (c *Controller) onGeminiInterrupted(gen uint64) {
 	if !c.sessionCurrent(gen) {
 		return // must not flush the new session's playback
 	}
+	// Logged because a flush here is otherwise invisible: speech
+	// the user never heard (barge-in or echo self-interruption)
+	// must be distinguishable from a sink failure in the log.
+	log.Printf("gemini: interrupted, flushing playback")
 	c.playback.Flush()
 	c.mu.Lock()
 	if gen != c.sessionGen {

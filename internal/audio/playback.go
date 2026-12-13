@@ -1,10 +1,12 @@
 package audio
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
 	"io"
+	"log"
 	"math"
 	"os/exec"
 	"path/filepath"
@@ -54,15 +56,47 @@ type queueItem struct {
 // whatever (newer) process is current when it sees one.
 var errStaleChunk = errors.New("audio: chunk flushed before playback")
 
+// stderrTail is a bounded, goroutine-safe tail of sink stderr.
+type stderrTail struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (t *stderrTail) Write(b []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.buf.Write(b)
+	if t.buf.Len() > 4096 {
+		tail := append([]byte(nil), t.buf.Bytes()[t.buf.Len()-4096:]...)
+		t.buf.Reset()
+		t.buf.Write(tail)
+	}
+	return len(b), nil
+}
+
+func (t *stderrTail) String() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return strings.TrimSpace(t.buf.String())
+}
+
 type Playback struct {
 	// OnTaggedWrite, when set, is called from the playback loop
 	// after a tagged chunk is written to the sink's stdin. It must be
 	// fast: it runs between chunk writes.
 	OnTaggedWrite func(tag string, writtenAt time.Time)
 
-	mu          sync.Mutex
-	cmd         *exec.Cmd
-	stdin       io.WriteCloser
+	mu    sync.Mutex
+	cmd   *exec.Cmd
+	stdin io.WriteCloser
+	// sinkDone receives the sink process exit (Wait runs in its
+	// own goroutine from open); sinkStderr tails its stderr so a
+	// busy-device death is diagnosable instead of silent.
+	// sinkChecked marks a sink that survived the open grace
+	// period (see writeToSink).
+	sinkDone    chan error
+	sinkStderr  *stderrTail
+	sinkChecked bool
 	queue       chan queueItem
 	lastWriteAt time.Time
 	playing     bool
@@ -189,8 +223,12 @@ drained:
 	p.gen++
 	cmd := p.cmd
 	stdin := p.stdin
+	done := p.sinkDone
 	p.cmd = nil
 	p.stdin = nil
+	p.sinkDone = nil
+	p.sinkStderr = nil
+	p.sinkChecked = false
 	p.playing = false
 	p.outputLevel = 0
 	p.mu.Unlock()
@@ -200,7 +238,9 @@ drained:
 	}
 	if cmd != nil && cmd.Process != nil {
 		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
+		if done != nil {
+			<-done
+		}
 	}
 }
 
@@ -364,26 +404,124 @@ func (p *Playback) ensureProcess(gen uint64) (io.WriteCloser, error) {
 	if err != nil {
 		return nil, err
 	}
+	tail := &stderrTail{}
+	cmd.Stderr = tail
 	if err := cmd.Start(); err != nil {
 		_ = stdin.Close()
 		return nil, err
 	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
 	p.cmd = cmd
 	p.stdin = stdin
+	p.sinkDone = done
+	p.sinkStderr = tail
+	p.sinkChecked = false
 	return stdin, nil
 }
 
+// sinkRetryWindow bounds reopening a contended device for one
+// chunk. The playback device is single-owner (music sink, a
+// draining prior TTS sink); a holder that outlasts this window
+// is a real failure and must surface in the log, not eat speech
+// silently. Same arbitration the music pump already uses.
+const sinkRetryWindow = 5 * time.Second
+
 func (p *Playback) writeToSink(item queueItem) error {
-	stdin, err := p.ensureProcess(item.gen)
-	if err != nil {
-		return err
-	}
 	chunk := item.pcm
 	if ResolveSink() == SinkAplay {
 		chunk = upsample2x(chunk)
 	}
-	_, err = stdin.Write(chunk)
-	return err
+	deadline := time.Now().Add(sinkRetryWindow)
+	for {
+		stdin, err := p.ensureProcess(item.gen)
+		if err != nil {
+			return err
+		}
+		if err := p.checkSinkOpen(item.gen); err != nil {
+			if errors.Is(err, errStaleChunk) {
+				return err
+			}
+			if time.Now().After(deadline) {
+				return err
+			}
+			select {
+			case <-p.stopCh:
+				return err
+			case <-time.After(100 * time.Millisecond):
+			}
+			continue
+		}
+		if _, err := stdin.Write(chunk); err != nil {
+			p.logSinkDeath("write", err)
+			p.closeProcess()
+			if time.Now().After(deadline) {
+				return err
+			}
+			select {
+			case <-p.stopCh:
+				return err
+			case <-time.After(100 * time.Millisecond):
+			}
+			continue
+		}
+		return nil
+	}
+}
+
+// checkSinkOpen gives a freshly opened sink a grace period to
+// die on a busy device before the first write: its stdin pipe
+// can absorb chunks into the pipe buffer, so a write succeeding
+// proves nothing about sound coming out. A sink that exits in
+// the grace period is torn down and reported so the caller
+// reopens and retries the same chunk.
+func (p *Playback) checkSinkOpen(gen uint64) error {
+	p.mu.Lock()
+	if gen != p.gen {
+		p.mu.Unlock()
+		return errStaleChunk
+	}
+	if p.sinkChecked || p.sinkDone == nil {
+		p.mu.Unlock()
+		return nil
+	}
+	done := p.sinkDone
+	p.mu.Unlock()
+
+	select {
+	case err := <-done:
+		// Put it back: closeProcess still needs the result.
+		done <- err
+		p.logSinkDeath("open", err)
+		p.closeProcess()
+		return err
+	case <-p.stopCh:
+		return errStaleChunk
+	case <-time.After(100 * time.Millisecond):
+	}
+	p.mu.Lock()
+	if gen != p.gen {
+		p.mu.Unlock()
+		return errStaleChunk
+	}
+	// Only mark checked if this is still the sink we waited on;
+	// a Flush may have replaced it meanwhile.
+	if p.sinkDone == done {
+		p.sinkChecked = true
+	}
+	p.mu.Unlock()
+	return nil
+}
+
+func (p *Playback) logSinkDeath(where string, err error) {
+	p.mu.Lock()
+	tail := p.sinkStderr
+	p.mu.Unlock()
+	msg := ""
+	if tail != nil {
+		msg = tail.String()
+	}
+	log.Printf("playback: sink died on %s (%v): %s", where, err, msg)
 }
 
 // upsample2x linearly interpolates s16le mono 24 kHz -> 48 kHz.
@@ -408,8 +546,12 @@ func (p *Playback) closeProcess() {
 	p.mu.Lock()
 	cmd := p.cmd
 	stdin := p.stdin
+	done := p.sinkDone
 	p.cmd = nil
 	p.stdin = nil
+	p.sinkDone = nil
+	p.sinkStderr = nil
+	p.sinkChecked = false
 	p.playing = false
 	p.outputLevel = 0
 	p.mu.Unlock()
@@ -417,7 +559,9 @@ func (p *Playback) closeProcess() {
 	if stdin != nil {
 		_ = stdin.Close()
 	}
-	if cmd != nil {
+	if cmd != nil && done != nil {
+		<-done
+	} else if cmd != nil {
 		_ = cmd.Wait()
 	}
 }

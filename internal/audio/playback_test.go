@@ -2,6 +2,7 @@ package audio
 
 import (
 	"errors"
+	"os"
 	"testing"
 	"time"
 )
@@ -134,5 +135,40 @@ func TestDrainIdle(t *testing.T) {
 	defer p.Stop()
 	if !p.Drain(2 * time.Second) {
 		t.Fatal("Drain on idle loop should succeed")
+	}
+}
+
+// A sink that dies on open (device busy) must not silently eat
+// the chunk: its stdin pipe absorbs writes, so detection is by
+// exit in the open grace period, then the same chunk is retried
+// on a fresh sink. Fake aplay fails busy once, then records.
+func TestWriteToSinkRetriesBusyDeath(t *testing.T) {
+	dir := t.TempDir()
+	out := dir + "/out.raw"
+	marker := dir + "/failed-once"
+	script := "#!/bin/sh\n" +
+		"if [ ! -f " + marker + " ]; then touch " + marker +
+		"; echo 'aplay: audio open error: Device or resource busy' >&2; exit 1; fi\n" +
+		"cat >> " + out + "\n"
+	if err := os.WriteFile(dir+"/aplay", []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	t.Setenv("XIAOYA_PLAYBACK_SINK", "aplay")
+
+	p := NewPlayback()
+	p.Start()
+	defer p.Stop()
+	p.WritePCM([]byte{1, 0, 2, 0, 3, 0, 4, 0})
+	if !p.Drain(5 * time.Second) {
+		t.Fatal("Drain timed out")
+	}
+	got, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatalf("sink output missing: %v", err)
+	}
+	// 24k mono chunk upsampled 2x for the aplay sink: 8 -> 16 bytes.
+	if len(got) != 16 {
+		t.Fatalf("sink got %d bytes, want 16 (chunk retried intact)", len(got))
 	}
 }
