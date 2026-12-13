@@ -170,6 +170,7 @@ type Controller struct {
 	lastWakeMode      string
 	lastSherpaConfirm *bool
 	lastWakeRecord    *bool
+	lastWakeVolume    *int
 	musicClient       *music.Client
 	musicPlayer       *music.LocalPlayer
 	taskMgr           *tasks.Manager
@@ -978,7 +979,15 @@ func (c *Controller) SetVolume(vol int, persist bool) (int, error) {
 	c.volume = vol
 	c.taskRestoreVol = -1 // user explicitly changed volume; don't revert it after task
 	c.volFadeGen++        // an explicit volume change cancels any in-flight fade-in
+	sendWakeVol := c.wakeClient != nil && c.wakeClient.Connected()
+	if sendWakeVol {
+		v := vol
+		c.lastWakeVolume = &v
+	}
 	c.mu.Unlock()
+	if sendWakeVol {
+		c.wakeClient.SetVolume(vol)
+	}
 
 	c.ledCtrl.ShowVolumeOverlay((volumeRawToPct(vol)*255 + 50) / 100)
 	var persistErr error
@@ -2618,6 +2627,7 @@ func (c *Controller) syncWakeMode() {
 		c.lastWakeMode = ""
 		c.lastSherpaConfirm = nil
 		c.lastWakeRecord = nil
+		c.lastWakeVolume = nil
 		c.mu.Unlock()
 		return
 	}
@@ -2644,6 +2654,17 @@ func (c *Controller) syncWakeMode() {
 	c.mu.Unlock()
 	if recordChanged {
 		c.wakeClient.SetWakeRecord(record)
+	}
+	c.mu.Lock()
+	volNow := c.volume
+	volChanged := c.lastWakeVolume == nil || *c.lastWakeVolume != volNow
+	if volChanged {
+		v := volNow
+		c.lastWakeVolume = &v
+	}
+	c.mu.Unlock()
+	if volChanged {
+		c.wakeClient.SetVolume(volNow)
 	}
 	c.mu.Lock()
 	mode := "idle"

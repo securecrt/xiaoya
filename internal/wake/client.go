@@ -151,6 +151,14 @@ func (c *Client) SetMode(mode string) {
 	c.writeFrame(msgControl, 0, payload)
 }
 
+// SetVolume reports the AD82584F raw Master volume (0..255, 0.5 dB/step)
+// so xiaoya-frontend scales its pre-amp AEC loopback reference to match
+// the speaker output gain across mid-session volume changes.
+func (c *Client) SetVolume(raw int) {
+	payload, _ := json.Marshal(map[string]any{"cmd": "set_volume", "raw": raw})
+	c.writeFrame(msgControl, 0, payload)
+}
+
 // SetSherpaConfirm toggles the daemon's optional sherpa
 // secondary confirmation (default off = pure microWakeWord).
 func (c *Client) SetSherpaConfirm(enabled bool) {
