@@ -57,7 +57,17 @@ type playSession struct {
 	pauseMu   sync.Mutex
 	pauseCond *sync.Cond
 	paused    bool
-	loading   atomic.Bool
+	// sinkHeld is true while the pump owns an open sink (set
+	// before opening, cleared after the sink process exits).
+	// Pause waits on it: pausing is a handshake that the
+	// playback device is released, not just a flag flip.
+	sinkHeld   bool
+	terminated bool
+	// pauseNotify wakes the pump out of its read select so it
+	// can close the sink promptly on pause even when no PCM
+	// chunk is arriving.
+	pauseNotify chan struct{}
+	loading     atomic.Bool
 	// framesWritten counts 48 kHz stereo frames handed to the sink.
 	framesWritten atomic.Int64
 	durationSec   atomic.Uint64 // float64 bits; 0 = unknown
@@ -101,6 +111,7 @@ func (p *LocalPlayer) Play(baseURL string, track Track, queueGen uint64, offsetS
 	}
 	s.pauseCond = sync.NewCond(&s.pauseMu)
 	s.paused = startPaused
+	s.pauseNotify = make(chan struct{}, 1)
 	s.loading.Store(true)
 	if track.DurationSeconds > 0 {
 		s.durationSec.Store(float64bits(float64(track.DurationSeconds)))
@@ -143,9 +154,10 @@ func (p *LocalPlayer) stopLocked() {
 }
 
 // Pause freezes the pipeline in place and releases the playback
-// device (the pump closes the sink; upstream blocks on pipe
-// backpressure). Resume reopens the sink. Returns false when
-// nothing is playing.
+// device. It returns only after the pump has closed the sink
+// (sink process exited), so a conversation starting right after
+// Pause can open the device without contention. Returns false
+// when nothing is playing.
 func (p *LocalPlayer) Pause() bool {
 	s := p.current()
 	if s == nil {
@@ -154,8 +166,22 @@ func (p *LocalPlayer) Pause() bool {
 	s.pauseMu.Lock()
 	was := s.paused
 	s.paused = true
+	s.notifyPauseLocked()
+	for s.sinkHeld && s.paused && !s.terminated {
+		s.pauseCond.Wait()
+	}
 	s.pauseMu.Unlock()
 	return !was
+}
+
+// notifyPauseLocked wakes the pump read select. Caller holds
+// pauseMu; the send is non-blocking (one pending wake is enough,
+// the pump re-reads the paused flag).
+func (s *playSession) notifyPauseLocked() {
+	select {
+	case s.pauseNotify <- struct{}{}:
+	default:
+	}
 }
 
 func (p *LocalPlayer) Resume() bool {
@@ -166,6 +192,7 @@ func (p *LocalPlayer) Resume() bool {
 	s.pauseMu.Lock()
 	was := s.paused
 	s.paused = false
+	s.notifyPauseLocked()
 	s.pauseCond.Broadcast()
 	s.pauseMu.Unlock()
 	return was
@@ -173,6 +200,8 @@ func (p *LocalPlayer) Resume() bool {
 
 func (s *playSession) wakePaused() {
 	s.pauseMu.Lock()
+	s.terminated = true
+	s.notifyPauseLocked()
 	s.pauseCond.Broadcast()
 	s.pauseMu.Unlock()
 }
@@ -774,6 +803,12 @@ func (p *LocalPlayer) pumpPCM(ctx context.Context, s *playSession, src io.Reader
 			_ = sink.close()
 			sink = nil
 		}
+		s.pauseMu.Lock()
+		if s.sinkHeld {
+			s.sinkHeld = false
+			s.pauseCond.Broadcast()
+		}
+		s.pauseMu.Unlock()
 	}
 	defer closeSink()
 	write := func(pcm []byte) error {
@@ -795,9 +830,21 @@ func (p *LocalPlayer) pumpPCM(ctx context.Context, s *playSession, src io.Reader
 				return ctx.Err()
 			}
 			if sink == nil {
+				// Claim the device under pauseMu together with
+				// the paused check: Pause either lands first
+				// (we wait above) or waits for sinkHeld to
+				// clear, never both-open.
+				s.pauseMu.Lock()
+				if s.paused && ctx.Err() == nil {
+					s.pauseMu.Unlock()
+					continue
+				}
+				s.sinkHeld = true
+				s.pauseMu.Unlock()
 				fadeInFrames = fadeInTotalFrames
 				sp, err := openSink(ctx)
 				if err != nil {
+					closeSink()
 					return err
 				}
 				sink = sp
@@ -839,6 +886,10 @@ func (p *LocalPlayer) pumpPCM(ctx context.Context, s *playSession, src io.Reader
 			serr := sink.close()
 			log.Printf("music: sink died (%v, exit %v): %s", werr, serr, sink.stderr.String())
 			sink = nil
+			s.pauseMu.Lock()
+			s.sinkHeld = false
+			s.pauseCond.Broadcast()
+			s.pauseMu.Unlock()
 			if retryDeadline.IsZero() {
 				retryDeadline = time.Now().Add(sinkRetryWindow)
 			}
@@ -904,6 +955,17 @@ func (p *LocalPlayer) pumpPCM(ctx context.Context, s *playSession, src io.Reader
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-s.pauseNotify:
+			// Paused while no PCM was arriving: release the
+			// device now, not at the next chunk. The prebuffer
+			// branch below must not bypass this either: a
+			// paused pump diverting chunks into the prebuffer
+			// otherwise leaves the sink open holding the
+			// device against conversation TTS.
+			if p.IsPaused() {
+				closeSink()
+			}
+			continue
 		case <-stall.C:
 			if p.IsPaused() {
 				continue
@@ -913,12 +975,14 @@ func (p *LocalPlayer) pumpPCM(ctx context.Context, s *playSession, src io.Reader
 			if len(r.data) > 0 {
 				chunk := resamp.process(r.data, false)
 				if p.IsPaused() && prebufBytes < prebufferCapBytes {
+					closeSink()
 					prebuf = append(prebuf, chunk)
 					prebufBytes += len(chunk)
 				} else {
 					if p.IsPaused() {
 						// Buffer full: wait out the pause, then
 						// flush before this chunk to keep order.
+						closeSink()
 						s.waitWhilePaused(ctx)
 						if ctx.Err() != nil {
 							return ctx.Err()
@@ -939,6 +1003,9 @@ func (p *LocalPlayer) pumpPCM(ctx context.Context, s *playSession, src io.Reader
 					if tail := resamp.process(nil, true); len(tail) > 0 {
 						prebuf = append(prebuf, tail)
 						prebufBytes += len(tail)
+					}
+					if p.IsPaused() {
+						closeSink()
 					}
 					s.waitWhilePaused(ctx)
 					if ctx.Err() != nil {

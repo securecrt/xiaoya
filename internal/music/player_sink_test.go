@@ -2,10 +2,13 @@ package music
 
 import (
 	"bytes"
+	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
@@ -107,5 +110,99 @@ func TestLocalPlayerStartPausedOpensNoSink(t *testing.T) {
 	waitFinished(t, finished)
 	if _, err := os.Stat(startedFile); err != nil {
 		t.Fatal("sink never opened after resume")
+	}
+}
+
+// Regression (2026-12-12 16:48): pausing mid-playback diverted
+// chunks into the prebuffer branch, which never closed the sink,
+// so music aplay held the single playback device against
+// conversation TTS (sink died busy). Pause must return only
+// after the sink process has exited and released the device;
+// Resume must reopen it and keep playing.
+func TestPumpPauseReleasesSink(t *testing.T) {
+	dir := t.TempDir()
+	startedFile := filepath.Join(dir, "started")
+	exitedFile := filepath.Join(dir, "exited")
+	pcmFile := filepath.Join(dir, "pcm")
+	aplay := "#!/bin/sh\n" +
+		"echo start >> " + startedFile + "\n" +
+		"trap 'echo exit >> " + exitedFile + "' EXIT\n" +
+		"cat >> " + pcmFile + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "aplay"), []byte(aplay), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	t.Setenv("XIAOYA_PLAYBACK_SINK", "aplay")
+
+	p := NewLocalPlayer(true)
+	s := &playSession{done: make(chan struct{}), pauseNotify: make(chan struct{}, 1)}
+	s.pauseCond = sync.NewCond(&s.pauseMu)
+	p.session = s
+	srcR, srcW := io.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	pumpDone := make(chan error, 1)
+	go func() {
+		pumpDone <- p.pumpPCM(ctx, s, srcR, newResampler(44100, 48000), &spectrumAnalyzer{})
+	}()
+	chunk := make([]byte, 44100*4/10) // 0.1 s stereo s16 at 44.1k
+	if _, err := srcW.Write(chunk); err != nil {
+		t.Fatal(err)
+	}
+	waitFor := func(path string, lines int) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if b, err := os.ReadFile(path); err == nil &&
+				bytes.Count(b, []byte("\n")) >= lines {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("%s never reached %d lines", path, lines)
+	}
+	waitFor(startedFile, 1)
+	// Feed more PCM while paused: this is the prebuffer path
+	// that used to leave the sink open.
+	pauseDone := make(chan bool, 1)
+	go func() { pauseDone <- p.Pause() }()
+	select {
+	case <-pauseDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Pause never returned (sink release handshake stuck)")
+	}
+	// Pause returned => sink must already have exited.
+	if b, err := os.ReadFile(exitedFile); err != nil || bytes.Count(b, []byte("\n")) < 1 {
+		t.Fatalf("Pause returned but sink not exited: %q %v", b, err)
+	}
+	if _, err := srcW.Write(chunk); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if b, _ := os.ReadFile(startedFile); bytes.Count(b, []byte("\n")) != 1 {
+		t.Fatalf("sink reopened while paused: %q", b)
+	}
+	p.Resume()
+	if _, err := srcW.Write(chunk); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(startedFile, 2)
+	// Second wake: pause again, sink must release again.
+	go func() { pauseDone <- p.Pause() }()
+	select {
+	case <-pauseDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("second Pause never returned")
+	}
+	waitFor(exitedFile, 2)
+	p.Resume()
+	_ = srcW.Close()
+	select {
+	case err := <-pumpDone:
+		if err != nil {
+			t.Fatalf("pump: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("pump never finished")
 	}
 }
