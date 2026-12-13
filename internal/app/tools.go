@@ -464,6 +464,14 @@ func (c *Controller) endSessionFailsafe(sess *gemini.Session, minIdle, maxWait t
 			// Same drain handshake as turn-complete close: the
 			// IsPlaying heuristic alone cuts the speech tail.
 			c.playback.Drain(6 * time.Second)
+			// Re-verify session identity after Drain() so we never
+			// kill a newer conversation started during the drain window.
+			c.mu.Lock()
+			stillSame := c.session == sess && c.endSessionPending
+			c.mu.Unlock()
+			if !stillSame {
+				return
+			}
 			log.Printf("tool end_conversation: closing session (elapsed=%v)", elapsed.Round(time.Millisecond))
 			c.StopConversation()
 			return

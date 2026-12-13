@@ -201,6 +201,8 @@ type Controller struct {
 	endSessionAudioSeen bool // model audio arrived since the close was armed
 	lastModelAudioAt    time.Time
 	lastToolCallAt      time.Time
+	replyWatchdogTimer  *time.Timer
+	replyWatchdogSeq    uint64
 	activeToolCalls     int    // in-flight tool calls; defers endSessionPending close until tool reply completes
 	activePersonaPrompt string // runtime persona override (reset on session end / boot)
 	musicPausedByConv   bool   // music was paused on wake/StartConversation; resume on StopConversation
@@ -1716,38 +1718,60 @@ func (c *Controller) onGeminiInputTranscript(gen uint64, text string, interim bo
 	if !interim && c.state == StateListening {
 		c.state = StateThinking
 	}
+	// Debounce replyWatchdog: cancel any prior timer whenever new user
+	// speech arrives, and only arm a single timer per turn on !interim.
+	if c.replyWatchdogTimer != nil {
+		c.replyWatchdogTimer.Stop()
+		c.replyWatchdogTimer = nil
+	}
+	if !interim && text != "" {
+		c.replyWatchdogSeq++
+		seq := c.replyWatchdogSeq
+		c.replyWatchdogTimer = time.AfterFunc(6*time.Second, func() {
+			c.fireReplyWatchdog(gen, seq, now)
+		})
+	}
 	c.mu.Unlock()
 	c.syncLEDState()
-	if !interim && text != "" {
-		go c.replyWatchdog(gen, text, now)
-	}
 }
 
-// replyWatchdog recovers a user turn the model never answered
+// fireReplyWatchdog recovers a user turn the model never answered
 // (observed 2026-12-12 16:44: server sent interrupted ~1s after
 // the wake ack, final transcript arrived, then no model audio
-// at all until idle timeout). If neither model audio nor a
-// tool call has happened since the final transcript, the turn
-// is re-sent once as text so the model answers it. State is
-// re-checked at fire time; a late-but-alive reply suppresses
-// the nudge. This is protocol recovery, not local semantics:
-// the words are the user's own transcript, verbatim.
-func (c *Controller) replyWatchdog(gen uint64, text string, transcriptAt time.Time) {
-	time.Sleep(6 * time.Second)
+// at all until idle timeout). Debounced to one firing per turn;
+// reads the full accumulated user transcript once and re-sends it
+// as text if neither model audio nor a tool call arrived.
+func (c *Controller) fireReplyWatchdog(gen, seq uint64, transcriptAt time.Time) {
 	c.mu.Lock()
+	if seq != c.replyWatchdogSeq {
+		c.mu.Unlock()
+		return
+	}
+	c.replyWatchdogTimer = nil
 	sess := c.session
 	alive := gen == c.sessionGen && sess != nil
 	answered := c.lastModelAudioAt.After(transcriptAt) ||
 		c.lastToolCallAt.After(transcriptAt)
 	endPending := c.endSessionPending
 	st := c.state
+	var fullText string
+	if c.activeUserIdx >= 0 && c.activeUserIdx < len(c.transcripts) {
+		fullText = strings.TrimSpace(c.transcripts[c.activeUserIdx].Text)
+	} else {
+		for i := len(c.transcripts) - 1; i >= 0; i-- {
+			if c.transcripts[i].Role == "user" {
+				fullText = strings.TrimSpace(c.transcripts[i].Text)
+				break
+			}
+		}
+	}
 	c.mu.Unlock()
-	if !alive || answered || endPending ||
+	if !alive || answered || endPending || fullText == "" ||
 		st == StateIdle || st == StateSpeaking {
 		return
 	}
 	log.Printf("gemini: no reply to user turn in 6s, re-sending transcript as text")
-	if err := sess.SendText(text); err != nil {
+	if err := sess.SendText(fullText); err != nil {
 		log.Printf("warn: reply watchdog send text: %v", err)
 	}
 }
@@ -1898,13 +1922,58 @@ func (c *Controller) onGeminiGoAway(gen uint64, timeLeft string) {
 	}
 	log.Printf("gemini GoAway imminent (%s), reconnecting with session resumption...", timeLeft)
 	go func() {
-		// Re-check identity: if a newer session took over since
-		// the notice, this reconnect must not close it.
-		if !c.sessionCurrent(gen) {
+		// Atomically verify session identity and transition to StateConnecting
+		// so a newer session or Stop/Mute/BT cannot race with GoAway reconnect.
+		c.mu.Lock()
+		if gen != c.sessionGen || c.session == nil || c.muted || c.btMgr.IsActive() {
+			c.mu.Unlock()
 			return
 		}
-		c.closeSession()
-		_, _, _ = c.connectSession()
+		old := c.session
+		c.session = nil
+		c.sessionGen++
+		c.state = StateConnecting
+		if c.replyWatchdogTimer != nil {
+			c.replyWatchdogTimer.Stop()
+			c.replyWatchdogTimer = nil
+		}
+		c.mu.Unlock()
+
+		old.Close()
+		c.syncLEDState()
+		c.broadcastStatus()
+
+		if _, _, err := c.connectSession(); err != nil {
+			c.mu.Lock()
+			stillConnecting := c.state == StateConnecting
+			if stillConnecting {
+				c.state = StateIdle
+				c.setErrorLocked(err)
+			}
+			c.discardPrerollLocked()
+			c.mu.Unlock()
+			if errors.Is(err, errConnectSuperseded) && !stillConnecting {
+				c.syncLEDState()
+				c.broadcastStatus()
+				return
+			}
+			c.ledCtrl.TriggerError()
+			if c.cfgMgr.Get().Audio.ChimeEnabled {
+				c.playback.PlayChime(audio.ChimeError)
+			}
+			c.syncLEDState()
+			c.broadcastStatus()
+			return
+		}
+
+		c.mu.Lock()
+		if c.state == StateConnecting {
+			c.state = StateListening
+		}
+		c.bumpActivityLocked("goaway-reconnect")
+		c.flushPrerollLocked(c.session)
+		c.mu.Unlock()
+		c.syncLEDState()
 		c.broadcastStatus()
 	}()
 }

@@ -188,7 +188,12 @@ func Connect(ctx context.Context, cfg ClientConfig, cb Callbacks) (*Session, Con
 		}
 	}
 	stats.SetupDuration = time.Since(setupStart)
-	_ = conn.SetReadDeadline(time.Time{})
+	const wsReadTimeout = 65 * time.Second
+	_ = conn.SetReadDeadline(time.Now().Add(wsReadTimeout))
+	conn.SetPongHandler(func(string) error {
+		_ = conn.SetReadDeadline(time.Now().Add(wsReadTimeout))
+		return nil
+	})
 
 	go s.writeLoop()
 	go s.readLoop()
@@ -279,6 +284,7 @@ func (s *Session) writeLoop() {
 			return
 		case pcm := <-s.audioCh:
 			if err := s.writeJSON(BuildAudioMessage(pcm)); err != nil {
+				_ = s.conn.Close()
 				return
 			}
 		case <-pingTicker.C:
@@ -286,6 +292,7 @@ func (s *Session) writeLoop() {
 			err := s.conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(5*time.Second))
 			s.writeMu.Unlock()
 			if err != nil {
+				_ = s.conn.Close()
 				return
 			}
 		}
@@ -315,6 +322,7 @@ func (s *Session) readLoop() {
 				return
 			}
 		}
+		_ = s.conn.SetReadDeadline(time.Now().Add(65 * time.Second))
 
 		var msg ServerMessage
 		if err := json.Unmarshal(data, &msg); err != nil {
