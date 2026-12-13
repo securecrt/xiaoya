@@ -217,6 +217,7 @@ type Controller struct {
 	taskRestoreVol      int                // >=0 when a scheduled task temporarily boosted volume
 	volFadeGen          uint64             // bumped by every volume change outside the fader; cancels any in-flight fade
 	micHoldUntil        time.Time
+	echoGateHoldUntil   time.Time
 	// preroll buffers tap frames from a wake/manual start until the
 	// session can hear (setupComplete, plus the wake ack when one
 	// runs); nil when the mic routes live. See preroll.go.
@@ -1587,10 +1588,24 @@ func (c *Controller) onMicFrame(f wake.Frame) {
 		return
 	}
 
-	// Full duplex: AEC-cleaned mic audio goes to Gemini even
-	// while our own playback sounds (barge-in). holdMic only
-	// covers the local wake-ack chime.
-	if holdMic {
+	// Half-duplex echo gate (default ON): send silence while our own
+	// TTS playback is active (+300ms reverb tail) so residual echo at
+	// high volume cannot trigger Gemini self-interruption loops.
+	echoGated := false
+	if c.cfgMgr.Get().Audio.EchoGateEnabled() {
+		now := time.Now()
+		speaking := st == StateSpeaking || c.playback.IsPlaying()
+		c.mu.Lock()
+		if speaking {
+			c.echoGateHoldUntil = now.Add(300 * time.Millisecond)
+			echoGated = true
+		} else if now.Before(c.echoGateHoldUntil) {
+			echoGated = true
+		}
+		c.mu.Unlock()
+	}
+
+	if holdMic || echoGated {
 		if err := sess.SendAudio(make([]byte, len(f.PCM))); err != nil {
 			log.Printf("warn: send audio to gemini: %v", err)
 		}

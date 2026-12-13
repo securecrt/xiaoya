@@ -402,6 +402,10 @@
         <input id="chimeEnabled" type="checkbox" />
       </div>
       <div class="switch-row">
+        <span>播报防回声自打断 (半双工，推荐开启)</span>
+        <input id="echoGate" type="checkbox" />
+      </div>
+      <div class="switch-row">
         <span>开机音效 (Gemini 联网就绪后播放 startup0)</span>
         <input id="greetingEnabled" type="checkbox" />
       </div>
@@ -1419,6 +1423,7 @@ function populateForm(s) {
 
   const a = s.config.audio;
   document.getElementById('chimeEnabled').checked = !!a.chime_enabled;
+  document.getElementById('echoGate').checked = a.echo_gate !== false;
   document.getElementById('greetingEnabled').checked = !!a.greeting_enabled;
   document.getElementById('wakeAckEnabled').checked = !!a.wake_ack_enabled;
   document.getElementById('wakeAckText').value = a.wake_ack_text || '';
@@ -1485,6 +1490,7 @@ async function saveConfig() {
     },
     audio: {
       volume: volActual !== null ? volActual : parseInt(document.getElementById('volSlider').value, 10),
+      echo_gate: document.getElementById('echoGate').checked,
       chime_enabled: document.getElementById('chimeEnabled').checked,
       greeting_enabled: document.getElementById('greetingEnabled').checked,
       greeting_text: currentSnap ? (currentSnap.config.audio.greeting_text || '') : '',

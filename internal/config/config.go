@@ -62,9 +62,10 @@ type AudioConfig struct {
 	// MixerControl is the amixer control name for volume
 	// ("AD82584F Master" on this hardware).
 	MixerControl string `json:"mixer_control"`
-	// No echo gate: full duplex. Playback echo is cancelled by
-	// the wake daemon AEC (SpeexDSP) before audio reaches here;
-	// a half-duplex silence gate would defeat barge-in.
+	// EchoGate mutes mic audio sent to Gemini while the speaker is
+	// playing TTS (plus a 300ms reverb tail) so residual echo at high
+	// volume never triggers self-interruption loops. Nil defaults true.
+	EchoGate *bool `json:"echo_gate,omitempty"`
 	// PrerollSeedMs seeds wake pre-roll from the rolling frame
 	// ring so speech overlapping the wake word is not lost.
 	PrerollSeedMs   int    `json:"preroll_seed_ms"`
@@ -79,6 +80,12 @@ type AudioConfig struct {
 	WakeAckEnabled bool   `json:"wake_ack_enabled"`
 	WakeAckText    string `json:"wake_ack_text"`
 	AlarmSound     string `json:"alarm_sound"`
+}
+
+// EchoGateEnabled reports whether half-duplex echo gating during TTS
+// playback is active. Defaults to true when unset in config.json.
+func (a AudioConfig) EchoGateEnabled() bool {
+	return a.EchoGate == nil || *a.EchoGate
 }
 
 // LEDConfig drives the 12-LED RGB ring (36 SN3236 channels):
