@@ -179,8 +179,7 @@ type Controller struct {
 	lastWakeKeyword string
 	lastWakeAt      time.Time
 
-	mu      sync.Mutex
-	booting bool
+	mu sync.Mutex
 	// connectMu single-flights connectSession: only one dial (with
 	// its downgrade retries) runs at a time, so two starters can
 	// never race two sessions into c.session. It is never held
@@ -430,12 +429,9 @@ func NewController(cfgMgr *config.Manager, hardwareEnabled bool) *Controller {
 }
 
 func (c *Controller) Start() {
-	if c.cfgMgr.Get().Audio.GreetingEnabled {
-		c.mu.Lock()
-		c.booting = true
-		c.mu.Unlock()
+	if !c.cfgMgr.Get().Audio.GreetingEnabled {
+		c.ledCtrl.Start()
 	}
-	c.ledCtrl.Start()
 	c.playback.Start()
 	// The wake daemon is the only mic path: it brings wake hits
 	// and streams AEC-cleaned audio (see onMicFrame for the
@@ -1222,10 +1218,7 @@ const startupSound = "/usr/local/share/sounds/startup0.wav"
 
 func (c *Controller) playStartupGreeting() {
 	defer func() {
-		c.mu.Lock()
-		c.booting = false
-		c.mu.Unlock()
-		c.syncLEDState()
+		c.ledCtrl.Start()
 		select {
 		case <-c.stopCh:
 		default:
@@ -2450,10 +2443,12 @@ func (c *Controller) wakeAckConfigured() bool {
 func (c *Controller) syncLEDState() {
 	c.mu.Lock()
 	st := c.state
-	booting := c.booting
 	alarming := c.alarming
 	closing := c.endSessionPending && st != StateSpeaking && st != StateIdle
 	c.mu.Unlock()
+	if st != StateIdle || alarming || closing {
+		c.ledCtrl.Start()
+	}
 	if alarming {
 		c.ledCtrl.SetState(led.StateAlarming)
 		return
@@ -2464,10 +2459,6 @@ func (c *Controller) syncLEDState() {
 	}
 	if st == StateIdle && c.musicPlayer != nil && c.musicPlayer.IsActive() {
 		c.ledCtrl.SetState(led.StateMusic)
-		return
-	}
-	if st == StateIdle && booting {
-		c.ledCtrl.SetState(led.StateBooting)
 		return
 	}
 	c.ledCtrl.SetState(led.State(st))
