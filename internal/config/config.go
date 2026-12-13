@@ -100,9 +100,11 @@ type LEDConfig struct {
 // (小雅小雅) starts a conversation.
 type WakeWordConfig struct {
 	Enabled bool `json:"enabled"`
-	// SherpaConfirm: true (default) = mww trigger must be
-	// confirmed by sherpa secondary confirmation in the daemon
-	// (lazy-loaded there); false = pure microWakeWord direct.
+	// SherpaConfirm: true = mww trigger must be confirmed by
+	// sherpa secondary confirmation in the daemon (lazy-loaded
+	// there); false (default) = pure microWakeWord direct.
+	// Default off: the wake decision is mww alone unless the
+	// user explicitly enables confirmation in the web UI.
 	SherpaConfirm bool `json:"sherpa_confirm"`
 	// WakeRecord: true (default) = daemon auto-records each
 	// wake clip (trigger beam + mono) for training data.
@@ -233,7 +235,7 @@ func DefaultConfig() Config {
 		},
 		WakeWord: WakeWordConfig{
 			Enabled:       true,
-			SherpaConfirm: true,
+			SherpaConfirm: false,
 			WakeRecord:    true,
 			FrontendMode:  "xiaoya",
 		},

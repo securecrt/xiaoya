@@ -197,7 +197,10 @@ type Controller struct {
 	state               State
 	muted               bool
 	wakeAckActive       bool
-	endSessionPending   bool   // end_conversation / one-shot task; close at turn end (see tools.go)
+	endSessionPending   bool // end_conversation / one-shot task; close at turn end (see tools.go)
+	endSessionAudioSeen bool // model audio arrived since the close was armed
+	lastModelAudioAt    time.Time
+	lastToolCallAt      time.Time
 	activeToolCalls     int    // in-flight tool calls; defers endSessionPending close until tool reply completes
 	activePersonaPrompt string // runtime persona override (reset on session end / boot)
 	musicPausedByConv   bool   // music was paused on wake/StartConversation; resume on StopConversation
@@ -1678,6 +1681,10 @@ func (c *Controller) onGeminiAudio(gen uint64, pcm24k []byte) {
 			tag = tr.playbackTag()
 		}
 	}
+	c.lastModelAudioAt = now
+	if c.endSessionPending {
+		c.endSessionAudioSeen = true
+	}
 	if c.session != nil && c.state != StateBluetooth && c.state != StateMuted {
 		c.state = StateSpeaking
 		c.bumpActivityLocked("model-audio")
@@ -1711,6 +1718,38 @@ func (c *Controller) onGeminiInputTranscript(gen uint64, text string, interim bo
 	}
 	c.mu.Unlock()
 	c.syncLEDState()
+	if !interim && text != "" {
+		go c.replyWatchdog(gen, text, now)
+	}
+}
+
+// replyWatchdog recovers a user turn the model never answered
+// (observed 2026-12-12 16:44: server sent interrupted ~1s after
+// the wake ack, final transcript arrived, then no model audio
+// at all until idle timeout). If neither model audio nor a
+// tool call has happened since the final transcript, the turn
+// is re-sent once as text so the model answers it. State is
+// re-checked at fire time; a late-but-alive reply suppresses
+// the nudge. This is protocol recovery, not local semantics:
+// the words are the user's own transcript, verbatim.
+func (c *Controller) replyWatchdog(gen uint64, text string, transcriptAt time.Time) {
+	time.Sleep(6 * time.Second)
+	c.mu.Lock()
+	sess := c.session
+	alive := gen == c.sessionGen && sess != nil
+	answered := c.lastModelAudioAt.After(transcriptAt) ||
+		c.lastToolCallAt.After(transcriptAt)
+	endPending := c.endSessionPending
+	st := c.state
+	c.mu.Unlock()
+	if !alive || answered || endPending ||
+		st == StateIdle || st == StateSpeaking {
+		return
+	}
+	log.Printf("gemini: no reply to user turn in 6s, re-sending transcript as text")
+	if err := sess.SendText(text); err != nil {
+		log.Printf("warn: reply watchdog send text: %v", err)
+	}
 }
 
 func (c *Controller) onGeminiOutputTranscript(gen uint64, text string) {
