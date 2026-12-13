@@ -711,6 +711,32 @@ func (sp *sinkProc) exited() (error, bool) {
 // a real failure and must surface, not freeze the session.
 const sinkRetryWindow = 10 * time.Second
 
+// fadeInTotalFrames is the music fade-in length: 400 ms at
+// 48 kHz stereo.
+const fadeInTotalFrames = 48000 * 400 / 1000
+
+// applyFadeIn scales s16le stereo PCM by a linear ramp that
+// reaches unity fadeInTotalFrames after the sink (re)opened.
+// remaining is frames left in the ramp before this chunk; the
+// returned value is what remains after it. Input is not mutated
+// (write retries reuse the chunk).
+func applyFadeIn(pcm []byte, remaining int) ([]byte, int) {
+	frames := len(pcm) / 4
+	out := make([]byte, len(pcm))
+	copy(out, pcm)
+	for i := 0; i < frames && remaining > 0; i++ {
+		gain := 1 - float64(remaining)/fadeInTotalFrames
+		for ch := 0; ch < 2; ch++ {
+			off := i*4 + ch*2
+			v := int16(binary.LittleEndian.Uint16(out[off:]))
+			binary.LittleEndian.PutUint16(out[off:],
+				uint16(int16(float64(v)*gain)))
+		}
+		remaining--
+	}
+	return out, remaining
+}
+
 func (p *LocalPlayer) pumpPCM(ctx context.Context, s *playSession, src io.Reader, resamp *resampler, analyzer *spectrumAnalyzer) error {
 	type readResult struct {
 		data []byte
@@ -736,6 +762,13 @@ func (p *LocalPlayer) pumpPCM(ctx context.Context, s *playSession, src io.Reader
 		}
 	}()
 	var sink *sinkProc
+	// fadeInFrames counts down a short gain ramp applied whenever
+	// audio (re)starts on a fresh sink: track start, resume after
+	// a conversation pause, seek. Music resuming at full level
+	// the instant speech ends sounds abrupt; 400 ms is long
+	// enough to soften the edge, short enough not to feel like
+	// the volume is wrong.
+	fadeInFrames := 0
 	closeSink := func() {
 		if sink != nil {
 			_ = sink.close()
@@ -746,6 +779,9 @@ func (p *LocalPlayer) pumpPCM(ctx context.Context, s *playSession, src io.Reader
 	write := func(pcm []byte) error {
 		if len(pcm) == 0 {
 			return nil
+		}
+		if fadeInFrames > 0 {
+			pcm, fadeInFrames = applyFadeIn(pcm, fadeInFrames)
 		}
 		var retryDeadline time.Time
 		for {
@@ -759,6 +795,7 @@ func (p *LocalPlayer) pumpPCM(ctx context.Context, s *playSession, src io.Reader
 				return ctx.Err()
 			}
 			if sink == nil {
+				fadeInFrames = fadeInTotalFrames
 				sp, err := openSink(ctx)
 				if err != nil {
 					return err

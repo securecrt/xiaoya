@@ -426,6 +426,9 @@ func (c *Controller) endSessionFailsafe(sess *gemini.Session, minIdle, maxWait t
 		}
 		elapsed := time.Since(armedAt)
 		if elapsed >= maxWait || (activeTools == 0 && elapsed >= minIdle && st != StateSpeaking && !c.playback.IsPlaying()) {
+			// Same drain handshake as turn-complete close: the
+			// IsPlaying heuristic alone cuts the speech tail.
+			c.playback.Drain(6 * time.Second)
 			log.Printf("tool end_conversation: closing session (elapsed=%v)", elapsed.Round(time.Millisecond))
 			c.StopConversation()
 			return

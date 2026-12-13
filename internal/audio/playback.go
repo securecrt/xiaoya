@@ -42,6 +42,11 @@ type queueItem struct {
 	pcm []byte
 	tag string
 	gen uint64
+	// drain, when non-nil, marks a Drain barrier: the loop closes
+	// it after every chunk queued before it has been written and
+	// the sink process has exited (stdin EOF drains the device
+	// buffer), i.e. the audio has actually finished playing.
+	drain chan struct{}
 }
 
 // errStaleChunk marks a chunk invalidated by Flush before the loop
@@ -171,7 +176,10 @@ func (p *Playback) writePCM(pcm []byte, tag string) {
 func (p *Playback) Flush() {
 	for {
 		select {
-		case <-p.queue:
+		case item := <-p.queue:
+			if item.drain != nil {
+				close(item.drain)
+			}
 		default:
 			goto drained
 		}
@@ -209,6 +217,42 @@ func (p *Playback) IsPlaying() bool {
 		return false
 	}
 	return true
+}
+
+// Drain blocks until every chunk queued before the call has
+// actually finished playing: a barrier item rides the FIFO queue,
+// and when the loop reaches it, it closes the sink stdin and waits
+// for the sink process to exit, which only happens after the
+// device buffer has drained. This is the handshake session close
+// must use; IsPlaying is a heuristic (enqueue time plus a tail)
+// and returns early while up to a pipe buffer of audio is still
+// unplayed, truncating farewell speech. Returns false on timeout
+// or when playback is stopped/flushed first (also unblocks).
+func (p *Playback) Drain(timeout time.Duration) bool {
+	p.mu.Lock()
+	if p.stopped || !p.started {
+		p.mu.Unlock()
+		return true
+	}
+	gen := p.gen
+	p.mu.Unlock()
+	done := make(chan struct{})
+	item := queueItem{gen: gen, drain: done}
+	select {
+	case p.queue <- item:
+	case <-p.stopCh:
+		return false
+	case <-time.After(timeout):
+		return false
+	}
+	select {
+	case <-done:
+		return true
+	case <-p.stopCh:
+		return false
+	case <-time.After(timeout):
+		return false
+	}
 }
 
 // OutputLevel returns the normalized RMS level (0..1) of the latest playback chunk.
@@ -256,6 +300,21 @@ func (p *Playback) loop() {
 			p.closeProcess()
 			return
 		case item := <-p.queue:
+			if item.drain != nil {
+				// Barrier reached: everything before it is in the
+				// sink. Closing stdin lets the sink drain the
+				// device buffer and exit; that exit is the proof
+				// playback finished. A stale barrier (flushed)
+				// must not close a newer generation sink.
+				p.mu.Lock()
+				stale := item.gen != p.gen
+				p.mu.Unlock()
+				if !stale {
+					p.closeProcess()
+				}
+				close(item.drain)
+				continue
+			}
 			if err := p.writeToSink(item); err != nil {
 				if !errors.Is(err, errStaleChunk) {
 					p.closeProcess()

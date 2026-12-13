@@ -97,3 +97,42 @@ func TestPlaybackStartStopLifecycle(t *testing.T) {
 		t.Fatal("WritePCM after Stop queued audio")
 	}
 }
+
+// Drain must wait for the FIFO barrier: with the loop not running
+// the barrier cannot be reached, so Drain times out instead of
+// reporting drained early (the farewell-truncation bug). Flush
+// dropping the barrier must unblock the waiter.
+func TestDrainBarrierAndFlush(t *testing.T) {
+	p := NewPlayback()
+	p.started = true // pretend loop exists; do not run it
+	if p.Drain(100 * time.Millisecond) {
+		t.Fatal("Drain reported drained with barrier still queued")
+	}
+	done := make(chan bool, 1)
+	go func() { done <- p.Drain(5 * time.Second) }()
+	// Wait for the barrier to land in the queue, then Flush.
+	deadline := time.Now().Add(2 * time.Second)
+	for len(p.queue) < 2 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	p.Flush()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Flush did not unblock Drain")
+	}
+}
+
+// Drain on a running loop with no audio returns promptly, and
+// Drain before Start is a no-op success.
+func TestDrainIdle(t *testing.T) {
+	p := NewPlayback()
+	if !p.Drain(time.Second) {
+		t.Fatal("Drain before Start should succeed")
+	}
+	p.Start()
+	defer p.Stop()
+	if !p.Drain(2 * time.Second) {
+		t.Fatal("Drain on idle loop should succeed")
+	}
+}

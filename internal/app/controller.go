@@ -866,7 +866,11 @@ func (c *Controller) StopConversation() {
 	c.musicPausedByConv = false
 	c.mu.Unlock()
 
-	if c.cfgMgr.Get().Audio.ChimeEnabled && !c.btMgr.IsActive() {
+	// When music resumes it is the transition signal itself; a
+	// stop chime first would grab the single playback device,
+	// make the music sink die busy and retry, and sound abrupt
+	// between the farewell and the music.
+	if c.cfgMgr.Get().Audio.ChimeEnabled && !c.btMgr.IsActive() && !resumeMusic {
 		c.playback.PlayChime(audio.ChimeStop)
 	}
 	if resumeMusic {
@@ -1780,18 +1784,13 @@ func (c *Controller) closeAfterPlayback(sess *gemini.Session) {
 	if sess == nil {
 		return
 	}
-	deadline := time.Now().Add(6 * time.Second)
-	for time.Now().Before(deadline) {
-		c.mu.Lock()
-		cur := c.session
-		c.mu.Unlock()
-		if cur != sess {
-			return
-		}
-		if !c.playback.IsPlaying() {
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
+	// True drain handshake: returns only after the sink process
+	// exited, i.e. the farewell tail has left the device buffer.
+	// Polling IsPlaying here truncated the last words: it is an
+	// enqueue-time heuristic and goes false while a pipe buffer
+	// of speech is still unplayed.
+	if !c.playback.Drain(6 * time.Second) {
+		log.Printf("tool end_conversation: playback drain timed out, closing anyway")
 	}
 	c.mu.Lock()
 	cur := c.session
