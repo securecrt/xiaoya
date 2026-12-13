@@ -9,7 +9,7 @@ func TestShouldEchoGateModes(t *testing.T) {
 	if gate, _ := shouldEchoGate(echoGateInput{Mode: "on", VolumeRaw: 140}); !gate {
 		t.Fatalf("mode=on must gate")
 	}
-	if gate, _ := shouldEchoGate(echoGateInput{Mode: "off", VolumeRaw: 220, Latched: true}); gate {
+	if gate, _ := shouldEchoGate(echoGateInput{Mode: "off", VolumeRaw: 240, Latched: true}); gate {
 		t.Fatalf("mode=off must not gate")
 	}
 }
@@ -17,33 +17,20 @@ func TestShouldEchoGateModes(t *testing.T) {
 func TestShouldEchoGateAdaptiveSignals(t *testing.T) {
 	base := echoGateInput{
 		Mode:          "auto",
-		VolumeRaw:     165,
+		VolumeRaw:     220, // max valid linear volume stays full-duplex
 		WakeConnected: true,
 		AEC:           "engaged",
-		ErleWinDB:     14.5,
-		ErleCumDB:     12.0,
+		ErleWinDB:     5.3,
+		ErleCumDB:     2.9,
 	}
 	if gate, why := shouldEchoGate(base); gate {
-		t.Fatalf("healthy low-vol AEC should stay full-duplex, got gate=true (%s)", why)
+		t.Fatalf("valid 120..220 range with AEC engaged should stay full-duplex, got gate=true (%s)", why)
 	}
 
-	highVol := base
-	highVol.VolumeRaw = 180
-	if gate, why := shouldEchoGate(highVol); !gate || why != "high-volume" {
-		t.Fatalf("high volume should gate, got (%v, %q)", gate, why)
-	}
-
-	lowERLE := base
-	lowERLE.ErleWinDB = 2.1
-	if gate, why := shouldEchoGate(lowERLE); !gate || why != "low-erle-win" {
-		t.Fatalf("low erle_win should gate, got (%v, %q)", gate, why)
-	}
-
-	lowCum := base
-	lowCum.ErleWinDB = 0
-	lowCum.ErleCumDB = 5.5
-	if gate, why := shouldEchoGate(lowCum); !gate || why != "low-erle-cum" {
-		t.Fatalf("low erle_cum with zero window should gate, got (%v, %q)", gate, why)
+	overdrive := base
+	overdrive.VolumeRaw = 221
+	if gate, why := shouldEchoGate(overdrive); !gate || why != "high-volume" {
+		t.Fatalf("volume > 220 should gate, got (%v, %q)", gate, why)
 	}
 
 	aecOff := base
@@ -66,23 +53,24 @@ func TestEchoInterruptTracker(t *testing.T) {
 	if tr.record(t0) {
 		t.Fatalf("first interrupt should not latch")
 	}
-	// Outside 15s window resets count.
-	if tr.record(t0.Add(20 * time.Second)) {
+	// Outside 10s window resets count.
+	if tr.record(t0.Add(12 * time.Second)) {
 		t.Fatalf("interrupt after window should reset, not latch")
 	}
-	// Second interrupt within 15s latches.
-	if !tr.record(t0.Add(25 * time.Second)) {
-		t.Fatalf("second interrupt within 15s should latch")
+	// Second interrupt within 10s latches for 20s.
+	tLatch := t0.Add(16 * time.Second)
+	if !tr.record(tLatch) {
+		t.Fatalf("second interrupt within 10s should latch")
 	}
-	if !tr.latched {
-		t.Fatalf("expected latched=true")
+	if !tr.isLatched(tLatch.Add(5 * time.Second)) {
+		t.Fatalf("expected latched=true inside cooldown")
 	}
-	// Subsequent calls do not re-trigger transition.
-	if tr.record(t0.Add(26 * time.Second)) {
-		t.Fatalf("already latched should return false")
+	// Auto-recovers after echoInterruptLatchDuration (20s).
+	if tr.isLatched(tLatch.Add(21 * time.Second)) {
+		t.Fatalf("expected latch to auto-expire after 20s")
 	}
 	tr.reset()
-	if tr.latched || tr.count != 0 {
+	if tr.isLatched(tLatch) || tr.count != 0 {
 		t.Fatalf("reset should clear state")
 	}
 }

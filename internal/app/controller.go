@@ -219,6 +219,8 @@ type Controller struct {
 	micHoldUntil        time.Time
 	echoGateHoldUntil   time.Time
 	echoInterrupts      echoInterruptTracker
+	bargeInDropAudio    bool      // drops trailing TTS chunks after local wake-word barge-in
+	bargeInAt           time.Time // timestamp of last local wake-word barge-in
 	// preroll buffers tap frames from a wake/manual start until the
 	// session can hear (setupComplete, plus the wake ack when one
 	// runs); nil when the mic routes live. See preroll.go.
@@ -871,6 +873,8 @@ func (c *Controller) StopConversation() {
 	c.activePersonaPrompt = ""
 	c.echoInterrupts.reset()
 	c.echoGateHoldUntil = time.Time{}
+	c.bargeInDropAudio = false
+	c.bargeInAt = time.Time{}
 	resumeMusic := c.musicPausedByConv && !c.btMgr.IsActive() && c.musicClient.Configured()
 	c.musicPausedByConv = false
 	c.mu.Unlock()
@@ -1604,7 +1608,7 @@ func (c *Controller) onMicFrame(f wake.Frame) {
 	speaking := st == StateSpeaking || c.playback.IsPlaying()
 	c.mu.Lock()
 	volRaw := c.volume
-	latched := c.echoInterrupts.latched
+	latched := c.echoInterrupts.isLatched(now)
 	wantGate, _ := shouldEchoGate(echoGateInput{
 		Mode:          mode,
 		VolumeRaw:     volRaw,
@@ -1712,6 +1716,10 @@ func (c *Controller) onGeminiAudio(gen uint64, pcm24k []byte) {
 		c.mu.Unlock()
 		return // late audio from a superseded session: never play it
 	}
+	if c.bargeInDropAudio {
+		c.mu.Unlock()
+		return // trailing TTS chunk from the turn the user just barged in on
+	}
 	if tr := c.activeLatencyTraceLocked(); tr != nil {
 		if c.lastLatency.FirstAudioMs < 0 {
 			c.lastLatency.FirstAudioMs = tr.since(now)
@@ -1746,6 +1754,7 @@ func (c *Controller) onGeminiInputTranscript(gen uint64, text string, interim bo
 		c.mu.Unlock()
 		return
 	}
+	c.bargeInDropAudio = false
 	if tr := c.activeLatencyTraceLocked(); tr != nil && c.lastLatency.FirstTranscriptMs < 0 {
 		c.lastLatency.FirstTranscriptMs = tr.since(now)
 	}
@@ -1839,9 +1848,11 @@ func (c *Controller) onGeminiInterrupted(gen uint64) {
 		return
 	}
 	now := time.Now()
-	if wasPlaying || c.state == StateSpeaking || now.Sub(c.lastModelAudioAt) < 1500*time.Millisecond {
+	c.bargeInDropAudio = false
+	userBargeIn := !c.bargeInAt.IsZero() && now.Sub(c.bargeInAt) < 3*time.Second
+	if !userBargeIn && (wasPlaying || c.state == StateSpeaking || now.Sub(c.lastModelAudioAt) < 1500*time.Millisecond) {
 		if c.echoInterrupts.record(now) {
-			log.Printf("echo gate: auto-latched half-duplex for this session after repeated interrupts")
+			log.Printf("echo gate: auto-latched half-duplex for %s after repeated interrupts", echoInterruptLatchDuration)
 		}
 	}
 	c.activeModelIdx = -1
@@ -1865,6 +1876,7 @@ func (c *Controller) onGeminiTurnComplete(gen uint64, interactionStatus string) 
 	}
 	c.activeUserIdx = -1
 	c.activeModelIdx = -1
+	c.bargeInDropAudio = false
 	c.lastTurnDoneAt = time.Now()
 	c.bumpActivityLocked("turn")
 	// Local wake ack needs no turn-complete handling: it is device
@@ -2364,11 +2376,28 @@ func (c *Controller) onWakeWord(keyword string) {
 	c.mu.Lock()
 	if c.session != nil || c.state == StateConnecting ||
 		c.state == StateListening || c.state == StateSpeaking {
-		// A conversation already owns the mic. Frontends that
-		// keep recognizing mid-session (turenproc) must not
-		// re-trigger: no broadcast, no alarm stop, no state
-		// churn. xiaoya-frontend stops detection itself via
-		// SetMode("session"); this is the shared backstop.
+		// Commercial-style wake-word barge-in: if the speaker is
+		// currently talking, immediately flush playback, discard
+		// trailing chunks of the interrupted turn, clear any active
+		// echo-gate latch, and open the mic for the user.
+		if c.session != nil && !c.muted && (c.state == StateSpeaking || c.playback.IsPlaying()) {
+			c.bargeInDropAudio = true
+			c.bargeInAt = origin
+			c.echoGateHoldUntil = time.Time{}
+			c.echoInterrupts.reset()
+			c.activeModelIdx = -1
+			c.state = StateListening
+			c.lastWakeKeyword = keyword
+			c.lastWakeAt = origin
+			c.bumpActivityLocked("wake-bargein")
+			c.mu.Unlock()
+			log.Printf("wake word barge-in: %q, flushing playback and opening mic", keyword)
+			c.playback.Flush()
+			c.syncLEDState()
+			c.broadcast("wake", map[string]any{"keyword": keyword, "barge_in": true})
+			c.broadcastStatus()
+			return
+		}
 		c.mu.Unlock()
 		log.Printf("wake word ignored (session active): %q", keyword)
 		return
