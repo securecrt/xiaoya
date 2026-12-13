@@ -243,8 +243,9 @@ func BuildSetupMessage(opts SetupOptions) SetupMessage {
 		OutputAudioTranscription: &AudioTranscriptionConfig{},
 		RealtimeInputConfig: &RealtimeInputConfig{
 			AutomaticActivityDetection: &AutomaticActivityDetection{
-				EndOfSpeechSensitivity: "END_SENSITIVITY_LOW",
-				SilenceDurationMs:      1200,
+				StartOfSpeechSensitivity: "START_SENSITIVITY_HIGH",
+				EndOfSpeechSensitivity:   "END_SENSITIVITY_LOW",
+				SilenceDurationMs:        1200,
 			},
 		},
 		ContextWindowCompression: &ContextWindowCompression{SlidingWindow: &SlidingWindow{}},
