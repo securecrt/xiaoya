@@ -83,6 +83,15 @@ type AudioConfig struct {
 	WakeAckEnabled bool   `json:"wake_ack_enabled"`
 	WakeAckText    string `json:"wake_ack_text"`
 	AlarmSound     string `json:"alarm_sound"`
+	AECEngine      string `json:"aec_engine,omitempty"` // "speex" (default) | "webrtc"
+}
+
+// EffectiveAECEngine returns "speex" or "webrtc" (defaults to "speex").
+func (a AudioConfig) EffectiveAECEngine() string {
+	if strings.EqualFold(strings.TrimSpace(a.AECEngine), "webrtc") {
+		return "webrtc"
+	}
+	return "speex"
 }
 
 // EffectiveEchoGateMode returns "auto", "on", or "off" (defaults to "auto").

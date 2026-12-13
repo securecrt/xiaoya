@@ -159,6 +159,13 @@ func (c *Client) SetVolume(raw int) {
 	c.writeFrame(msgControl, 0, payload)
 }
 
+// SetAECEngine switches the daemon's session AEC backend live
+// ("speex" or "webrtc").
+func (c *Client) SetAECEngine(engine string) {
+	payload, _ := json.Marshal(map[string]string{"cmd": "set_aec_engine", "engine": engine})
+	c.writeFrame(msgControl, 0, payload)
+}
+
 // SetSherpaConfirm toggles the daemon's optional sherpa
 // secondary confirmation (default off = pure microWakeWord).
 func (c *Client) SetSherpaConfirm(enabled bool) {

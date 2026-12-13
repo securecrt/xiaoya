@@ -171,6 +171,7 @@ type Controller struct {
 	lastSherpaConfirm *bool
 	lastWakeRecord    *bool
 	lastWakeVolume    *int
+	lastAECEngine     string
 	musicClient       *music.Client
 	musicPlayer       *music.LocalPlayer
 	taskMgr           *tasks.Manager
@@ -2628,6 +2629,7 @@ func (c *Controller) syncWakeMode() {
 		c.lastSherpaConfirm = nil
 		c.lastWakeRecord = nil
 		c.lastWakeVolume = nil
+		c.lastAECEngine = ""
 		c.mu.Unlock()
 		return
 	}
@@ -2665,6 +2667,16 @@ func (c *Controller) syncWakeMode() {
 	c.mu.Unlock()
 	if volChanged {
 		c.wakeClient.SetVolume(volNow)
+	}
+	aecEngine := c.cfgMgr.Get().Audio.EffectiveAECEngine()
+	c.mu.Lock()
+	aecChanged := c.lastAECEngine != aecEngine
+	if aecChanged {
+		c.lastAECEngine = aecEngine
+	}
+	c.mu.Unlock()
+	if aecChanged {
+		c.wakeClient.SetAECEngine(aecEngine)
 	}
 	c.mu.Lock()
 	mode := "idle"

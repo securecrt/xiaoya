@@ -402,6 +402,13 @@
         <input id="chimeEnabled" type="checkbox" />
       </div>
       <div class="switch-row">
+        <span>回声消除引擎 (AEC)</span>
+        <select id="aecEngine" style="width:auto;min-width:190px;">
+          <option value="speex">SpeexDSP (默认)</option>
+          <option value="webrtc">WebRTC AEC3 (非线性增强)</option>
+        </select>
+      </div>
+      <div class="switch-row">
         <span>开机音效 (Gemini 联网就绪后播放 startup0)</span>
         <input id="greetingEnabled" type="checkbox" />
       </div>
@@ -1419,6 +1426,7 @@ function populateForm(s) {
 
   const a = s.config.audio;
   document.getElementById('chimeEnabled').checked = !!a.chime_enabled;
+  document.getElementById('aecEngine').value = (a.aec_engine === 'webrtc') ? 'webrtc' : 'speex';
   document.getElementById('greetingEnabled').checked = !!a.greeting_enabled;
   document.getElementById('wakeAckEnabled').checked = !!a.wake_ack_enabled;
   document.getElementById('wakeAckText').value = a.wake_ack_text || '';
@@ -1485,6 +1493,7 @@ async function saveConfig() {
     },
     audio: {
       volume: volActual !== null ? volActual : parseInt(document.getElementById('volSlider').value, 10),
+      aec_engine: document.getElementById('aecEngine').value,
       chime_enabled: document.getElementById('chimeEnabled').checked,
       greeting_enabled: document.getElementById('greetingEnabled').checked,
       greeting_text: currentSnap ? (currentSnap.config.audio.greeting_text || '') : '',
