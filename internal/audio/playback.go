@@ -189,7 +189,10 @@ func (p *Playback) writePCM(pcm []byte, tag string) {
 	default:
 		// Drop oldest packet if severely backlogged to preserve realtime feel.
 		select {
-		case <-p.queue:
+		case dropped := <-p.queue:
+			if dropped.drain != nil {
+				close(dropped.drain)
+			}
 		default:
 		}
 		select {

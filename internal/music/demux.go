@@ -104,15 +104,33 @@ func findBox(buf []byte, boxes []mp4Box, typ string) (mp4Box, bool) {
 
 // parseMoov parses a complete moov box payload (buf[0] is the first
 // payload byte; absolute file offsets in stco are used as-is).
+// Iterates all trak boxes so cover-art or video tracks preceding the
+// audio track do not cause demux failure.
 func parseMoov(buf []byte) (*mp4Demux, error) {
 	top, err := parseBoxes(buf, 0)
 	if err != nil {
 		return nil, err
 	}
-	trak, ok := findBox(buf, top, "trak")
-	if !ok {
+	var lastErr error
+	foundTrak := false
+	for _, box := range top {
+		if box.typ != "trak" {
+			continue
+		}
+		foundTrak = true
+		d, err := parseAudioTrak(buf, box)
+		if err == nil {
+			return d, nil
+		}
+		lastErr = err
+	}
+	if !foundTrak {
 		return nil, fmt.Errorf("music demux: no trak")
 	}
+	return nil, lastErr
+}
+
+func parseAudioTrak(buf []byte, trak mp4Box) (*mp4Demux, error) {
 	d := &mp4Demux{profile: 2, channels: 2}
 
 	// Walk trak > mdia > minf > stbl, collecting mdhd timescale on
@@ -304,9 +322,20 @@ func (d *mp4Demux) parseStsd(buf []byte, stsd mp4Box) error {
 	}
 	d.channels = int(binary.BigEndian.Uint16(body[16:18]))
 	d.sampleRate = int(binary.BigEndian.Uint32(body[24:28]) >> 16)
-	// Nested boxes (esds) follow the 28-byte entry (version 0) or
-	// 36/52 bytes for version 1/2; scan for esds from offset 28.
-	for off := 28; off+8 <= len(body); {
+	// Nested boxes (esds) follow the AudioSampleEntry header:
+	// version 0 = 28 bytes, version 1 = 44 bytes (+16), version 2 = 64 bytes (+36).
+	hdrLen := 28
+	switch binary.BigEndian.Uint16(body[8:10]) {
+	case 1:
+		if len(body) >= 44 {
+			hdrLen = 44
+		}
+	case 2:
+		if len(body) >= 64 {
+			hdrLen = 64
+		}
+	}
+	for off := hdrLen; off+8 <= len(body); {
 		size := int(binary.BigEndian.Uint32(body[off : off+4]))
 		if size < 8 || off+size > len(body) {
 			break
@@ -354,12 +383,40 @@ func (d *mp4Demux) parseEsds(p []byte) {
 			}
 			return
 		}
-		// Container descriptors (0x03 ES, 0x04 decoder config) nest
-		// their children after fixed fields; scanning linearly for
-		// the 0x05 tag is simpler and safe enough here because the
-		// walk above already validates lengths. Advance one byte
-		// into the payload instead of skipping it whole.
-		if tag == 0x03 || tag == 0x04 {
+		// Container descriptors nest children after fixed headers
+		// (ISO 14496-1): skip exact header bytes before descending.
+		if tag == 0x03 {
+			// ES_Descriptor: ES_ID(2) + flags(1) + optional fields.
+			end := i + length
+			if i+3 > end {
+				return
+			}
+			flags := p[i+2]
+			i += 3
+			if flags&0x80 != 0 { // streamDependenceFlag
+				i += 2
+			}
+			if flags&0x40 != 0 { // URL_Flag
+				if i >= end {
+					return
+				}
+				i += 1 + int(p[i])
+			}
+			if flags&0x20 != 0 { // OCRstreamFlag
+				i += 2
+			}
+			if i > end {
+				return
+			}
+			continue
+		}
+		if tag == 0x04 {
+			// DecoderConfigDescriptor: objectType(1) + streamType(1)
+			// + bufferSizeDB(3) + maxBitrate(4) + avgBitrate(4) = 13 bytes.
+			if length < 13 {
+				return
+			}
+			i += 13
 			continue
 		}
 		i += length

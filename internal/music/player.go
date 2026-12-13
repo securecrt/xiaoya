@@ -300,6 +300,7 @@ func float64bits(f float64) uint64 { return math.Float64bits(f) }
 func float64frombits(u uint64) float64 { return math.Float64frombits(u) }
 
 func (p *LocalPlayer) run(ctx context.Context, s *playSession) {
+	defer s.cancel()
 	defer close(s.done)
 	err := p.playOnce(ctx, s)
 	if ctx.Err() != nil {
@@ -540,12 +541,14 @@ func (p *LocalPlayer) playOnce(ctx context.Context, s *playSession) error {
 	// faad emits a WAV header, then S16 stereo PCM at source rate.
 	rate, channels, err := readWAVHeader(faadOut)
 	if err != nil {
+		killFaad()
 		_ = resp.Body.Close()
 		feedErr := <-feedDone
 		waitErr := faad.Wait()
 		return fmt.Errorf("%w (feed: %v, faad exit: %v)", err, feedErr, waitErr)
 	}
 	if channels != 2 {
+		killFaad()
 		_ = resp.Body.Close()
 		<-feedDone
 		_ = faad.Wait()
@@ -767,6 +770,8 @@ func applyFadeIn(pcm []byte, remaining int) ([]byte, int) {
 }
 
 func (p *LocalPlayer) pumpPCM(ctx context.Context, s *playSession, src io.Reader, resamp *resampler, analyzer *spectrumAnalyzer) error {
+	pumpCtx, cancelPump := context.WithCancel(ctx)
+	defer cancelPump()
 	type readResult struct {
 		data []byte
 		err  error
@@ -774,16 +779,38 @@ func (p *LocalPlayer) pumpPCM(ctx context.Context, s *playSession, src io.Reader
 	reads := make(chan readResult, 1)
 	go func() {
 		buf := make([]byte, 16384)
+		var rem [3]byte
+		remLen := 0
 		for {
 			n, rerr := src.Read(buf)
 			var chunk []byte
 			if n > 0 {
-				chunk = append(chunk, buf[:n]...)
+				total := remLen + n
+				aligned := total - (total % 4)
+				if aligned > 0 {
+					chunk = make([]byte, aligned)
+					if remLen > 0 {
+						copy(chunk, rem[:remLen])
+					}
+					copy(chunk[remLen:], buf[:aligned-remLen])
+				}
+				leftover := total - aligned
+				if leftover > 0 {
+					if aligned >= remLen {
+						copy(rem[:leftover], buf[aligned-remLen:n])
+					} else {
+						// Very small read (< 4 bytes total): append to rem.
+						copy(rem[remLen:remLen+n], buf[:n])
+					}
+				}
+				remLen = leftover
 			}
-			select {
-			case reads <- readResult{data: chunk, err: rerr}:
-			case <-ctx.Done():
-				return
+			if len(chunk) > 0 || rerr != nil {
+				select {
+				case reads <- readResult{data: chunk, err: rerr}:
+				case <-pumpCtx.Done():
+					return
+				}
 			}
 			if rerr != nil {
 				return
@@ -815,9 +842,7 @@ func (p *LocalPlayer) pumpPCM(ctx context.Context, s *playSession, src io.Reader
 		if len(pcm) == 0 {
 			return nil
 		}
-		if fadeInFrames > 0 {
-			pcm, fadeInFrames = applyFadeIn(pcm, fadeInFrames)
-		}
+		appliedFade := false
 		var retryDeadline time.Time
 		for {
 			if p.IsPaused() {
@@ -848,6 +873,10 @@ func (p *LocalPlayer) pumpPCM(ctx context.Context, s *playSession, src io.Reader
 					return err
 				}
 				sink = sp
+			}
+			if !appliedFade && fadeInFrames > 0 {
+				pcm, fadeInFrames = applyFadeIn(pcm, fadeInFrames)
+				appliedFade = true
 			}
 			if !sink.checked {
 				// A sink that cannot open the device exits
