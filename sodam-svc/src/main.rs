@@ -67,6 +67,8 @@ struct LoginState {
     need_second_verify: bool,
     qr_image: String,
     scan_url: String,
+    #[serde(skip)]
+    active_token: String,
 }
 
 #[derive(Default, Clone, Serialize)]
@@ -157,7 +159,6 @@ enum PlayerCmd {
     PlayModeTracks(Vec<TrackItem>, String, RecommendationSource, u64),
     AppendModeTracks(RecommendedBatch, u64),
     ModeRefillFailed(u64),
-    PlayQuery(String, u64),
     /// Manual next, or the speaker reporting natural end-of-track
     /// (`finished`). A finished report only advances when it names
     /// the live queue generation and current track; anything else
@@ -330,24 +331,6 @@ impl Player {
                 self.queue.replace(tracks, 0);
                 self.ensure_current_cached();
                 self.maybe_refill();
-            }
-            PlayerCmd::PlayQuery(query, gen) => {
-                if gen < self.queue_gen {
-                    return None;
-                }
-                self.clear_mode();
-                let settings = self.shared.settings_snapshot();
-                let tx = self.shared.cmd_tx.clone();
-                std::thread::spawn(move || {
-                    let session = Session::new(settings);
-                    match search_tracks(&session, &query) {
-                        Ok(tracks) if !tracks.is_empty() => {
-                            let _ = tx.send(PlayerCmd::PlayTracks(tracks, 0, gen));
-                        }
-                        Ok(_) => eprintln!("[svc] search {query:?}: no results"),
-                        Err(err) => eprintln!("[svc] search {query:?} failed: {err}"),
-                    }
-                });
             }
             PlayerCmd::Next {
                 queue_gen,
@@ -834,6 +817,7 @@ fn start_login(shared: &Arc<Shared>) -> Result<serde_json::Value, String> {
         login.need_second_verify = false;
         login.qr_image = created.qr_image.clone();
         login.scan_url = created.scan_url.clone();
+        login.active_token = created.token.clone();
     }
     // Poll in the background at the rate-limit-safe 6 s cadence the
     // upstream login_probe established (3 s polling trips
@@ -844,9 +828,15 @@ fn start_login(shared: &Arc<Shared>) -> Result<serde_json::Value, String> {
         let session = Session::new(shared2.settings_snapshot());
         for _ in 0..28 {
             std::thread::sleep(Duration::from_secs(6));
+            if shared2.login.lock().unwrap().active_token != token {
+                return;
+            }
             match session.check_qr_login(&token) {
                 Ok(progress) => {
                     let mut login = shared2.login.lock().unwrap();
+                    if login.active_token != token {
+                        return;
+                    }
                     login.message = progress.message.clone();
                     login.need_second_verify = progress.need_second_verify;
                     match progress.status {
@@ -866,14 +856,19 @@ fn start_login(shared: &Arc<Shared>) -> Result<serde_json::Value, String> {
                                 let mut settings = shared2.settings.lock().unwrap();
                                 match settings.apply_login_cookie(&progress.cookie) {
                                     Ok(()) => {
+                                        *shared2.vip_cache.lock().unwrap() = None;
                                         let mut login = shared2.login.lock().unwrap();
-                                        login.phase = "success".to_string();
+                                        if login.active_token == token {
+                                            login.phase = "success".to_string();
+                                        }
                                         eprintln!("[svc] QR login succeeded; cookie persisted");
                                     }
                                     Err(err) => {
                                         let mut login = shared2.login.lock().unwrap();
-                                        login.phase = "failed".to_string();
-                                        login.message = format!("保存 Cookie 失败: {err}");
+                                        if login.active_token == token {
+                                            login.phase = "failed".to_string();
+                                            login.message = format!("保存 Cookie 失败: {err}");
+                                        }
                                     }
                                 }
                                 return;
@@ -886,14 +881,18 @@ fn start_login(shared: &Arc<Shared>) -> Result<serde_json::Value, String> {
                     eprintln!("[svc] QR poll failed: {err}");
                     if err.to_string().contains("过期") {
                         let mut login = shared2.login.lock().unwrap();
-                        login.phase = "expired".to_string();
+                        if login.active_token == token {
+                            login.phase = "expired".to_string();
+                        }
                         return;
                     }
                 }
             }
         }
         let mut login = shared2.login.lock().unwrap();
-        if login.phase == "waiting" || login.phase == "scanned" {
+        if login.active_token == token
+            && (login.phase == "waiting" || login.phase == "scanned")
+        {
             login.phase = "expired".to_string();
         }
     });
