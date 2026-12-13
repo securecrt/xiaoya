@@ -40,7 +40,12 @@ func Resolve(name string) string {
 	mu.Lock()
 	defer mu.Unlock()
 	if p, ok := cache[name]; ok {
-		return p
+		// A cached path can go stale (binary replaced/removed);
+		// only trust it while it still resolves executable.
+		if st, err := os.Stat(p); err == nil && !st.IsDir() && st.Mode()&0o111 != 0 {
+			return p
+		}
+		delete(cache, name)
 	}
 	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
 		if dir == "" {

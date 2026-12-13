@@ -1,6 +1,7 @@
 package music
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -74,7 +76,11 @@ func (p *LocalPlayer) SetCallbacks(onSpectrum func([6]float64), onStateChange fu
 }
 
 // Play starts track from offsetSec, replacing any current session.
-func (p *LocalPlayer) Play(baseURL string, track Track, queueGen uint64, offsetSec float64) {
+// startPaused creates the session already paused: the pipeline
+// loads but the ALSA sink is not opened until Resume, so a track
+// requested mid-conversation never contends with TTS playback for
+// the single playback device.
+func (p *LocalPlayer) Play(baseURL string, track Track, queueGen uint64, offsetSec float64, startPaused bool) {
 	if baseURL == "" || track.ID == "" || !p.hardware {
 		return
 	}
@@ -94,6 +100,7 @@ func (p *LocalPlayer) Play(baseURL string, track Track, queueGen uint64, offsetS
 		done:      make(chan struct{}),
 	}
 	s.pauseCond = sync.NewCond(&s.pauseMu)
+	s.paused = startPaused
 	s.loading.Store(true)
 	if track.DurationSeconds > 0 {
 		s.durationSec.Store(float64bits(float64(track.DurationSeconds)))
@@ -135,9 +142,10 @@ func (p *LocalPlayer) stopLocked() {
 	}
 }
 
-// Pause freezes the pipeline in place: the sink buffer drains
-// (~120 ms) and everything upstream blocks on pipe backpressure.
-// Returns false when nothing is playing.
+// Pause freezes the pipeline in place and releases the playback
+// device (the pump closes the sink; upstream blocks on pipe
+// backpressure). Resume reopens the sink. Returns false when
+// nothing is playing.
 func (p *LocalPlayer) Pause() bool {
 	s := p.current()
 	if s == nil {
@@ -208,11 +216,7 @@ func (p *LocalPlayer) Seek(seconds float64) bool {
 	if seconds < 0 {
 		seconds = 0
 	}
-	wasPaused := p.IsPaused()
-	p.Play(s.baseURL, s.track, s.queueGen, seconds)
-	if wasPaused {
-		p.Pause()
-	}
+	p.Play(s.baseURL, s.track, s.queueGen, seconds, p.IsPaused())
 	return true
 }
 
@@ -478,7 +482,15 @@ func (p *LocalPlayer) playOnce(ctx context.Context, s *playSession) error {
 		bodyStart = 0
 	}
 
-	faad := executil.CommandContext(ctx, faadPath(), "-q", "-w", "-")
+	// faad runs under a child context: when the PCM pump exits
+	// for any reason (sink death, stall, stop), cancelling it
+	// kills faad and unblocks the feeder. Without this the
+	// teardown waited on feedDone while faad sat blocked on a
+	// full stdout pipe nobody was draining — the session froze
+	// in "playing" forever with a zombie sink.
+	faadCtx, killFaad := context.WithCancel(ctx)
+	defer killFaad()
+	faad := executil.CommandContext(faadCtx, faadPath(), "-q", "-w", "-")
 	faadIn, err := faad.StdinPipe()
 	if err != nil {
 		return err
@@ -511,35 +523,27 @@ func (p *LocalPlayer) playOnce(ctx context.Context, s *playSession) error {
 		return fmt.Errorf("music: faad output %d channels, want stereo", channels)
 	}
 
-	sink := audio.SinkCommand(ctx, audio.SinkSpec{Rate: 48000, Channels: 2, LatencyMs: 120})
-	sinkIn, err := sink.StdinPipe()
-	if err != nil {
-		return err
-	}
-	if err := sink.Start(); err != nil {
-		return fmt.Errorf("music: start sink: %w", err)
-	}
-	s.loading.Store(false)
-
 	resamp := newResampler(rate, 48000)
 	var analyzer spectrumAnalyzer
-	readErr := p.pumpPCM(ctx, s, faadOut, sinkIn, resamp, &analyzer)
-	_ = sinkIn.Close()
+	readErr := p.pumpPCM(ctx, s, faadOut, resamp, &analyzer)
+	killFaad()
 	_ = resp.Body.Close()
 	feedErr := <-feedDone
 	_ = faad.Wait()
-	sinkErr := sink.Wait()
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
 	if readErr != nil {
 		return readErr
 	}
-	if feedErr != nil {
-		return feedErr
-	}
-	if sinkErr != nil {
-		return fmt.Errorf("music sink: %w", sinkErr)
+	// A feeder error after the pump already failed (or finished)
+	// is teardown noise from killing faad, not a track failure.
+	if feedErr != nil && ctx.Err() == nil && readErr == nil {
+		// Only surface it when the pump ended cleanly at EOF but
+		// the file stream broke mid-track.
+		if s.position() < float64frombits(s.durationSec.Load())-2 {
+			return feedErr
+		}
 	}
 	return nil
 }
@@ -630,7 +634,84 @@ func readWAVHeader(r io.Reader) (rate, channels int, err error) {
 	}
 }
 
-func (p *LocalPlayer) pumpPCM(ctx context.Context, s *playSession, src io.Reader, sinkIn io.Writer, resamp *resampler, analyzer *spectrumAnalyzer) error {
+// sinkProc is one ALSA sink process. The playback device is
+// single-owner: TTS playback and music cannot hold it at once
+// (verified on device: the second aplay open fails and exits).
+// The pump therefore owns the sink lifecycle: opened lazily on
+// the first write after resume, closed on pause so conversation
+// TTS can open the device, and reopened with retry when it dies
+// under contention (session-end chime, TTS tail).
+type sinkProc struct {
+	cmd     *exec.Cmd
+	in      io.WriteCloser
+	done    chan error
+	stderr  *tailBuffer
+	checked bool // survived the open grace period
+}
+
+type tailBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (t *tailBuffer) Write(b []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.buf.Write(b)
+	if t.buf.Len() > 4096 {
+		tail := append([]byte(nil), t.buf.Bytes()[t.buf.Len()-4096:]...)
+		t.buf.Reset()
+		t.buf.Write(tail)
+	}
+	return len(b), nil
+}
+
+func (t *tailBuffer) String() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.buf.String()
+}
+
+func openSink(ctx context.Context) (*sinkProc, error) {
+	cmd := audio.SinkCommand(ctx, audio.SinkSpec{Rate: 48000, Channels: 2, LatencyMs: 120})
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	sp := &sinkProc{cmd: cmd, in: in, done: make(chan error, 1), stderr: &tailBuffer{}}
+	cmd.Stderr = sp.stderr
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("music: start sink: %w", err)
+	}
+	go func() { sp.done <- cmd.Wait() }()
+	return sp, nil
+}
+
+// close releases the device: stdin EOF lets the sink drain its
+// buffer and exit; a dead sink returns immediately.
+func (sp *sinkProc) close() error {
+	_ = sp.in.Close()
+	return <-sp.done
+}
+
+func (sp *sinkProc) exited() (error, bool) {
+	select {
+	case err := <-sp.done:
+		// Put it back: close() still needs the result.
+		sp.done <- err
+		return err, true
+	default:
+		return nil, false
+	}
+}
+
+// sinkRetryWindow bounds reopening a contended device. The
+// holders it waits out are the session-end chime and TTS tail
+// (idle sink release ~2.5 s); a device still busy after this is
+// a real failure and must surface, not freeze the session.
+const sinkRetryWindow = 10 * time.Second
+
+func (p *LocalPlayer) pumpPCM(ctx context.Context, s *playSession, src io.Reader, resamp *resampler, analyzer *spectrumAnalyzer) error {
 	type readResult struct {
 		data []byte
 		err  error
@@ -654,17 +735,86 @@ func (p *LocalPlayer) pumpPCM(ctx context.Context, s *playSession, src io.Reader
 			}
 		}
 	}()
+	var sink *sinkProc
+	closeSink := func() {
+		if sink != nil {
+			_ = sink.close()
+			sink = nil
+		}
+	}
+	defer closeSink()
 	write := func(pcm []byte) error {
 		if len(pcm) == 0 {
 			return nil
 		}
-		s.waitWhilePaused(ctx)
-		if ctx.Err() != nil {
-			return ctx.Err()
+		var retryDeadline time.Time
+		for {
+			if p.IsPaused() {
+				// Release the device for conversation TTS.
+				closeSink()
+				retryDeadline = time.Time{}
+				s.waitWhilePaused(ctx)
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if sink == nil {
+				sp, err := openSink(ctx)
+				if err != nil {
+					return err
+				}
+				sink = sp
+			}
+			if !sink.checked {
+				// A sink that cannot open the device exits
+				// immediately, but its stdin pipe can absorb
+				// chunks before the write side notices. Give
+				// the exit a grace period to land before the
+				// first write so busy-device death is detected
+				// deterministically, not by pipe-buffer luck.
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case err := <-sink.done:
+					sink.done <- err
+				case <-time.After(100 * time.Millisecond):
+					sink.checked = true
+				}
+			}
+			var werr error
+			if sink.checked {
+				_, werr = sink.in.Write(pcm)
+			} else {
+				werr = fmt.Errorf("music sink exited on open")
+			}
+			if werr == nil {
+				// A sink that died on open (device busy) can
+				// still absorb one chunk into its stdin pipe
+				// buffer; check before counting the frames.
+				if _, dead := sink.exited(); !dead {
+					break
+				}
+				werr = fmt.Errorf("music sink exited on open")
+			}
+			// Sink died: log its stderr, release, and retry
+			// the same chunk on a fresh sink while the device
+			// contention window lasts.
+			serr := sink.close()
+			log.Printf("music: sink died (%v, exit %v): %s", werr, serr, sink.stderr.String())
+			sink = nil
+			if retryDeadline.IsZero() {
+				retryDeadline = time.Now().Add(sinkRetryWindow)
+			}
+			if time.Now().After(retryDeadline) {
+				return fmt.Errorf("music sink unavailable: %w", werr)
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(250 * time.Millisecond):
+			}
 		}
-		if _, err := sinkIn.Write(pcm); err != nil {
-			return err
-		}
+		s.loading.Store(false)
 		s.framesWritten.Add(int64(len(pcm) / 4))
 		p.mu.Lock()
 		specCb := p.onSpectrum

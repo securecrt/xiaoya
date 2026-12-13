@@ -45,7 +45,7 @@ func (c *Controller) startMusicFromStatusExcluding(ctx context.Context, gen uint
 		st, err := c.musicClient.Status(ctx)
 		if err == nil && st.Track != nil && st.Track.ID != excludeTrackID && (gen == 0 || st.QueueGen == gen) && st.State != "stopped" {
 			c.noteMusicQueueStarted(st.QueueGen)
-			c.musicPlayer.Play(c.musicClient.URL(), *st.Track, st.QueueGen, 0)
+			c.playLocalMusic(*st.Track, st.QueueGen)
 			return nil
 		}
 		if err == nil && gen != 0 && st.QueueGen > gen {
@@ -63,6 +63,22 @@ func (c *Controller) startMusicFromStatusExcluding(ctx context.Context, gen uint
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
+}
+
+// playLocalMusic starts local playback, deferring to an active
+// conversation: the playback device is single-owner, so a track
+// requested mid-session (voice "play music") starts paused with
+// no sink open and resumes when the conversation ends, exactly
+// like music that was already playing at wake time.
+func (c *Controller) playLocalMusic(track music.Track, queueGen uint64) {
+	c.mu.Lock()
+	inSession := c.session != nil || c.state == StateConnecting ||
+		c.state == StateListening || c.state == StateSpeaking
+	if inSession {
+		c.musicPausedByConv = true
+	}
+	c.mu.Unlock()
+	c.musicPlayer.Play(c.musicClient.URL(), track, queueGen, 0, inSession)
 }
 
 func (c *Controller) MusicPlayQuery(ctx context.Context, query string) error {
@@ -160,7 +176,7 @@ func (c *Controller) MusicResume(ctx context.Context) error {
 		return fmt.Errorf("暂无播放队列")
 	}
 	c.noteMusicQueueStarted(st.QueueGen)
-	c.musicPlayer.Play(c.musicClient.URL(), *st.Track, st.QueueGen, 0)
+	c.playLocalMusic(*st.Track, st.QueueGen)
 	return nil
 }
 
@@ -190,7 +206,7 @@ func (c *Controller) playAdvanceResult(ctx context.Context, res music.AdvanceRes
 	}
 	if res.Track != nil && res.State != "stopped" {
 		c.noteMusicQueueStarted(res.QueueGen)
-		c.musicPlayer.Play(c.musicClient.URL(), *res.Track, res.QueueGen, 0)
+		c.playLocalMusic(*res.Track, res.QueueGen)
 		return nil
 	}
 	if res.State == "loading" {

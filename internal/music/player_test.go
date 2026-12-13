@@ -196,7 +196,7 @@ func TestLocalPlayerPipelineAndFinish(t *testing.T) {
 		}
 		finished <- err
 	})
-	p.Play(srv.URL, Track{ID: "t1", DurationSeconds: 1}, 7, 0)
+	p.Play(srv.URL, Track{ID: "t1", DurationSeconds: 1}, 7, 0, false)
 	select {
 	case err := <-finished:
 		if err != nil {
