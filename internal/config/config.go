@@ -62,9 +62,12 @@ type AudioConfig struct {
 	// MixerControl is the amixer control name for volume
 	// ("AD82584F Master" on this hardware).
 	MixerControl string `json:"mixer_control"`
-	// EchoGate mutes mic audio sent to Gemini while the speaker is
-	// playing TTS (plus a 300ms reverb tail) so residual echo at high
-	// volume never triggers self-interruption loops. Nil defaults true.
+	// EchoGateMode controls half-duplex echo gating during TTS playback:
+	// "auto" (default): adaptive — full-duplex at moderate volume with
+	// healthy AEC, auto-gates on high volume, low ERLE, or repeated
+	// self-interrupts; "on": always half-duplex; "off": always full-duplex.
+	EchoGateMode string `json:"echo_gate_mode,omitempty"`
+	// EchoGate is the legacy boolean toggle kept for config.json compatibility.
 	EchoGate *bool `json:"echo_gate,omitempty"`
 	// PrerollSeedMs seeds wake pre-roll from the rolling frame
 	// ring so speech overlapping the wake word is not lost.
@@ -82,10 +85,16 @@ type AudioConfig struct {
 	AlarmSound     string `json:"alarm_sound"`
 }
 
-// EchoGateEnabled reports whether half-duplex echo gating during TTS
-// playback is active. Defaults to true when unset in config.json.
-func (a AudioConfig) EchoGateEnabled() bool {
-	return a.EchoGate == nil || *a.EchoGate
+// EffectiveEchoGateMode returns "auto", "on", or "off" (defaults to "auto").
+func (a AudioConfig) EffectiveEchoGateMode() string {
+	switch strings.ToLower(strings.TrimSpace(a.EchoGateMode)) {
+	case "auto", "on", "off":
+		return strings.ToLower(strings.TrimSpace(a.EchoGateMode))
+	}
+	if a.EchoGate != nil && !*a.EchoGate {
+		return "off"
+	}
+	return "auto"
 }
 
 // LEDConfig drives the 12-LED RGB ring (36 SN3236 channels):
