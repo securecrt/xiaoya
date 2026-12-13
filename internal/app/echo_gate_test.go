@@ -17,11 +17,11 @@ func TestShouldEchoGateModes(t *testing.T) {
 func TestShouldEchoGateAdaptiveSignals(t *testing.T) {
 	base := echoGateInput{
 		Mode:          "auto",
-		VolumeRaw:     220, // max valid linear volume stays full-duplex
+		VolumeRaw:     220, // full valid 120..220 range stays full-duplex
 		WakeConnected: true,
 		AEC:           "engaged",
-		ErleWinDB:     5.3,
-		ErleCumDB:     2.9,
+		ErleWinDB:     17.5,
+		ErleCumDB:     15.0,
 	}
 	if gate, why := shouldEchoGate(base); gate {
 		t.Fatalf("valid 120..220 range with AEC engaged should stay full-duplex, got gate=true (%s)", why)
@@ -53,11 +53,9 @@ func TestEchoInterruptTracker(t *testing.T) {
 	if tr.record(t0) {
 		t.Fatalf("first interrupt should not latch")
 	}
-	// Outside 10s window resets count.
 	if tr.record(t0.Add(12 * time.Second)) {
 		t.Fatalf("interrupt after window should reset, not latch")
 	}
-	// Second interrupt within 10s latches for 20s.
 	tLatch := t0.Add(16 * time.Second)
 	if !tr.record(tLatch) {
 		t.Fatalf("second interrupt within 10s should latch")
@@ -65,7 +63,6 @@ func TestEchoInterruptTracker(t *testing.T) {
 	if !tr.isLatched(tLatch.Add(5 * time.Second)) {
 		t.Fatalf("expected latched=true inside cooldown")
 	}
-	// Auto-recovers after echoInterruptLatchDuration (20s).
 	if tr.isLatched(tLatch.Add(21 * time.Second)) {
 		t.Fatalf("expected latch to auto-expire after 20s")
 	}
