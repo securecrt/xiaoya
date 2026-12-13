@@ -44,6 +44,7 @@ const buttonFlashDuration = 300 * time.Millisecond
 
 const (
 	StateIdle       State = "idle"
+	StateBooting    State = "booting"
 	StateConnecting State = "connecting"
 	StateListening  State = "listening"
 	StateThinking   State = "thinking"
@@ -385,6 +386,22 @@ func (c *Controller) renderFrame(now time.Time, elapsed float64) {
 		if btConnected || slowBlinkOn(elapsed) {
 			for i := 0; i < numRingLEDs; i++ {
 				ring[i] = [3]uint8{0, 90, 255}
+			}
+		}
+	case st == StateBooting:
+		// Smooth rotating comet around the 12-LED ring while booting
+		// and waiting for network/NTP + startup0.wav to finish.
+		head := math.Mod(elapsed*10.0, float64(numRingLEDs))
+		for i := 0; i < numRingLEDs; i++ {
+			dist := math.Mod(head-float64(i)+float64(numRingLEDs), float64(numRingLEDs))
+			var inten float64
+			if dist < 4.5 {
+				inten = math.Pow(1.0-dist/4.5, 1.8)
+			}
+			ring[i] = [3]uint8{
+				uint8(140 * inten),
+				uint8(220 * inten),
+				uint8(255 * inten),
 			}
 		}
 	case st == StateConnecting:
