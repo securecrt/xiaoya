@@ -1256,8 +1256,10 @@ func (c *Controller) playStartupGreeting() {
 	}
 }
 
-// tryStartupSound verifies that Gemini Live is reachable and then plays the
-// boot sound (startup0.wav) locally, without opening a spoken AI turn.
+// tryStartupSound verifies that the Gemini API is reachable via a free
+// metadata GET (/v1beta/models) and then plays the boot ready prompt
+// (startup0.wav) through c.playback so it queues cleanly behind boot.wav
+// without colliding on the exclusive ALSA hw:0,2 device.
 func (c *Controller) tryStartupSound() bool {
 	c.mu.Lock()
 	busy := c.muted || c.session != nil
@@ -1265,20 +1267,34 @@ func (c *Controller) tryStartupSound() bool {
 	if busy || c.btMgr.IsActive() {
 		return true
 	}
+	cfg := c.cfgMgr.Get()
 
-	if _, _, err := c.connectSession(); err != nil {
-		if errors.Is(err, errConnectSuperseded) {
-			// Someone took the speaker over (or stopped it) while
-			// the check was dialing; do not retry against them.
-			log.Printf("startup gemini connectivity check superseded, skipping boot sound")
-			return true
-		}
-		log.Printf("startup gemini connectivity check failed: %v", err)
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	t0 := time.Now()
+	if err := gemini.Ping(ctx, cfg.Gemini.APIKey, cfg.Gemini.APIBaseURL, cfg.Gemini.ProxyURL); err != nil {
+		log.Printf("startup gemini connectivity check failed (%dms): %v", time.Since(t0).Milliseconds(), err)
 		return false
 	}
-	c.closeSession()
 
-	log.Printf("startup gemini ready; playing %s", startupSound)
+	// Re-check after network I/O in case a user session started meanwhile.
+	c.mu.Lock()
+	busy = c.muted || c.session != nil
+	c.mu.Unlock()
+	if busy || c.btMgr.IsActive() {
+		log.Printf("startup gemini connectivity check superseded, skipping boot sound")
+		return true
+	}
+
+	log.Printf("startup gemini ready (%dms via /v1beta/models); playing %s", time.Since(t0).Milliseconds(), startupSound)
+	if c.playback != nil {
+		if p, err := loadLocalPrompt(startupSound); err == nil {
+			c.playback.WritePCM(p.pcm)
+			return true
+		} else {
+			log.Printf("warn: load startup sound %s: %v (falling back to PlayFile)", startupSound, err)
+		}
+	}
 	if err := audio.PlayFile(startupSound); err != nil {
 		log.Printf("warn: play startup sound %s: %v", startupSound, err)
 	}

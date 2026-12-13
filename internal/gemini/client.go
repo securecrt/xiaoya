@@ -7,8 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
+	"net/http"
 	"net/url"
 	"strings"
 	"sync"
@@ -544,4 +546,63 @@ func buildDialer(proxyURL string, stats *ConnectStats) (*websocket.Dialer, error
 		}
 	}
 	return d, nil
+}
+
+// Ping verifies network connectivity, proxy reachability, and API key validity
+// via a free metadata GET (/v1beta/models?pageSize=1) without opening a Gemini
+// Live session or consuming any tokens.
+func Ping(ctx context.Context, apiKey, baseURL, proxyURL string) error {
+	apiKey = strings.TrimSpace(apiKey)
+	if apiKey == "" {
+		return errors.New("gemini api key is empty")
+	}
+	base := strings.TrimSpace(baseURL)
+	if base == "" {
+		base = "https://generativelanguage.googleapis.com"
+	} else if strings.HasPrefix(base, "wss://") {
+		base = "https://" + strings.TrimPrefix(base, "wss://")
+	} else if strings.HasPrefix(base, "ws://") {
+		base = "http://" + strings.TrimPrefix(base, "ws://")
+	}
+	u, err := url.Parse(base)
+	if err != nil {
+		return fmt.Errorf("invalid api_base_url: %w", err)
+	}
+	u.Path = "/v1beta/models"
+	q := u.Query()
+	q.Set("pageSize", "1")
+	u.RawQuery = q.Encode()
+
+	netDialer := &net.Dialer{
+		Timeout:   10 * time.Second,
+		KeepAlive: 15 * time.Second,
+	}
+	proxyFn, dialFn, err := netutil.ResolveProxy(proxyURL, netDialer)
+	if err != nil {
+		return err
+	}
+	tr := &http.Transport{
+		Proxy:           proxyFn,
+		DialContext:     dialFn,
+		TLSClientConfig: netutil.TLSConfig(),
+	}
+	defer tr.CloseIdleConnections()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("x-goog-api-key", apiKey)
+
+	client := &http.Client{Transport: tr, Timeout: 12 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("gemini ping http %d", resp.StatusCode)
+	}
+	return nil
 }
