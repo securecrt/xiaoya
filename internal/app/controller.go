@@ -1227,15 +1227,16 @@ func (c *Controller) playStartupGreeting() {
 		return
 	}
 
-	// Let capture/playback settle before probing Gemini connectivity.
+	// Brief settle before probing Gemini connectivity.
 	select {
 	case <-c.stopCh:
 		return
-	case <-time.After(1200 * time.Millisecond):
+	case <-time.After(500 * time.Millisecond):
 	}
 
-	// Wait for NTP to pull the clock out of its 2019 factory default.
-	system.WaitClockTrusted(c.stopCh, 5*time.Second, 90*time.Second)
+	// Wait for NTP to pull the clock out of its 1969/2019 default
+	// (poll every 200ms so we react immediately once time-sync steps).
+	system.WaitClockTrusted(c.stopCh, 200*time.Millisecond, 90*time.Second)
 	select {
 	case <-c.stopCh:
 		return
