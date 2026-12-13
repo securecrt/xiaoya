@@ -159,6 +159,14 @@ func (c *Controller) MusicResume(ctx context.Context) error {
 		return fmt.Errorf("未配置音乐服务地址")
 	}
 	c.mu.Lock()
+	inSession := c.session != nil || c.state == StateConnecting
+	if inSession && c.musicPlayer.IsActive() {
+		// Conversation is active: defer sink claim until StopConversation()
+		// drains farewell TTS so we never collide on hw:0,2.
+		c.musicPausedByConv = true
+		c.mu.Unlock()
+		return nil
+	}
 	c.musicPausedByConv = false
 	c.mu.Unlock()
 	if c.musicPlayer.IsActive() {
@@ -225,7 +233,7 @@ func (c *Controller) MusicPlayIndex(ctx context.Context, index int) error {
 	if err != nil {
 		return err
 	}
-	return c.playAdvanceResult(ctx, res, c.musicPlayer.Snapshot().TrackID)
+	return c.playAdvanceResult(ctx, res, "")
 }
 
 func (c *Controller) MusicNext(ctx context.Context) error {
@@ -327,6 +335,13 @@ func (c *Controller) onMusicTrackFinished(trackID string, queueGen uint64, posit
 			return
 		}
 		if !res.Advanced && res.State != "loading" {
+			// sodam-svc may have already auto-advanced past a failed track
+			// to the next cached track under the same queue generation.
+			if res.QueueGen == queueGen && res.Track != nil && res.Track.ID != trackID && res.State != "stopped" {
+				if err := c.playAdvanceResult(ctx, res, trackID); err != nil {
+					log.Printf("music: start auto-advanced track failed: %v", err)
+				}
+			}
 			return // stale finish or queue exhausted
 		}
 		if err := c.playAdvanceResult(ctx, res, trackID); err != nil {

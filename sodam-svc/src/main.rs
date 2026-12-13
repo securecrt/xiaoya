@@ -332,6 +332,9 @@ impl Player {
                 self.maybe_refill();
             }
             PlayerCmd::PlayQuery(query, gen) => {
+                if gen < self.queue_gen {
+                    return None;
+                }
                 self.clear_mode();
                 let settings = self.shared.settings_snapshot();
                 let tx = self.shared.cmd_tx.clone();
@@ -1085,16 +1088,33 @@ fn handle_request(shared: &Arc<Shared>, mut req: tiny_http::Request) {
                         if tracks.is_empty() {
                             json_response(400, serde_json::json!({"error": "empty tracks"}))
                         } else {
+                            let idx = play.index.unwrap_or(0).min(tracks.len() - 1);
                             let gen = shared.claim_queue_gen();
                             let _ = shared
                                 .cmd_tx
-                                .send(PlayerCmd::PlayTracks(tracks, play.index.unwrap_or(0), gen));
+                                .send(PlayerCmd::PlayTracks(tracks, idx, gen));
                             json_response(200, serde_json::json!({"ok": true, "queue_gen": gen}))
                         }
                     } else if let Some(query) = play.query {
-                        let gen = shared.claim_queue_gen();
-                        let _ = shared.cmd_tx.send(PlayerCmd::PlayQuery(query, gen));
-                        json_response(200, serde_json::json!({"ok": true, "queue_gen": gen}))
+                        let settings = shared.settings_snapshot();
+                        let session = Session::new(settings);
+                        match search_tracks(&session, &query) {
+                            Ok(tracks) if !tracks.is_empty() => {
+                                let gen = shared.claim_queue_gen();
+                                let _ = shared
+                                    .cmd_tx
+                                    .send(PlayerCmd::PlayTracks(tracks, 0, gen));
+                                json_response(200, serde_json::json!({"ok": true, "queue_gen": gen}))
+                            }
+                            Ok(_) => json_response(
+                                404,
+                                serde_json::json!({"error": format!("未找到匹配的歌曲: {query}")}),
+                            ),
+                            Err(err) => json_response(
+                                502,
+                                serde_json::json!({"error": format!("搜索歌曲失败: {err}")}),
+                            ),
+                        }
                     } else {
                         json_response(400, serde_json::json!({"error": "need tracks or query"}))
                     }
