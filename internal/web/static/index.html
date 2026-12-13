@@ -980,7 +980,11 @@ function updateSystem(sys, bt, wake, dbg) {
     const pct = (used, total) => total > 0 ? Math.min(100, Math.round(used / total * 100)) : 0;
     const fmtMB = mb => mb >= 1024 ? (mb / 1024).toFixed(1) + ' GB' : mb + ' MB';
     const cpuPct = sys.cpu_usage_pct >= 0 ? Math.round(sys.cpu_usage_pct) : null;
-    document.getElementById('sysCpu').textContent = cpuPct === null ? '--' : cpuPct + '%';
+    const cpuTemp = typeof sys.cpu_temp_c === 'number' && sys.cpu_temp_c > -40 ? `${sys.cpu_temp_c.toFixed(1)}°C` : null;
+    document.getElementById('sysCpu').textContent =
+      cpuPct !== null && cpuTemp ? `${cpuPct}% · ${cpuTemp}` :
+      cpuPct !== null ? `${cpuPct}%` :
+      (cpuTemp || '--');
     document.getElementById('sysCpuSub').textContent = `${sys.cpu_cores || '-'} 核 · 负载 ${sys.load1?.toFixed(2) ?? '-'} / ${sys.load5?.toFixed(2) ?? '-'} / ${sys.load15?.toFixed(2) ?? '-'} (1/5/15 分钟)`;
     document.getElementById('sysCpuBar').style.width = (cpuPct || 0) + '%';
     document.getElementById('sysMem').textContent = `${sys.mem_used_mb} / ${sys.mem_total_mb} MB`;

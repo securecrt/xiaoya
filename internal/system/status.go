@@ -6,8 +6,10 @@ package system
 
 import (
 	"encoding/binary"
+	"math"
 	"net"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -30,6 +32,7 @@ type Status struct {
 	Load15       float64 `json:"load15"`
 	CPUCores     int     `json:"cpu_cores"`
 	CPUUsagePct  float64 `json:"cpu_usage_pct"` // -1 until second sample
+	CPUTempC     float64 `json:"cpu_temp_c"`    // -1 when thermal sensor unavailable
 	WifiSSID     string  `json:"wifi_ssid"`
 	WifiIP       string  `json:"wifi_ip"`
 	WifiMAC      string  `json:"wifi_mac"`
@@ -44,8 +47,34 @@ func Collect() Status {
 	parseUptime(&st)
 	parseLoadAvg(&st)
 	parseCPU(&st)
+	parseThermal(&st)
 	parseWifi(&st)
 	return st
+}
+
+func parseThermal(st *Status) {
+	st.CPUTempC = -1
+	paths := []string{"/sys/class/thermal/thermal_zone0/temp"}
+	if matches, err := filepath.Glob("/sys/class/thermal/thermal_zone*/temp"); err == nil && len(matches) > 0 {
+		paths = matches
+	}
+	for _, p := range paths {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		raw, err := strconv.ParseFloat(strings.TrimSpace(string(data)), 64)
+		if err != nil {
+			continue
+		}
+		if raw > 1000 {
+			raw /= 1000.0
+		}
+		if raw > -40 && raw < 150 {
+			st.CPUTempC = math.Round(raw*10) / 10
+			return
+		}
+	}
 }
 
 func parseMemInfo(st *Status) {
