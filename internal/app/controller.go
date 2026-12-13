@@ -429,7 +429,9 @@ func NewController(cfgMgr *config.Manager, hardwareEnabled bool) *Controller {
 }
 
 func (c *Controller) Start() {
-	c.ledCtrl.Start()
+	if !c.cfgMgr.Get().Audio.GreetingEnabled {
+		c.ledCtrl.Start()
+	}
 	c.playback.Start()
 	// The wake daemon is the only mic path: it brings wake hits
 	// and streams AEC-cleaned audio (see onMicFrame for the
@@ -1216,6 +1218,7 @@ const startupSound = "/usr/local/share/sounds/startup0.wav"
 
 func (c *Controller) playStartupGreeting() {
 	defer func() {
+		c.ledCtrl.Start()
 		select {
 		case <-c.stopCh:
 		default:
@@ -1291,6 +1294,11 @@ func (c *Controller) tryStartupSound() bool {
 	if c.playback != nil {
 		if p, err := loadLocalPrompt(startupSound); err == nil {
 			c.playback.WritePCM(p.pcm)
+			// Keep the boot LED animation running until startup0.wav finishes playing.
+			select {
+			case <-c.stopCh:
+			case <-time.After(p.dur):
+			}
 			return true
 		} else {
 			log.Printf("warn: load startup sound %s: %v (falling back to PlayFile)", startupSound, err)
@@ -2438,6 +2446,9 @@ func (c *Controller) syncLEDState() {
 	alarming := c.alarming
 	closing := c.endSessionPending && st != StateSpeaking && st != StateIdle
 	c.mu.Unlock()
+	if st != StateIdle || alarming || closing {
+		c.ledCtrl.Start()
+	}
 	if alarming {
 		c.ledCtrl.SetState(led.StateAlarming)
 		return

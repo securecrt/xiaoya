@@ -148,7 +148,23 @@ func (c *Controller) Start() {
 		return
 	}
 	c.started = true
+	c.clearKernelTriggers()
 	go c.loop()
+}
+
+// clearKernelTriggers hands the LED ring over from the kernel's boot
+// pattern trigger to userspace control.
+func (c *Controller) clearKernelTriggers() {
+	if c.sysfsDir == "" {
+		return
+	}
+	matches, err := filepath.Glob(filepath.Join(c.sysfsDir, "ring:pos*:ch*", "trigger"))
+	if err != nil {
+		return
+	}
+	for _, p := range matches {
+		_ = os.WriteFile(p, []byte("none"), 0o644)
+	}
 }
 
 // Stop stops the animation loop and turns off all LEDs. It is safe
