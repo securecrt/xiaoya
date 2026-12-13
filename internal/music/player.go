@@ -861,6 +861,32 @@ func (p *LocalPlayer) pumpPCM(ctx context.Context, s *playSession, src io.Reader
 		}
 		return nil
 	}
+	// Prebuffer: while paused (a conversation holds the device,
+	// e.g. the session that just ordered this track), keep
+	// downloading/demuxing/decoding into a bounded PCM buffer
+	// instead of blocking on the first chunk. When the farewell
+	// finishes and Resume lands, the sink opens onto seconds of
+	// ready audio and music starts with no decode gap. 3 s of
+	// 48 kHz stereo s16 is 576 KB; beyond that, ordinary pipe
+	// backpressure throttles the download.
+	const prebufferCapBytes = 48000 * 4 * 3
+	var prebuf [][]byte
+	prebufBytes := 0
+	flushPrebuf := func() error {
+		if len(prebuf) == 0 {
+			return nil
+		}
+		log.Printf("music: resume with %d ms prebuffered PCM",
+			prebufBytes/4*1000/48000)
+		for _, chunk := range prebuf {
+			if err := write(chunk); err != nil {
+				return err
+			}
+		}
+		prebuf = nil
+		prebufBytes = 0
+		return nil
+	}
 	stall := time.NewTimer(pcmStallTimeout)
 	defer stall.Stop()
 	for {
@@ -885,13 +911,40 @@ func (p *LocalPlayer) pumpPCM(ctx context.Context, s *playSession, src io.Reader
 			return fmt.Errorf("music: no decoded PCM for %s", pcmStallTimeout)
 		case r := <-reads:
 			if len(r.data) > 0 {
-				if err := write(resamp.process(r.data, false)); err != nil {
-					return err
+				chunk := resamp.process(r.data, false)
+				if p.IsPaused() && prebufBytes < prebufferCapBytes {
+					prebuf = append(prebuf, chunk)
+					prebufBytes += len(chunk)
+				} else {
+					if p.IsPaused() {
+						// Buffer full: wait out the pause, then
+						// flush before this chunk to keep order.
+						s.waitWhilePaused(ctx)
+						if ctx.Err() != nil {
+							return ctx.Err()
+						}
+					}
+					if err := flushPrebuf(); err != nil {
+						return err
+					}
+					if err := write(chunk); err != nil {
+						return err
+					}
 				}
 			}
 			if r.err != nil {
 				if r.err == io.EOF {
-					return write(resamp.process(nil, true))
+					// Whole track may sit in the prebuffer; it
+					// still has to play out after the pause.
+					if tail := resamp.process(nil, true); len(tail) > 0 {
+						prebuf = append(prebuf, tail)
+						prebufBytes += len(tail)
+					}
+					s.waitWhilePaused(ctx)
+					if ctx.Err() != nil {
+						return ctx.Err()
+					}
+					return flushPrebuf()
 				}
 				return r.err
 			}
