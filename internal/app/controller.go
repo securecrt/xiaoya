@@ -1743,6 +1743,10 @@ func (c *Controller) onGeminiInputTranscript(gen uint64, text string, interim bo
 	if !c.sessionCurrent(gen) {
 		return
 	}
+	if c.playback.IsPlaying() {
+		log.Printf("gemini: user speech (%q, interim=%v) during playback drain, flushing playback", text, interim)
+		c.playback.Flush()
+	}
 	now := time.Now()
 	c.appendTranscript("user", text, interim)
 	c.mu.Lock()
@@ -1860,6 +1864,7 @@ func (c *Controller) onGeminiTurnComplete(gen uint64, interactionStatus string) 
 		c.mu.Unlock()
 		return // a superseded session's turn end must not close the new one
 	}
+	log.Printf("gemini: turnComplete (status=%q playing=%v)", interactionStatus, c.playback.IsPlaying())
 	c.activeUserIdx = -1
 	c.activeModelIdx = -1
 	c.lastTurnDoneAt = time.Now()
