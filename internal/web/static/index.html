@@ -1446,8 +1446,16 @@ function populateForm(s) {
 }
 
 async function saveConfig() {
+  if (!formLoaded) {
+    toast('配置尚未加载完成，请稍候再试', true);
+    return;
+  }
   const idleTimeoutSec = parseInt(document.getElementById('idleTimeout').value, 10);
   const resumeTtlMinutes = parseInt(document.getElementById('resumeTtlMinutes').value, 10);
+  const rawLedBrightness = parseInt(document.getElementById('ledBrightness').value, 10);
+  const rawNightBrightness = parseInt(document.getElementById('nightBrightness').value, 10);
+  const alarmSoundVal = document.getElementById('alarmSound').value ||
+    (currentSnap && currentSnap.config && currentSnap.config.audio ? (currentSnap.config.audio.alarm_sound || '') : '');
   const payload = {
     gemini: {
       api_key: document.getElementById('apiKey').value.trim(),
@@ -1478,10 +1486,10 @@ async function saveConfig() {
       greeting_text: currentSnap ? (currentSnap.config.audio.greeting_text || '') : '',
       wake_ack_enabled: document.getElementById('wakeAckEnabled').checked,
       wake_ack_text: document.getElementById('wakeAckText').value.trim(),
-      alarm_sound: document.getElementById('alarmSound').value
+      alarm_sound: alarmSoundVal
     },
     led: {
-      brightness: parseInt(document.getElementById('ledBrightness').value, 10) || 180,
+      brightness: Number.isNaN(rawLedBrightness) ? 180 : Math.min(255, Math.max(0, rawLedBrightness)),
       idle_glow: document.getElementById('idleGlow').checked,
       idle_color: currentSnap ? currentSnap.config.led.idle_color : '#102838',
       listening_color: document.getElementById('listeningColor').value.trim(),
@@ -1490,7 +1498,7 @@ async function saveConfig() {
       night_mode_enabled: document.getElementById('nightModeEnabled').checked,
       night_start: document.getElementById('nightStart').value,
       night_end: document.getElementById('nightEnd').value,
-      night_brightness: parseInt(document.getElementById('nightBrightness').value, 10) || 0
+      night_brightness: Number.isNaN(rawNightBrightness) ? 0 : Math.min(255, Math.max(0, rawNightBrightness))
     },
     wake_word: {
       enabled: document.getElementById('wakeEnabled').checked,
@@ -1561,21 +1569,25 @@ function renderTasks(list) {
   const typeLabel = {ring: '闹钟', speak: '提醒', play_music: '放歌', stop_music: '停歌', agent: 'AI任务'};
   box.innerHTML = list.map(t => {
     const fire = t.fire_at ? new Date(t.fire_at).toLocaleString('zh-CN', {hour12:false}) : '--';
-    const rep = t.repeat ? ` · ${t.repeat}` : '';
-    const st = t.last_status ? ` · 上次:${t.last_status}` : '';
-    const snd = t.volume ? ` · 音量:${t.volume}%${t.fade_in ? `(爬坡从${t.fade_from || 10}%)` : ''}` : '';
+    const rep = t.repeat ? ` · ${escapeHtml(t.repeat)}` : '';
+    const st = t.last_status ? ` · 上次:${escapeHtml(t.last_status)}` : '';
+    const snd = t.volume ? ` · 音量:${Number(t.volume) || 0}%${t.fade_in ? `(爬坡从${Number(t.fade_from) || 10}%)` : ''}` : '';
+    const safeId = escapeHtml(String(t.id || ''));
+    const safeTitle = escapeHtml(String(t.title || t.id || ''));
+    const safeType = escapeHtml(String(typeLabel[t.action_type] || t.action_type || ''));
+    const safePayload = t.payload && t.payload !== t.title ? ' · ' + escapeHtml(String(t.payload)) : '';
     return `
       <div class="kv" style="flex-direction:column;align-items:stretch;gap:6px;padding:10px 0;">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
-          <strong>${t.title || t.id} <small style="color:#7ce8ff">[${typeLabel[t.action_type] || t.action_type}]</small></strong>
+          <strong>${safeTitle} <small style="color:#7ce8ff">[${safeType}]</small></strong>
           <div style="display:flex;gap:6px;align-items:center;">
-            <input type="checkbox" ${t.enabled ? 'checked' : ''} onchange="toggleTask('${t.id}', this.checked)" />
-            <button class="sm" ${t.running ? 'disabled style="opacity:0.45;cursor:not-allowed;"' : ''} onclick="runTaskNow('${t.id}')">${t.running ? '执行中...' : '立即执行'}</button>
-            <button class="sm" onclick="deleteTask('${t.id}')">删除</button>
+            <input type="checkbox" ${t.enabled ? 'checked' : ''} data-task-id="${safeId}" onchange="toggleTask(this.dataset.taskId, this.checked)" />
+            <button class="sm" ${t.running ? 'disabled style="opacity:0.45;cursor:not-allowed;"' : ''} data-task-id="${safeId}" onclick="runTaskNow(this.dataset.taskId)">${t.running ? '执行中...' : '立即执行'}</button>
+            <button class="sm" data-task-id="${safeId}" onclick="deleteTask(this.dataset.taskId)">删除</button>
           </div>
         </div>
         <div style="font-size:0.78rem;color:var(--muted);">
-          下次触发: ${fire}${rep}${st}${snd}${t.payload && t.payload !== t.title ? ' · ' + t.payload : ''}
+          下次触发: ${escapeHtml(fire)}${rep}${st}${snd}${safePayload}
         </div>
       </div>`;
   }).join('');
@@ -1644,7 +1656,7 @@ async function refreshAlarmSounds(selected) {
     const d = await res.json();
     const list = d.sounds || [];
     const cur = selected || d.current || (list[0] ? list[0].path : '');
-    sel.innerHTML = list.map(s => `<option value="${s.path}">${s.name}</option>`).join('');
+    sel.innerHTML = list.map(s => `<option value="${escapeHtml(String(s.path || ''))}">${escapeHtml(String(s.name || ''))}</option>`).join('');
     if (cur) sel.value = cur;
   } catch (_) {}
 }
@@ -1708,9 +1720,9 @@ function renderMusicQueue(queue, curIdx, state) {
     return `
       <div class="kv" style="align-items:center;gap:8px;${active ? 'color:#38bdf8;font-weight:600;' : ''}">
         <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;">
-          ${active ? '▶ ' : (i + 1) + '. '}${t.title || ''} <small style="color:var(--muted);font-weight:400;">${t.artist || ''}</small>
+          ${active ? '▶ ' : (i + 1) + '. '}${escapeHtml(String(t.title || ''))} <small style="color:var(--muted);font-weight:400;">${escapeHtml(String(t.artist || ''))}</small>
         </span>
-        <small style="color:var(--muted);font-family:monospace;">${dur}</small>
+        <small style="color:var(--muted);font-family:monospace;">${escapeHtml(dur)}</small>
         <button class="sm" onclick="playQueueAt(${i})">${active ? '重播' : '播放'}</button>
       </div>
     `;
@@ -1730,8 +1742,8 @@ function renderMusicModes() {
   const all = ['个性推荐', ...cachedMusicModes];
   box.innerHTML = all.map(name => {
     const active = activeMusicMode === name;
-    const safe = name.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-    return `<button class="sm ${active ? 'primary' : ''}" onclick="playMusicMode('${safe}')">${name}</button>`;
+    const safeName = escapeHtml(String(name || ''));
+    return `<button class="sm ${active ? 'primary' : ''}" data-mode="${safeName}" onclick="playMusicMode(this.dataset.mode)">${safeName}</button>`;
   }).join('');
 }
 
@@ -1876,7 +1888,7 @@ function renderMusicLyrics(pos) {
   }
   box.innerHTML = currentLyricLines.map((l, i) => {
     const active = i === activeIdx;
-    return `<div data-lrc-idx="${i}" style="font-size:${active ? '0.96rem' : '0.84rem'};font-weight:${active ? '600' : '400'};color:${active ? '#38bdf8' : 'var(--muted)'};transition:color 0.2s;">${l.text || '♪'}</div>`;
+    return `<div data-lrc-idx="${i}" style="font-size:${active ? '0.96rem' : '0.84rem'};font-weight:${active ? '600' : '400'};color:${active ? '#38bdf8' : 'var(--muted)'};transition:color 0.2s;">${escapeHtml(String(l.text || '♪'))}</div>`;
   }).join('');
   if (activeIdx >= 0) {
     const el = box.querySelector(`[data-lrc-idx="${activeIdx}"]`);
@@ -1936,7 +1948,7 @@ async function searchMusic(e) {
   const res = await fetch('/api/music/search?q=' + encodeURIComponent(q));
   const d = await res.json();
   if (!res.ok) {
-    box.innerHTML = `<div style="color:#fca5a5;font-size:0.84rem;">${d.error || '搜索失败'}</div>`;
+    box.innerHTML = `<div style="color:#fca5a5;font-size:0.84rem;">${escapeHtml(String(d.error || '搜索失败'))}</div>`;
     return;
   }
   lastMusicTracks = d.tracks || [];
@@ -1946,7 +1958,7 @@ async function searchMusic(e) {
   }
   box.innerHTML = lastMusicTracks.map((t, i) => `
     <div class="kv" style="align-items:center;gap:8px;">
-      <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${t.title || ''} <small style="color:var(--muted)">${t.artist || ''}</small></span>
+      <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(String(t.title || ''))} <small style="color:var(--muted)">${escapeHtml(String(t.artist || ''))}</small></span>
       <button class="sm" onclick="playTrackAt(${i})">播放</button>
     </div>
   `).join('');

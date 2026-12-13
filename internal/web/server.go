@@ -160,10 +160,10 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 	newCfg, err := s.cfgMgr.Update(func(c *config.Config) {
 		key := strings.TrimSpace(incoming.Gemini.APIKey)
 		// Preserve existing API key when the UI sends back the masked sentinel or empty placeholder.
-		if key != "" && key != "***" && !strings.Contains(key, "...") {
-			c.Gemini.APIKey = key
-		} else if incoming.Gemini.APIKey == "__CLEAR__" {
+		if key == "__CLEAR__" {
 			c.Gemini.APIKey = ""
+		} else if key != "" && key != "***" && !strings.Contains(key, "...") {
+			c.Gemini.APIKey = key
 		}
 		c.Gemini.APIBaseURL = incoming.Gemini.APIBaseURL
 		c.Gemini.ProxyURL = incoming.Gemini.ProxyURL

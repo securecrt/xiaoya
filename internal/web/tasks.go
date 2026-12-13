@@ -177,6 +177,29 @@ func (s *Server) handleAlarmSounds(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) isAllowedAlarmSoundPath(p string) bool {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return true
+	}
+	clean := filepath.Clean(p)
+	for _, opt := range builtInAlarmSounds {
+		if clean == filepath.Clean(opt.Path) {
+			return true
+		}
+	}
+	ext := strings.ToLower(filepath.Ext(clean))
+	if ext != ".wav" && ext != ".mp3" && ext != ".ogg" {
+		return false
+	}
+	dir := filepath.Clean(s.ringtonesDir())
+	rel, err := filepath.Rel(dir, clean)
+	if err != nil || rel == "." || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
+		return false
+	}
+	return true
+}
+
 func (s *Server) handleAlarmPreview(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -185,8 +208,12 @@ func (s *Server) handleAlarmPreview(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Path string `json:"path"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&req)
-	s.ctrl.PreviewAlarmSound(req.Path)
+	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req)
+	if !s.isAllowedAlarmSoundPath(req.Path) {
+		writeError(w, http.StatusBadRequest, "无效的铃声路径")
+		return
+	}
+	s.ctrl.PreviewAlarmSound(strings.TrimSpace(req.Path))
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
