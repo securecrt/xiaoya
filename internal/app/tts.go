@@ -117,7 +117,12 @@ func (c *Controller) SpeakTTS(ctx context.Context, opts TTSOptions) error {
 	}
 
 	started := time.Now()
+	var streamStart time.Time
 	totalBytes := 0
+	const (
+		bytesPerSec = tts.TargetSampleRate * 2 // 48,000 B/s @ 24kHz S16_LE mono
+		prebufDur   = 1500 * time.Millisecond  // 1.5s burst headroom inside playback.queue
+	)
 	err := client.SynthesizeStream(ctx, tts.Request{
 		BaseURL: cfg.BaseURL,
 		APIKey:  cfg.APIKey,
@@ -127,6 +132,21 @@ func (c *Controller) SpeakTTS(ctx context.Context, opts TTSOptions) error {
 		Speed:   speed,
 		Text:    text,
 	}, func(pcm24k []byte) error {
+		if streamStart.IsZero() {
+			streamStart = time.Now()
+		}
+		// Pace faster-than-realtime synthesis against playback wall time so
+		// long TTS passages never overflow playback.queue and drop audio.
+		audioDur := time.Duration(totalBytes) * time.Second / bytesPerSec
+		if wait := audioDur - time.Since(streamStart) - prebufDur; wait > 0 {
+			timer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+		}
 		totalBytes += len(pcm24k)
 		c.playback.WritePCM(pcm24k)
 		return nil

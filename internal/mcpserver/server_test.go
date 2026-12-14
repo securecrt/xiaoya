@@ -66,6 +66,21 @@ func TestServerLifecycleAndAuth(t *testing.T) {
 		t.Fatalf("expected 401, got %d", w.Code)
 	}
 
+	// Empty server token must fail closed (401) so MCP is never exposed unauthenticated.
+	noTokSrv := New(Options{
+		Name:    "xiaoya-notok",
+		Enabled: func() bool { return true },
+		Token:   func() string { return "" },
+	})
+	w = postRPC(t, noTokSrv, "", mcpproto.Request{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage(`1`),
+		Method:  "ping",
+	})
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when server token empty, got %d", w.Code)
+	}
+
 	// Initialize.
 	w = postRPC(t, srv, "tok-123", mcpproto.Request{
 		JSONRPC: "2.0",

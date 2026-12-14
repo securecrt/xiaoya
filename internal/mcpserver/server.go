@@ -157,11 +157,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) authorized(r *http.Request) bool {
 	if s.opts.Token == nil {
-		return true
+		return false
 	}
 	want := strings.TrimSpace(s.opts.Token())
 	if want == "" {
-		return true
+		// Fail closed: never expose MCP endpoints unauthenticated on the LAN.
+		return false
 	}
 	got := strings.TrimSpace(r.Header.Get("Authorization"))
 	const prefix = "Bearer "

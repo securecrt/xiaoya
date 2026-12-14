@@ -446,7 +446,7 @@
         <input id="wakeEnabled" type="checkbox" />
       </div>
       <div class="switch-row" id="sherpaRow">
-        <span>sherpa 全局常开（关=待机直通，播歌时自动开启）</span>
+        <span>sherpa 二级确认与免唤醒快捷指令 (默认开，关=直通)</span>
         <input id="sherpaConfirm" type="checkbox" />
       </div>
       <div class="switch-row" id="wakeRecordRow">
@@ -537,8 +537,8 @@
         <span>启用小雅 MCP Server（供外部 Agent 调用：<code>POST /mcp</code>）</span>
         <input id="mcpServerEnabled" type="checkbox" />
       </div>
-      <label style="margin-top:8px;">Server Bearer Token（可选，留空局域网免鉴权）<small id="mcpTokenHint" style="color:var(--muted);"></small></label>
-      <input id="mcpServerToken" type="password" placeholder="留空表示免鉴权（输入 __CLEAR__ 清除）" autocomplete="off" />
+      <label style="margin-top:8px;">Server Bearer Token（启用 MCP Server 时必填）<small id="mcpTokenHint" style="color:var(--muted);"></small></label>
+      <input id="mcpServerToken" type="password" placeholder="启用前请设置访问 Token（留空保持不变）" autocomplete="off" />
       <label style="margin-top:10px;">外部 MCP Client 列表（JSON 数组，工具自动注入语音后台 decider）</label>
       <textarea id="mcpClientsJson" rows="7" style="font-family:monospace;font-size:0.8rem;" placeholder='[{"name":"ha","url":"http://10.0.0.20:8123/mcp","token":"","enabled":true,"timeout_sec":10,"allowed_tools":[]}]'></textarea>
       <div id="mcpClientStatusList" style="margin-top:8px;font-size:0.82rem;color:var(--muted);">暂无外部 MCP 连接</div>

@@ -310,7 +310,7 @@ func DefaultConfig() Config {
 			UseForTasks: true,
 		},
 		MCP: MCPConfig{
-			ServerEnabled: true,
+			ServerEnabled: false,
 			Clients:       []MCPClientConfig{},
 		},
 	}

@@ -173,7 +173,6 @@ type Controller struct {
 	turenClient       *turen.Client
 	lastWakeMode      string
 	lastSherpaConfirm *bool
-	musicSherpaUntil  time.Time
 	nightSleeping     bool
 	nightWakeUntil    time.Time
 	lastWakeRecord    *bool
@@ -2885,7 +2884,6 @@ func (c *Controller) syncWakeMode() {
 		c.mu.Lock()
 		c.lastWakeMode = ""
 		c.lastSherpaConfirm = nil
-		c.musicSherpaUntil = time.Time{}
 		c.lastWakeRecord = nil
 		c.lastWakeVolume = nil
 		c.lastAECEngine = ""
@@ -2943,14 +2941,9 @@ func (c *Controller) syncWakeMode() {
 	}
 	modeChanged := mode != c.lastWakeMode
 	c.lastWakeMode = mode
-	// Automatically enable Sherpa second-stage confirmation whenever music is
-	// playing to suppress false wakes from residual singing/accompaniment.
-	// Hold for 15s across track transitions and music-paused sessions so
-	// xiaoya-frontend does not thrash dlopen/dlclose between songs.
-	if mode == "music" || (mode == "session" && now.Before(c.musicSherpaUntil)) {
-		c.musicSherpaUntil = now.Add(15 * time.Second)
-	}
-	confirm := c.cfgMgr.Get().WakeWord.SherpaConfirm || now.Before(c.musicSherpaUntil)
+	// Strictly honor the configured sherpa_confirm switch so toggling it off
+	// in the UI always disables Sherpa with no hidden override.
+	confirm := c.cfgMgr.Get().WakeWord.SherpaConfirm
 	confirmChanged := c.lastSherpaConfirm == nil ||
 		*c.lastSherpaConfirm != confirm
 	if confirmChanged {
