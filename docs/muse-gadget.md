@@ -269,3 +269,36 @@ SDK 原生单主人（一配对绑一账号一 VM），多用户靠桥层
   正好做提醒身份区分）。代价：云端合成断网无声、
   文本出家门、延迟高于本地、接口条款灰色；
   Kokoro 留离线兜底。用户决定暂不部署。
+- 2026-12-14（Muse）：Hey Muse 离线 spike 完成。
+  脚本/数据在台式机 ~/workspace/tools/hey-muse-spike/
+  （eval.py、results.json、data/，音频不进仓库）。
+  构建：x86-64 build.sh 2.2s，lib 210928B；
+  aarch64 交叉（现有 buildroot toolchain，CC/CXX/
+  STRIP 指过去，--deps 复用归档）1.9s 一次通过，
+  lib 161680B，依赖 libstdc++/libm/libgcc_s/libc，
+  最高需 GLIBC_2.27、CXXABI_1.3.9，wake bundle
+  已带 glibc 2.41、CXXABI 至 1.3.15，零新增依赖。
+  回放（正样本 Edge TTS 为主，用户反馈 Kokoro
+  合成效果不佳；12 音色 US/GB/AU/IN/SG × 3 语速，
+  RMS 归一 -20dBFS，16k mono）：干净召回三档同为
+  31/36（86%），max score 中位 0.83；失败集中在
+  en-GB 两音色（Hollie 0/3、Oliver 1/3，分数
+  ≤0.31），其余 10 音色 30/30。粉红噪声 10dB
+  SNR default 12/12，0dB default 5/12、high 8/12。
+  Kokoro 对照 4 音色 4/4。近音词负样本（Edge，
+  12 词 × 6 音色）：default 误触发 8/72，集中在
+  hello muse 3/6、hey museum 2/6、hey news 2/6、
+  hey music 1/6，其余 0。真实录音负样本：
+  test/negative 背景 13.0 分钟 default 1 次、
+  music_resid 13.9 分钟 default 1 次、用户小雅
+  小雅录音 0/4（样本短，误唤醒/小时不可靠，
+  粗算量级与官方 0.38/小时同阶或更高）。
+  已知限制：TTS 正样本只是代理，真人/家人
+  口音召回未测，门槛（真人 3m ≥90%）未验证；
+  GB 音色全军覆没提示口音敏感性真实存在；
+  电平归一与 frontend 实际 feed gain 未对齐。
+  下一步：家人真人录音（1m/3m/5m、多方向）离线
+  回放定召回，过门槛再进 frontend 集成
+  （dlopen、mono 一路先行）；不过转自训
+  hello muse。未部署音箱、未发声、未改
+  frontend 代码。
