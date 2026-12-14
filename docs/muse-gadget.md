@@ -246,3 +246,18 @@ SDK 原生单主人（一配对绑一账号一 VM），多用户靠桥层
   加载，AP6212A 的 BLE peripheral 能力未验证；且
   配对仍须手机在音箱旁，不解决人不在家的问题。
   维持台式机配对 + 状态拷容器。
+- 2026-12-14（Muse）：Hey Muse 集成研究完成。
+  结论：技术集成容易（源码构建、8 函数 C API、
+  16kHz mono 与 selector 对齐、dlopen 进 wake bundle
+  零新增依赖、触发走现有 IPC keyword="hey muse"），
+  效果未知——官方模型卡召回只测合成语音（default
+  73.9%、误唤醒 0.38/小时），真人/口音未测。
+  路线：先离线 spike（交叉编译 ww-run + 回放
+  TTS/家人录音/电视负样本，0.5–1 天），真人 3m
+  正面召回门槛先定（建议 ≥90%），不达标转自训
+  hello muse。喂 selector mono 一路先测 CPU/召回，
+  不预设 8 路（selector 切换切碎唤醒词的风险同
+  microWakeWord）；与 microWakeWord 并行、不替代
+  Sherpa；模式开关照现行规则，夜间自然不听；
+  电平用 score hook 离线扫 gain 标定。许可证
+  Apache-2.0 + CC BY 署名，自用无障碍。
