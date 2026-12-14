@@ -2520,8 +2520,11 @@ func (c *Controller) handleLocalVoiceCommand(keyword string) bool {
 	switch keyword {
 	case "小雅播放音乐":
 		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
+			if c.cfgMgr.Get().TTS.Enabled {
+				_ = c.SpeakTTS(ctx, TTSOptions{Text: "好的"})
+			}
 			if c.musicPlayer != nil && c.musicPlayer.IsActive() && c.musicPlayer.IsPaused() {
 				if err := c.MusicResume(ctx); err == nil {
 					return
