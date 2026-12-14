@@ -1,0 +1,27 @@
+# One container per user. Pairing state (identity.json,
+# pairing.json, sdk_token) is produced by pairing on a host with
+# Bluetooth, then copied into ./state-<user>/ before first start.
+# See docs/muse-gadget.md Phase 0 / 0.5.
+services:
+  gadget-xin:
+    build: .
+    container_name: muse-gadget-xin
+    restart: unless-stopped
+    environment:
+      XIAOYA_URL: http://10.0.0.111:8080
+      SPEAKER_NAME_PREFIX: ""
+      SPEAKER_VOICE: ""
+    volumes:
+      - ./state-xin:/var/lib/musegadget
+
+  gadget-wei:
+    build: .
+    container_name: muse-gadget-wei
+    restart: unless-stopped
+    profiles: ["wei"]
+    environment:
+      XIAOYA_URL: http://10.0.0.111:8080
+      SPEAKER_NAME_PREFIX: ""
+      SPEAKER_VOICE: ""
+    volumes:
+      - ./state-wei:/var/lib/musegadget

@@ -57,7 +57,7 @@
   共用状态机（Connecting/Listening/Thinking/Speaking）、
   preroll 丢唤醒词规则、45s 空闲退出（与 gadget 客户端
   默认 45s idle / 300s 总上限对齐）。
-- Muse 主动侧：gadget 广告命令（speaker_say/音乐/音量/
+- Muse 主动侧：gadget 广告命令（speaker.say/音乐/音量/
   状态）转发音箱现成 `/mcp`（鉴权已 fail-close）或
   `/api/tts`；夜间休眠拦截已在 `Controller.SpeakTTS` 内，
   不另造。
@@ -83,6 +83,8 @@
 - [ ] 用户在 gadgets.muse.ai 建 SDK token，台式机跑
   installer（`--run-as muse`，token 交互式安全输入），
   Muse app 开发者模式 10 分钟窗口内配对
+  （2026-12-14：用户不在家，配对须手机在台式机蓝牙
+  范围内，等回家；其余准备已先行，见变更记录）
 - [ ] WAV 进出跑通一次真实 VoiceCall，验证服务端准入、
   回复音频、转写事件、首声延迟
 - [ ] NUC 最终宿主形态定版（Docker vs LXC）与配对状态
@@ -95,7 +97,7 @@ send_chat + TTS 形态并更新本文。
 ### Phase 0.5：提醒播报先行（配对后即可，未开始）
 
 核心用例不需要唤醒词和声纹：配对一通，gadget 命令
-speaker_say（commands.d drop-in，exec 转发音箱
+speaker.say（commands.d drop-in，exec 转发音箱
 /api/tts）就能让 Muse 到点出声播报，零音箱代码。
 先交付这个验证日常价值，语音通话桥（Phase 1）随后。
 太太的实例同理，配对后即有她自己的提醒播报。
@@ -141,7 +143,7 @@ gadget 命令转发音箱 MCP（speak_tts/音乐/音量/状态），
 夜间休眠默认拦截、显式 urgent 才打断。
 
 **核心用例（2026-12-14 用户定）：音箱播报各自的提醒。**
-每人的 Muse 到点经自己的 gadget 实例调 speaker_say，
+每人的 Muse 到点经自己的 gadget 实例调 speaker.say，
 桥按实例身份知道是谁的提醒。设计要点：
 
 - 播报带身份标识：不同 TTS 音色和/或灯环颜色区分
@@ -232,3 +234,9 @@ SDK 原生单主人（一配对绑一账号一 VM），多用户靠桥层
 - 2026-12-14（Muse）：用户提出自训唤醒词 hello muse，
   Phase 2 改为三候选实测选一（贾维斯 Sherpa / 自训
   hello muse / 官方 Hey Muse 库）。
+- 2026-12-14（Muse）：用户不在家，配对等回家。先行
+  准备 muse-gadget-svc/（Dockerfile 钉 SDK ef2a01ac、
+  compose 双用户、speaker.say 命令转发 /api/tts）；
+  台式机实测镜像构建成功、容器内 musegadget info
+  正常（未配对）、commands.load 识别 speaker.say、
+  compose config 通过。未配对、未发声、未部署 NUC。
