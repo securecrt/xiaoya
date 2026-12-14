@@ -2538,7 +2538,7 @@ func (c *Controller) handleLocalVoiceCommand(keyword string) bool {
 			}
 		}()
 		return true
-	case "小雅今天天气怎么样":
+	case "小雅今天天气", "小雅今天天气怎么样":
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
