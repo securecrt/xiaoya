@@ -27,6 +27,24 @@ const (
 	numRingLEDs     = 12
 )
 
+// gammaLUT maps linear perceptual intensity (0..255) to SN3236 PWM (gamma 2.2)
+// so low-brightness fades melt smoothly instead of snapping on/off.
+var gammaLUT [256]uint8
+
+func init() {
+	for i := 0; i < 256; i++ {
+		if i == 0 {
+			gammaLUT[i] = 0
+			continue
+		}
+		v := int(math.Round(255.0 * math.Pow(float64(i)/255.0, 2.2)))
+		if v < 1 {
+			v = 1
+		}
+		gammaLUT[i] = uint8(v)
+	}
+}
+
 type State string
 
 // Button backlight LED names (sysfs), mapped to the physical buttons on
@@ -56,6 +74,48 @@ const (
 	StateError      State = "error"
 )
 
+// Curated 4-stop analogous luxury palettes for the 40 FPS Liquid Aurora engine.
+type auroraPalette [4][3]float64
+
+var auroraPalettes = map[string]auroraPalette{
+	"aurora": { // HomePod Siri: midnight indigo -> ocean blue -> violet -> rose
+		{24, 38, 128}, {22, 130, 255}, {148, 52, 255}, {255, 58, 162},
+	},
+	"sunset": { // B&O Sunset Gold: deep wine -> coral orange -> warm amber -> soft peach
+		{110, 18, 48}, {255, 82, 42}, {255, 168, 38}, {255, 118, 148},
+	},
+	"ocean": { // Deep Sea Starlight: midnight blue -> emerald teal -> ice cyan -> moonlight blue
+		{12, 32, 98}, {14, 168, 178}, {56, 224, 245}, {44, 108, 255},
+	},
+	"nordic": { // Nordic Forest Aurora: deep pine -> aurora teal -> mint -> glacier blue
+		{12, 72, 58}, {18, 212, 152}, {92, 245, 200}, {38, 156, 255},
+	},
+	"ember": { // Fireplace Vinyl Warmth: deep umber -> lava orange -> amber gold -> candle white
+		{92, 22, 8}, {235, 76, 16}, {255, 162, 32}, {255, 214, 145},
+	},
+	"cyber": { // Cyber Neon: electric magenta -> neon violet -> cyber cyan -> ice blue
+		{255, 24, 142}, {152, 36, 255}, {18, 225, 255}, {72, 118, 255},
+	},
+}
+
+var auroraPaletteOrder = [5]string{"aurora", "sunset", "nordic", "ember", "ocean"}
+
+func selectNextAutoPalette(curIdx int, moodEnergy, moodWarmth float64) int {
+	// Cycle across 5 visually distinct luxury palettes (blue-purple -> warm
+	// sunset -> emerald nordic -> amber ember -> deep ocean), skipping the
+	// current palette and nudging toward warm/cool based on musical mood.
+	next := (curIdx + 1) % len(auroraPaletteOrder)
+	if moodEnergy > 0.65 && curIdx != 0 && curIdx != 1 {
+		// High-energy chorus: prefer vivid aurora (0) or sunset (1)
+		if moodWarmth < 0.50 {
+			next = 1
+		} else {
+			next = 0
+		}
+	}
+	return next
+}
+
 type Controller struct {
 	// lifecycleMu serializes Start/Stop so neither can be entered
 	// twice concurrently (double loop, double close of stopCh).
@@ -73,14 +133,19 @@ type Controller struct {
 	state       State
 	btConnected bool
 	musicBands     [6]float64
-	musicDelayBuf  [8][6]float64 // 8 frames @ 20 FPS = 400ms AV sync delay (pipe + ALSA buf)
+	musicDelayBuf  [16][6]float64 // 16 frames @ 40 FPS = 400ms AV sync delay (pipe + ALSA buf)
 	musicDelayIdx  int
-	musicScroll    [numRingLEDs][3]float64 // scrolling melody ribbon buffer (Scroll effect)
-	musicGravPos   float64                 // WLED Gravcentric peak star position (0..6)
-	musicGravVel   float64                 // WLED Gravcentric peak star velocity
-	musicHue       float64
-	musicRot       float64 // continuous angular position 0..12 (sub-pixel smooth)
-	musicEnergy    float64
+	auroraPhase1   float64 // HomePod liquid aurora primary fluid phase
+	auroraPhase2   float64 // HomePod liquid aurora counter-flowing harmonic phase
+	auroraBreath   float64 // silky-smooth loudness breath (0..1)
+	auroraWarmth   float64 // melody-driven tone shift (0..1)
+	auroraPulse    float64 // soft pearl-rose beat bloom (0..1)
+	auroraMoodE    float64 // slow ~5s energy average for Auto-Mood palette selection
+	auroraMoodW    float64 // slow ~5s spectral warmth average for Auto-Mood selection
+	auroraCurPal    auroraPalette
+	auroraPalIdx    int
+	auroraPalNextAt time.Time
+	auroraPalInit   bool
 	musicPitch     float64
 	musicPitchAvg  float64
 	musicPrevBass  float64
@@ -311,7 +376,7 @@ func (c *Controller) TurnOff() {
 
 func (c *Controller) loop() {
 	defer close(c.doneCh)
-	ticker := time.NewTicker(50 * time.Millisecond)
+	ticker := time.NewTicker(25 * time.Millisecond) // 40 FPS silky liquid animation
 	defer ticker.Stop()
 	start := c.nowFunc()
 
@@ -333,15 +398,13 @@ func (c *Controller) renderFrame(now time.Time, elapsed float64) {
 	bands := c.musicBands
 	var delayedBands [6]float64
 	if st == StateMusic {
-		// Delay spectrum by 400ms (8 frames @ 20 FPS) so LEDs align with the
-		// acoustic output leaving the speaker after the Linux pipe + ALSA buffer.
+		// Delay spectrum by 400ms (16 frames @ 40 FPS) so LEDs align with
+		// the acoustic output leaving the speaker after pipe + ALSA buf.
 		delayedBands = c.musicDelayBuf[c.musicDelayIdx]
 		c.musicDelayBuf[c.musicDelayIdx] = bands
 		c.musicDelayIdx = (c.musicDelayIdx + 1) % len(c.musicDelayBuf)
 
-		// 1. Real loudness envelope: real music concentrates energy in 1-2
-		//    narrow Goertzel bands at a time (not all 6 simultaneously), so
-		//    combine peak band + RMS across bands instead of dividing by 6.
+		// 1. Real loudness envelope (peak band + RMS across bands).
 		var sumSq, maxBand float64
 		for b := 0; b < 6; b++ {
 			v := delayedBands[b]
@@ -358,14 +421,8 @@ func (c *Controller) renderFrame(now time.Time, elapsed float64) {
 		if rawEnergy > 1 {
 			rawEnergy = 1
 		}
-		if rawEnergy > c.musicEnergy {
-			c.musicEnergy = c.musicEnergy*0.25 + rawEnergy*0.75
-		} else {
-			c.musicEnergy = c.musicEnergy*0.70 + rawEnergy*0.30
-		}
 
-		// 2. Dominant melody pitch (0..1) using squared weights so the loudest
-		//    melodic register dominates instead of averaging to 0.5.
+		// 2. Dominant melody pitch (0..1) using squared band weights.
 		var wSum, idxSum float64
 		for b := 0; b < 6; b++ {
 			w := delayedBands[b] * delayedBands[b]
@@ -382,103 +439,90 @@ func (c *Controller) renderFrame(now time.Time, elapsed float64) {
 			}
 		}
 
-		// Map relative pitch movement directly to color temperature (ZERO fake
-		// time drift): low notes -> warm amber/orange (20 deg), mid vocals ->
-		// emerald/cyan (170 deg), high notes -> electric blue/violet (265 deg).
-		relPitch := 0.5 + (c.musicPitch-c.musicPitchAvg)*2.4
-		if relPitch < 0 {
-			relPitch = 0
-		} else if relPitch > 1 {
-			relPitch = 1
-		}
-		targetHue := 18.0 + relPitch*252.0 // 18 (warm red-orange) -> 144 (green) -> 200 (cyan) -> 270 (violet)
-		c.musicHue = c.musicHue*0.65 + targetHue*0.35
-
-		// 3. Tight bass-flux onset detector for crisp kick-drum pulses.
+		// 3. Bass-flux onset detector for soft pearl-rose beat blooms.
 		bass := delayedBands[0]*0.70 + delayedBands[1]*0.30
 		flux := bass - c.musicPrevBass
 		c.musicPrevBass = bass
 		c.musicBassAvg = c.musicBassAvg*0.90 + bass*0.10
-		beatKick := 0.0
-		if flux > 0.08 && bass > c.musicBassAvg*1.22 && bass > 0.20 && now.Sub(c.musicBeatAt) > 200*time.Millisecond {
+		beatHit := false
+		if flux > 0.08 && bass > c.musicBassAvg*1.22 && bass > 0.20 && now.Sub(c.musicBeatAt) > 220*time.Millisecond {
 			c.musicBeatAt = now
 			pwr := flux * 4.0
 			if pwr > 1.0 {
 				pwr = 1.0
 			}
-			if pwr < 0.50 {
-				pwr = 0.50
+			if pwr < 0.45 {
+				pwr = 0.45
 			}
 			c.musicBeatPower = pwr
-			beatKick = 0.22 * pwr
+			beatHit = true
 		}
-		// Advance ring rotation smoothly: velocity follows loudness + beat impulse
-		// (~0.08 LED/frame in quiet parts -> ~0.32 LED/frame in energetic chorus).
-		c.musicRot = math.Mod(c.musicRot+0.06+c.musicEnergy*0.24+beatKick, float64(numRingLEDs))
-		// Advance Scroll ribbon buffer: shift clockwise with smooth trail decay
-		// and inject current Bass(R) / Melody-Mid(G) / Treble(B) energy at LED 0.
-		for i := numRingLEDs - 1; i > 0; i-- {
-			c.musicScroll[i][0] = c.musicScroll[i-1][0] * 0.80
-			c.musicScroll[i][1] = c.musicScroll[i-1][1] * 0.80
-			c.musicScroll[i][2] = c.musicScroll[i-1][2] * 0.80
-		}
-		bassE := math.Max(delayedBands[0], delayedBands[1]*0.90)
-		midE := math.Max(delayedBands[2], delayedBands[3])
-		highE := math.Max(delayedBands[4], delayedBands[5])
-		// Punchy contrast: accentuate the strongest register so colors stay vivid
-		// instead of muddying to grey-white.
-		headR := math.Pow(bassE, 1.35) * 255.0
-		headG := math.Pow(midE, 1.35) * 255.0
-		headB := math.Pow(highE, 1.30) * 255.0
-		if beatKick > 0 {
-			// Crisp white-gold spark on strong kick-drum hits.
-			spark := c.musicBeatPower * 120.0
-			headR += spark
-			headG += spark * 0.75
-			headB += spark * 0.45
-		}
-		c.musicScroll[0] = [3]float64{headR, headG, headB}
 
-		// WLED Gravcentric physics: loudness + beats launch the symmetric peak
-		// star upward (0..6); gravity pulls it smoothly back down with bounce.
-		targetPeak := 6.0 * math.Pow(c.musicEnergy, 0.95)
-		if beatKick > 0 {
-			targetPeak = math.Min(6.0, targetPeak+1.8*c.musicBeatPower)
+		// 4. Liquid Aurora fluid dynamics (40 FPS silky breathing & swirl).
+		// Scale rawEnergy (~0.15..0.40 on real music) so breath spans 0.30..0.95
+		// cleanly through the Gamma 2.2 curve.
+		scaledE := rawEnergy * 2.2
+		if scaledE > 1.0 {
+			scaledE = 1.0
 		}
-		if targetPeak > c.musicGravPos {
-			// Launch upward smoothly with momentum.
-			push := (targetPeak - c.musicGravPos) * 0.55
-			if push > c.musicGravVel {
-				c.musicGravVel = push
-			}
+		if scaledE > c.auroraBreath {
+			c.auroraBreath = c.auroraBreath*0.84 + scaledE*0.16
 		} else {
-			// Gravity pulls the peak star down.
-			c.musicGravVel -= 0.095
+			c.auroraBreath = c.auroraBreath*0.94 + scaledE*0.06
 		}
-		c.musicGravPos += c.musicGravVel
-		if c.musicGravPos > 6.0 {
-			c.musicGravPos = 6.0
-			c.musicGravVel *= -0.20 // crisp top collision recoil
-		} else if c.musicGravPos < 0 {
-			c.musicGravPos = 0
-			c.musicGravVel = 0
+		targetWarmth := 0.5 + (c.musicPitch-c.musicPitchAvg)*2.0
+		if targetWarmth < 0 {
+			targetWarmth = 0
+		} else if targetWarmth > 1 {
+			targetWarmth = 1
+		}
+		c.auroraWarmth = c.auroraWarmth*0.94 + targetWarmth*0.06
+		if beatHit && c.musicBeatPower > c.auroraPulse {
+			c.auroraPulse = c.musicBeatPower
+		} else {
+			c.auroraPulse *= 0.90
+		}
+		c.auroraPhase1 += 0.022 + c.auroraBreath*0.048
+		c.auroraPhase2 -= 0.015 + c.auroraBreath*0.026
+
+		// 5. Musical Auto-Mood palette journey: smoothly crossfade (~3s) to a
+		//    mood-matched palette every ~14-16s (or right on a strong beat after 12s)
+		//    so the ring gracefully evolves across sections and tracks.
+		c.auroraMoodE = c.auroraMoodE*0.97 + rawEnergy*0.03
+		c.auroraMoodW = c.auroraMoodW*0.97 + c.musicPitch*0.03
+
+		if !c.auroraPalInit {
+			c.auroraPalIdx = 0 // start on signature HomePod Aurora
+			c.auroraCurPal = auroraPalettes[auroraPaletteOrder[c.auroraPalIdx]]
+			c.auroraPalNextAt = now.Add(12 * time.Second)
+			c.auroraPalInit = true
+		} else {
+			due := now.After(c.auroraPalNextAt) || (beatHit && now.After(c.auroraPalNextAt.Add(-3*time.Second)))
+			if due {
+				c.auroraPalIdx = selectNextAutoPalette(c.auroraPalIdx, c.auroraMoodE, c.auroraMoodW)
+				c.auroraPalNextAt = now.Add(14 * time.Second)
+			}
+			targetPal := auroraPalettes[auroraPaletteOrder[c.auroraPalIdx]]
+			const blend = 0.022 // ~3s silky liquid crossfade at 40 FPS
+			for s := 0; s < 4; s++ {
+				for ch := 0; ch < 3; ch++ {
+					c.auroraCurPal[s][ch] += (targetPal[s][ch] - c.auroraCurPal[s][ch]) * blend
+				}
+			}
 		}
 	} else {
-		c.musicDelayBuf = [8][6]float64{}
-		c.musicScroll = [numRingLEDs][3]float64{}
-		c.musicGravPos = 0
-		c.musicGravVel = 0
+		c.musicDelayBuf = [16][6]float64{}
+		c.auroraBreath = 0
+		c.auroraPulse = 0
+		c.auroraPalInit = false
 		c.musicDelayIdx = 0
-		c.musicEnergy = 0
 	}
-	bands = delayedBands
-	musicScroll := c.musicScroll
-	musicGravPos := c.musicGravPos
-	musicHue := c.musicHue
-	musicRot := c.musicRot
-	musicEnergy := c.musicEnergy
-	beatAge := now.Sub(c.musicBeatAt).Seconds()
-	beatPower := c.musicBeatPower
+	auroraPal := c.auroraCurPal
+	auroraPhase1 := c.auroraPhase1
+	auroraPhase2 := c.auroraPhase2
+	auroraBreath := c.auroraBreath
+	auroraWarmth := c.auroraWarmth
+	auroraPulse := c.auroraPulse
 	volLvl := c.volLevel
 	showVol := now.Before(c.volUntil)
 	showDemo := now.Before(c.demoUntil)
@@ -588,177 +632,52 @@ func (c *Controller) renderFrame(now time.Time, elapsed float64) {
 			ring[i] = [3]uint8{r, g, b}
 		}
 	case st == StateMusic:
-		// Rotating liquid-light acoustic ring (400ms AV-synced):
-		//   - Volume (musicEnergy) -> rotating arc half-span (tight comet in quiet
-		//     passages -> full 12-LED radiant ring in loud chorus).
-		//   - Melody (musicHue)    -> pitch-driven color temperature with gentle
-		//     gradient from arc center to trailing edges.
-		//   - Rotation (musicRot)  -> sub-pixel smooth orbital motion whose speed
-		//     breathes with loudness and kicks slightly on every drum beat.
-		//   - Beat (kick onset)    -> crisp 180ms luminous highlight at arc center.
-		// Perceptual gamma-2.0 brightness curve tied to hardware speaker volume
-		// (0.14 cozy glow at min volume -> 1.00 full 255 peak at max volume).
-		normVol := float64(volLvl) / 255.0
-		volScale := 0.14 + 0.86*(normVol*normVol)
-		// In music mode (outside night mode), allow full 255 dynamic range at
-		// high volume so chorus/beats genuinely reach peak LED brightness.
-		if !inNight && global > 0 {
-			global = 255
-		}
-		effect := strings.ToLower(strings.TrimSpace(cfg.MusicEffect))
-		if effect == "" {
-			effect = "scroll"
+		// 40 FPS + Gamma 2.2 Liquid Aurora with automatic mood-driven palette
+		// crossfading (ember / ocean / sunset / nordic / aurora / cyber).
+		samplePalette := func(t float64) (float64, float64, float64) {
+			t = math.Mod(t, 1.0)
+			if t < 0 {
+				t += 1.0
+			}
+			pos := t * float64(len(auroraPal))
+			i0 := int(math.Floor(pos)) % len(auroraPal)
+			i1 := (i0 + 1) % len(auroraPal)
+			f := pos - math.Floor(pos)
+			f = f * f * (3.0 - 2.0*f) // smoothstep
+			return auroraPal[i0][0]*(1-f) + auroraPal[i1][0]*f,
+				auroraPal[i0][1]*(1-f) + auroraPal[i1][1]*f,
+				auroraPal[i0][2]*(1-f) + auroraPal[i1][2]*f
 		}
 
-		switch effect {
-		case "scroll":
-			// LedFx/scottlawsonbc-inspired scrolling melody ribbon:
-			// Bass(R) / Melody-Mid(G) / Treble(B) flow continuously clockwise
-			// around the 12-LED ring with smooth trailing decay and beat sparks.
-			for i := 0; i < numRingLEDs; i++ {
-				ring[i] = [3]uint8{
-					uint8(clampInt(int(math.Round(musicScroll[i][0]*volScale)), 0, 255)),
-					uint8(clampInt(int(math.Round(musicScroll[i][1]*volScale)), 0, 255)),
-					uint8(clampInt(int(math.Round(musicScroll[i][2]*volScale)), 0, 255)),
-				}
+		for i := 0; i < numRingLEDs; i++ {
+			angle := float64(i) * (2.0 * math.Pi / float64(numRingLEDs))
+			w1 := 0.5 + 0.5*math.Sin(angle+auroraPhase1)
+			w2 := 0.5 + 0.5*math.Sin(2.0*angle+auroraPhase2)
+			w3 := 0.5 + 0.5*math.Cos(angle-auroraPhase1*0.65)
+
+			t := 0.15 + 0.55*w1 + 0.25*w2 + (auroraWarmth-0.5)*0.22
+			r, g, b := samplePalette(t)
+
+			spatial := 0.42 + 0.58*(0.65*w1+0.35*w3)
+			lum := (0.34 + 0.66*auroraBreath) * spatial
+			if lum > 1.0 {
+				lum = 1.0
+			}
+			r *= lum
+			g *= lum
+			b *= lum
+
+			if auroraPulse > 0.02 {
+				bloom := auroraPulse * (0.25 + 0.75*w1) * 0.42
+				r += (255.0 - r) * bloom
+				g += (232.0 - g) * bloom
+				b += (250.0 - b) * bloom
 			}
 
-		case "energy":
-			// LedFx Energy-inspired 3-band additive RGB aurora:
-			// Bass (red), Melody-Mid (green/cyan), Treble (blue/violet) each
-			// independently expand from the rotating origin and blend live.
-			bassE := math.Max(bands[0], bands[1]*0.9)
-			midE := math.Max(bands[2], bands[3])
-			highE := math.Max(bands[4], bands[5])
-			spanR := 6.0 * math.Pow(bassE, 1.15)
-			spanG := 6.0 * math.Pow(midE, 1.15)
-			spanB := 6.0 * math.Pow(highE, 1.10)
-			beatFlash := 0.0
-			if beatAge >= 0 && beatAge < 0.16 && beatPower > 0 {
-				beatFlash = (1.0 - beatAge/0.16) * beatPower
-			}
-			for i := 0; i < numRingLEDs; i++ {
-				d := math.Abs(float64(i) - musicRot)
-				if d > float64(numRingLEDs)/2.0 {
-					d = float64(numRingLEDs) - d
-				}
-				cov := func(span float64) float64 {
-					e := span - d
-					if e <= 0 {
-						return 0
-					}
-					if e > 1 {
-						return 1
-					}
-					return e
-				}
-				r := cov(spanR) * (0.45 + 0.55*bassE) * 255.0
-				g := cov(spanG) * (0.45 + 0.55*midE) * 255.0
-				b := cov(spanB) * (0.45 + 0.55*highE) * 255.0
-				if beatFlash > 0 && d < 2.0 {
-					boost := beatFlash * (1.0 - d/2.0) * 140.0
-					r += boost
-					g += boost * 0.85
-					b += boost * 0.85
-				}
-				ring[i] = [3]uint8{
-					uint8(clampInt(int(math.Round(r*volScale)), 0, 255)),
-					uint8(clampInt(int(math.Round(g*volScale)), 0, 255)),
-					uint8(clampInt(int(math.Round(b*volScale)), 0, 255)),
-				}
-			}
-
-		case "grav":
-			// WLED SoundReactive Gravcentric-inspired gravity-bounce visualizer:
-			// Loudness & kick beats launch two symmetric white-hot peak stars
-			// around the ring; gravity pulls them back down with a vivid
-			// melody-colored gradient body underneath and top-collision flash.
-			beatFlash := 0.0
-			if beatAge >= 0 && beatAge < 0.16 && beatPower > 0 {
-				beatFlash = (1.0 - beatAge/0.16) * beatPower
-			}
-			// Gentle slow base drift so the launch/collision axis orbits slowly.
-			basePos := math.Mod(musicRot*0.35, float64(numRingLEDs))
-			for i := 0; i < numRingLEDs; i++ {
-				d := math.Abs(float64(i) - basePos)
-				if d > float64(numRingLEDs)/2.0 {
-					d = float64(numRingLEDs) - d
-				}
-				var r, g, bl float64
-				// Body gradient underneath the bouncing gravity star.
-				if d < musicGravPos {
-					frac := d / math.Max(musicGravPos, 0.5)
-					bodyHue := math.Mod(musicHue+frac*95.0, 360.0)
-					bodyVal := (0.35 + 0.65*musicEnergy) * (0.45 + 0.55*frac)
-					if beatFlash > 0 && d < 1.5 {
-						bodyVal = math.Min(1.0, bodyVal+beatFlash*0.45)
-					}
-					br, bg, bb := hsvToRGB(bodyHue, 0.95, bodyVal)
-					r, g, bl = float64(br), float64(bg), float64(bb)
-				}
-				// Bright gravity-bouncing peak star with soft halo.
-				starDist := math.Abs(d - musicGravPos)
-				if starDist < 1.25 && musicGravPos > 0.25 {
-					glow := math.Pow(1.0-starDist/1.25, 1.6)
-					sat := 0.18 // crisp white-hot star core
-					if starDist > 0.55 {
-						sat = 0.65
-					}
-					sr, sg, sb := hsvToRGB(math.Mod(musicHue+120.0, 360.0), sat, glow)
-					r += float64(sr)
-					g += float64(sg)
-					bl += float64(sb)
-				}
-				ring[i] = [3]uint8{
-					uint8(clampInt(int(math.Round(r*volScale)), 0, 255)),
-					uint8(clampInt(int(math.Round(g*volScale)), 0, 255)),
-					uint8(clampInt(int(math.Round(bl*volScale)), 0, 255)),
-				}
-			}
-
-		default: // "arc"
-			halfSpan := 0.8 + 5.2*math.Pow(musicEnergy, 1.05) // 0.8 .. 6.0 LEDs each side
-			beatFlash := 0.0
-			if beatAge >= 0 && beatAge < 0.18 && beatPower > 0 {
-				beatFlash = (1.0 - beatAge/0.18) * beatPower
-			}
-
-			for i := 0; i < numRingLEDs; i++ {
-				d := math.Abs(float64(i) - musicRot)
-				if d > float64(numRingLEDs)/2.0 {
-					d = float64(numRingLEDs) - d
-				}
-				if d >= halfSpan {
-					continue
-				}
-				edge := halfSpan - d
-				if edge > 1.0 {
-					edge = 1.0
-				}
-				bIdx := int(d)
-				if bIdx > 5 {
-					bIdx = 5
-				}
-				bandLvl := bands[bIdx]
-				if bandLvl < 0 {
-					bandLvl = 0
-				} else if bandLvl > 1 {
-					bandLvl = 1
-				}
-				profile := 1.0 - 0.30*(d/halfSpan)
-				val := edge * profile * (0.45 + 0.55*(0.55*musicEnergy+0.45*bandLvl))
-				if val > 1.0 {
-					val = 1.0
-				}
-				hue := math.Mod(musicHue+d*16.0, 360.0)
-				sat := 1.0
-				if beatFlash > 0 && d < 2.2 {
-					boost := beatFlash * (1.0 - d/2.2)
-					sat = math.Max(0.22, sat-boost*0.75)
-					val = math.Min(1.0, val+boost*0.55)
-				}
-				r, g, bl := hsvToRGB(hue, sat, val*volScale)
-				ring[i] = [3]uint8{r, g, bl}
+			ring[i] = [3]uint8{
+				gammaLUT[clampInt(int(math.Round(r)), 0, 255)],
+				gammaLUT[clampInt(int(math.Round(g)), 0, 255)],
+				gammaLUT[clampInt(int(math.Round(b)), 0, 255)],
 			}
 		}
 	case st == StateClosing:

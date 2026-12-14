@@ -359,16 +359,6 @@
         </div>
       </div>
 
-      <div style="margin-top:8px;">
-        <label>音乐灯效风格</label>
-        <select id="ledMusicEffect">
-          <option value="scroll">旋律流光 (Scroll · 低红/中绿/高蓝流动)</option>
-          <option value="grav">重力星点 (WLED Gravcentric · 节拍弹跳回落)</option>
-          <option value="energy">三色极光 (Energy · 低中高三层叠加)</option>
-          <option value="arc">旋转光弧 (Arc · 音量张合 + 音高变色)</option>
-        </select>
-      </div>
-
       <div class="row3">
         <div>
           <label>聆听灯色</label>
@@ -1445,7 +1435,6 @@ function populateForm(s) {
   const l = s.config.led;
   document.getElementById('ledBrightness').value = l.brightness;
   document.getElementById('nightBrightness').value = l.night_brightness;
-  document.getElementById('ledMusicEffect').value = l.music_effect || 'scroll';
   setColorInput('listeningColor', 'listeningColorPicker', l.listening_color || '#00ff00');
   setColorInput('thinkingColor', 'thinkingColorPicker', l.thinking_color || '#2078ff');
   setColorInput('speakingColor', 'speakingColorPicker', l.speaking_color || '#2078ff');
@@ -1522,8 +1511,7 @@ async function saveConfig() {
       night_mode_enabled: document.getElementById('nightModeEnabled').checked,
       night_start: document.getElementById('nightStart').value,
       night_end: document.getElementById('nightEnd').value,
-      night_brightness: Number.isNaN(rawNightBrightness) ? 0 : Math.min(255, Math.max(0, rawNightBrightness)),
-      music_effect: document.getElementById('ledMusicEffect').value || 'scroll'
+      night_brightness: Number.isNaN(rawNightBrightness) ? 0 : Math.min(255, Math.max(0, rawNightBrightness))
     },
     wake_word: {
       enabled: document.getElementById('wakeEnabled').checked,
