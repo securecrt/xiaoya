@@ -2523,7 +2523,7 @@ func (c *Controller) handleLocalVoiceCommand(keyword string) bool {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
 			if c.cfgMgr.Get().TTS.Enabled {
-				_ = c.SpeakTTS(ctx, TTSOptions{Text: "好的"})
+				_ = c.SpeakTTS(ctx, TTSOptions{Text: "好的，这就给你播放音乐"})
 			}
 			if c.musicPlayer != nil && c.musicPlayer.IsActive() && c.musicPlayer.IsPaused() {
 				if err := c.MusicResume(ctx); err == nil {
