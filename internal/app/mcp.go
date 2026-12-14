@@ -30,6 +30,15 @@ func (c *Controller) MCPClientStatuses() []mcpclient.ServerStatus {
 	return c.mcpClients.Statuses()
 }
 
+// TestMCPClient probes a single external MCP server config without modifying
+// the saved client list.
+func (c *Controller) TestMCPClient(ctx context.Context, cfg config.MCPClientConfig) mcpclient.ServerStatus {
+	if c.mcpClients == nil {
+		return mcpclient.ServerStatus{Name: cfg.Name, URL: cfg.URL, LastError: "mcp client manager unavailable"}
+	}
+	return c.mcpClients.TestOne(ctx, cfg)
+}
+
 // RefreshMCPClients re-discovers tools from all enabled external MCP servers.
 func (c *Controller) RefreshMCPClients(ctx context.Context) []mcpclient.ServerStatus {
 	if c.mcpClients == nil {

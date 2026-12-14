@@ -530,18 +530,54 @@
     <!-- Bidirectional MCP (Server + Client) -->
     <div class="card">
       <h2>
-        <span>双向 MCP 接口 (Streamable HTTP)</span>
-        <button type="button" class="sm" onclick="refreshMCPClients()">刷新外部 MCP 工具</button>
+        <span>小雅 MCP Server (对外提供能力)</span>
+        <button type="button" class="sm" onclick="genMCPServerToken()">随机生成 Token</button>
       </h2>
       <div class="switch-row">
-        <span>启用小雅 MCP Server（供外部 Agent 调用：<code>POST /mcp</code>）</span>
+        <span>启用小雅 MCP Server（<code>POST /mcp</code>）</span>
         <input id="mcpServerEnabled" type="checkbox" />
       </div>
-      <label style="margin-top:8px;">Server Bearer Token（启用 MCP Server 时必填）<small id="mcpTokenHint" style="color:var(--muted);"></small></label>
-      <input id="mcpServerToken" type="password" placeholder="启用前请设置访问 Token（留空保持不变）" autocomplete="off" />
-      <label style="margin-top:10px;">外部 MCP Client 列表（JSON 数组，工具自动注入语音后台 decider）</label>
-      <textarea id="mcpClientsJson" rows="7" style="font-family:monospace;font-size:0.8rem;" placeholder='[{"name":"ha","url":"http://10.0.0.20:8123/mcp","token":"","enabled":true,"timeout_sec":10,"allowed_tools":[]}]'></textarea>
-      <div id="mcpClientStatusList" style="margin-top:8px;font-size:0.82rem;color:var(--muted);">暂无外部 MCP 连接</div>
+      <label style="margin-top:8px;">Server Bearer Token（启用时必填）<small id="mcpTokenHint" style="color:var(--muted);"></small></label>
+      <input id="mcpServerToken" type="password" placeholder="点击右上角随机生成，或手动输入" autocomplete="off" />
+
+      <hr style="border:none;border-top:1px solid var(--border);margin:14px 0;" />
+
+      <h2 style="margin-bottom:10px;">
+        <span>外部 MCP 服务管理 (挂载到语音大脑)</span>
+        <span style="display:flex;gap:6px;">
+          <button type="button" class="sm primary" onclick="openMCPClientForm(-1)">+ 添加服务</button>
+          <button type="button" class="sm" onclick="refreshMCPClients()">刷新全部</button>
+        </span>
+      </h2>
+
+      <!-- Add / Edit External MCP Form -->
+      <div id="mcpClientFormWrap" style="display:none;background:#0d1424;border:1px solid var(--border);border-radius:10px;padding:12px;margin-bottom:12px;">
+        <div style="font-weight:600;font-size:0.88rem;margin-bottom:6px;" id="mcpFormTitle">添加外部 MCP 服务</div>
+        <div class="row2">
+          <div><label style="margin-top:4px;">服务名称</label><input id="mcpEditName" type="text" placeholder="如 homeassistant / pve" /></div>
+          <div><label style="margin-top:4px;">超时 (秒)</label><input id="mcpEditTimeout" type="number" min="1" max="60" value="10" /></div>
+        </div>
+        <label>MCP 地址 (Streamable HTTP URL)</label>
+        <input id="mcpEditUrl" type="text" placeholder="http://10.0.0.20:8123/mcp" />
+        <label>Bearer Token（可选，编辑留空保持不变，填 __CLEAR__ 清除）<small id="mcpEditTokHint" style="color:var(--muted);"></small></label>
+        <input id="mcpEditToken" type="password" placeholder="无鉴权可留空" autocomplete="off" />
+        <label>工具白名单（可选，逗号分隔，留空表示允许全部工具）</label>
+        <input id="mcpEditAllow" type="text" placeholder="如 turn_off_light,get_temperature" />
+        <div class="switch-row" style="margin-top:6px;">
+          <span>启用此 MCP 服务</span>
+          <input id="mcpEditEnabled" type="checkbox" checked />
+        </div>
+        <div id="mcpEditTestMsg" style="font-size:0.8rem;color:var(--muted);margin-top:6px;display:none;"></div>
+        <div class="btn-row" style="margin-top:10px;">
+          <button type="button" class="sm" onclick="testMCPFormClient()">测试连接</button>
+          <button type="button" class="sm primary" onclick="saveMCPFormClient()">保存并连接</button>
+          <button type="button" class="sm" onclick="closeMCPClientForm()">取消</button>
+        </div>
+      </div>
+
+      <div id="mcpClientList" style="display:flex;flex-direction:column;gap:8px;">
+        <div style="font-size:0.84rem;color:var(--muted);">暂无已配置的外部 MCP 服务，点右上角「+ 添加服务」即可接入。</div>
+      </div>
     </div>
 
   </div>
@@ -1546,10 +1582,11 @@ function populateForm(s) {
   document.getElementById('ttsApiKey').value = '';
 
   const mcpCfg = s.config.mcp || {};
-  document.getElementById('mcpServerEnabled').checked = mcpCfg.server_enabled !== false;
+  document.getElementById('mcpServerEnabled').checked = !!mcpCfg.server_enabled;
   document.getElementById('mcpTokenHint').textContent = mcpCfg.server_token ? ` (已配置: ${mcpCfg.server_token})` : '';
   document.getElementById('mcpServerToken').value = '';
-  document.getElementById('mcpClientsJson').value = JSON.stringify(mcpCfg.clients || [], null, 2);
+  mcpClientsState = Array.isArray(mcpCfg.clients) ? mcpCfg.clients.map(c => ({...c})) : [];
+  renderMCPClientCards();
   loadMCPStatus();
 }
 
@@ -1635,10 +1672,9 @@ async function saveConfig() {
     mcp: {
       server_enabled: document.getElementById('mcpServerEnabled').checked,
       server_token: document.getElementById('mcpServerToken').value.trim(),
-      clients: parseMCPClientsInput()
+      clients: mcpClientsState
     }
   };
-  if (payload.mcp.clients === null) return;
   const res = await fetch('/api/config', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
@@ -1659,17 +1695,238 @@ async function saveConfig() {
   toast('配置已保存并生效');
 }
 
-function parseMCPClientsInput() {
-  const raw = (document.getElementById('mcpClientsJson').value || '').trim();
-  if (!raw) return [];
-  try {
-    const arr = JSON.parse(raw);
-    if (!Array.isArray(arr)) throw new Error('必须是 JSON 数组');
-    return arr;
-  } catch (e) {
-    toast('外部 MCP Client JSON 格式错误: ' + e.message, true);
-    return null;
+let mcpClientsState = [];
+let mcpStatusesByName = {};
+let mcpEditIdx = -1;
+
+function genMCPServerToken() {
+  const bytes = new Uint8Array(18);
+  if (window.crypto && crypto.getRandomValues) {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
   }
+  const tok = 'xy_' + Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+  const inp = document.getElementById('mcpServerToken');
+  inp.type = 'text';
+  inp.value = tok;
+  document.getElementById('mcpServerEnabled').checked = true;
+  toast('已生成随机 Token，点右上角「保存全部配置」生效');
+}
+
+function openMCPClientForm(idx) {
+  mcpEditIdx = idx;
+  const wrap = document.getElementById('mcpClientFormWrap');
+  const msg = document.getElementById('mcpEditTestMsg');
+  msg.style.display = 'none';
+  msg.textContent = '';
+  if (idx >= 0 && mcpClientsState[idx]) {
+    const c = mcpClientsState[idx];
+    document.getElementById('mcpFormTitle').textContent = '编辑外部 MCP 服务';
+    document.getElementById('mcpEditName').value = c.name || '';
+    document.getElementById('mcpEditUrl').value = c.url || '';
+    document.getElementById('mcpEditTimeout').value = c.timeout_sec || 10;
+    document.getElementById('mcpEditToken').value = '';
+    document.getElementById('mcpEditTokHint').textContent = c.token ? ` (已配置: ${c.token})` : '';
+    document.getElementById('mcpEditAllow').value = (c.allowed_tools || []).join(', ');
+    document.getElementById('mcpEditEnabled').checked = c.enabled !== false;
+  } else {
+    document.getElementById('mcpFormTitle').textContent = '添加外部 MCP 服务';
+    document.getElementById('mcpEditName').value = '';
+    document.getElementById('mcpEditUrl').value = '';
+    document.getElementById('mcpEditTimeout').value = 10;
+    document.getElementById('mcpEditToken').value = '';
+    document.getElementById('mcpEditTokHint').textContent = '';
+    document.getElementById('mcpEditAllow').value = '';
+    document.getElementById('mcpEditEnabled').checked = true;
+  }
+  wrap.style.display = 'block';
+}
+
+function closeMCPClientForm() {
+  document.getElementById('mcpClientFormWrap').style.display = 'none';
+  mcpEditIdx = -1;
+}
+
+function readMCPFormDraft() {
+  const name = (document.getElementById('mcpEditName').value || '').trim();
+  const url = (document.getElementById('mcpEditUrl').value || '').trim();
+  const timeout = parseInt(document.getElementById('mcpEditTimeout').value, 10) || 10;
+  const token = (document.getElementById('mcpEditToken').value || '').trim();
+  const allowRaw = (document.getElementById('mcpEditAllow').value || '').trim();
+  const allowed = allowRaw ? allowRaw.split(',').map(s => s.trim()).filter(Boolean) : [];
+  const enabled = document.getElementById('mcpEditEnabled').checked;
+  return { name, url, token, enabled, timeout_sec: timeout, allowed_tools: allowed };
+}
+
+async function testMCPFormClient() {
+  const draft = readMCPFormDraft();
+  if (!draft.url) {
+    toast('请先填写 MCP 地址', true);
+    return;
+  }
+  const msg = document.getElementById('mcpEditTestMsg');
+  msg.style.display = 'block';
+  msg.style.color = 'var(--muted)';
+  msg.textContent = '正在测试连接并拉取工具列表...';
+  try {
+    const res = await fetch('/api/mcp/test', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(draft)
+    });
+    const data = await res.json();
+    const st = data.status || {};
+    if (st.connected) {
+      msg.style.color = '#10d876';
+      const names = (st.tools || []).slice(0, 8).join(', ');
+      msg.textContent = `连接成功！发现 ${st.tool_count || 0} 个工具${names ? '：' + names + (st.tool_count > 8 ? ' ...' : '') : ''}`;
+    } else {
+      msg.style.color = '#f87171';
+      msg.textContent = '连接失败：' + (st.last_error || data.error || '未知错误');
+    }
+  } catch (err) {
+    msg.style.color = '#f87171';
+    msg.textContent = '请求失败：' + err.message;
+  }
+}
+
+async function persistMCPClients(nextList, successMsg) {
+  try {
+    const res = await fetch('/api/mcp/clients', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({clients: nextList})
+    });
+    const data = await res.json();
+    if (!res.ok || !data.ok) {
+      toast(data.error || '保存外部 MCP 失败', true);
+      return false;
+    }
+    if (data.config && data.config.mcp && Array.isArray(data.config.mcp.clients)) {
+      mcpClientsState = data.config.mcp.clients.map(c => ({...c}));
+    } else {
+      mcpClientsState = nextList;
+    }
+    updateMCPStatusMap(data.statuses || []);
+    renderMCPClientCards();
+    if (successMsg) toast(successMsg);
+    return true;
+  } catch (err) {
+    toast('保存失败: ' + err.message, true);
+    return false;
+  }
+}
+
+async function saveMCPFormClient() {
+  const draft = readMCPFormDraft();
+  if (!draft.name || !draft.url) {
+    toast('服务名称和 MCP 地址不能为空', true);
+    return;
+  }
+  const next = mcpClientsState.map(c => ({...c}));
+  if (mcpEditIdx >= 0 && mcpEditIdx < next.length) {
+    if (!draft.token) draft.token = next[mcpEditIdx].token || '';
+    next[mcpEditIdx] = draft;
+  } else {
+    next.push(draft);
+  }
+  if (await persistMCPClients(next, '外部 MCP 已保存并刷新工具')) {
+    closeMCPClientForm();
+  }
+}
+
+async function toggleMCPClient(idx, enabled) {
+  const next = mcpClientsState.map(c => ({...c}));
+  if (!next[idx]) return;
+  next[idx].enabled = !!enabled;
+  await persistMCPClients(next, enabled ? '已启用并刷新工具' : '已禁用该外部 MCP');
+}
+
+async function deleteMCPClient(idx) {
+  const c = mcpClientsState[idx];
+  if (!c || !confirm(`确定删除外部 MCP 服务「${c.name}」吗？`)) return;
+  const next = mcpClientsState.filter((_, i) => i !== idx);
+  await persistMCPClients(next, '已删除外部 MCP 服务');
+}
+
+async function testSavedMCPClient(idx) {
+  const c = mcpClientsState[idx];
+  if (!c) return;
+  toast(`正在测试 ${c.name}...`);
+  try {
+    const res = await fetch('/api/mcp/test', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(c)
+    });
+    const data = await res.json();
+    const st = data.status || {};
+    if (st.connected) {
+      mcpStatusesByName[c.name] = st;
+      renderMCPClientCards();
+      toast(`${c.name} 连接正常（${st.tool_count || 0} 个工具）`);
+    } else {
+      mcpStatusesByName[c.name] = st;
+      renderMCPClientCards();
+      toast(`${c.name} 连接失败: ${st.last_error || '未知错误'}`, true);
+    }
+  } catch (err) {
+    toast(`测试失败: ${err.message}`, true);
+  }
+}
+
+function updateMCPStatusMap(statuses) {
+  mcpStatusesByName = {};
+  for (const st of (statuses || [])) {
+    if (st && st.name) mcpStatusesByName[st.name] = st;
+  }
+}
+
+function renderMCPClientCards() {
+  const el = document.getElementById('mcpClientList');
+  if (!el) return;
+  if (!mcpClientsState.length) {
+    el.innerHTML = '<div style="font-size:0.84rem;color:var(--muted);">暂无已配置的外部 MCP 服务，点右上角「+ 添加服务」即可接入。</div>';
+    return;
+  }
+  el.innerHTML = mcpClientsState.map((c, idx) => {
+    const st = mcpStatusesByName[c.name] || {};
+    let badgeText = '待连接', badgeColor = '#64748b';
+    if (!c.enabled) {
+      badgeText = '已禁用';
+      badgeColor = '#64748b';
+    } else if (st.connected) {
+      badgeText = `已连接 · ${st.tool_count || 0} 个工具`;
+      badgeColor = '#10d876';
+    } else if (st.last_error) {
+      badgeText = '失败';
+      badgeColor = '#f87171';
+    }
+    const toolsHtml = (st.tools && st.tools.length)
+      ? `<div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:6px;">${st.tools.map(t => `<span style="font-size:0.72rem;background:#162038;border:1px solid var(--border);border-radius:6px;padding:1px 6px;color:#cfe0ff;font-family:monospace;">${escHtml(t)}</span>`).join('')}</div>`
+      : '';
+    const errHtml = (c.enabled && st.last_error)
+      ? `<div style="font-size:0.76rem;color:#f87171;margin-top:4px;word-break:break-all;">${escHtml(st.last_error)}</div>`
+      : '';
+    return `<div style="background:#0d1424;border:1px solid var(--border);border-radius:10px;padding:10px 12px;">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+        <div style="display:flex;align-items:center;gap:8px;">
+          <strong style="font-size:0.9rem;">${escHtml(c.name)}</strong>
+          <span style="font-size:0.74rem;padding:2px 8px;border-radius:999px;background:#162038;color:${badgeColor};border:1px solid ${badgeColor}44;">${escHtml(badgeText)}</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:6px;">
+          <input type="checkbox" ${c.enabled ? 'checked' : ''} onchange="toggleMCPClient(${idx}, this.checked)" title="启用/禁用" />
+          <button type="button" class="sm" onclick="testSavedMCPClient(${idx})">测试</button>
+          <button type="button" class="sm" onclick="openMCPClientForm(${idx})">编辑</button>
+          <button type="button" class="sm" onclick="deleteMCPClient(${idx})">删除</button>
+        </div>
+      </div>
+      <div style="font-size:0.78rem;color:var(--muted);margin-top:4px;word-break:break-all;">${escHtml(c.url)}${(c.allowed_tools && c.allowed_tools.length) ? ' · 白名单: ' + escHtml(c.allowed_tools.join(', ')) : ''}</div>
+      ${errHtml}
+      ${toolsHtml}
+    </div>`;
+  }).join('');
 }
 
 async function sendTTSTest(e) {
@@ -1695,25 +1952,13 @@ async function sendTTSTest(e) {
   }
 }
 
-function renderMCPStatuses(clients) {
-  const el = document.getElementById('mcpClientStatusList');
-  if (!el) return;
-  if (!clients || !clients.length) {
-    el.textContent = '暂无已配置的外部 MCP Server';
-    return;
-  }
-  el.innerHTML = clients.map(c => {
-    const badge = !c.enabled ? '已禁用' : (c.connected ? `已连接 · ${c.tool_count} 个工具` : `失败: ${c.last_error || '未连接'}`);
-    return `<div style="padding:4px 0;"><strong>${escHtml(c.name || '(未命名)')}</strong> (${escHtml(c.url || '')}) — ${escHtml(badge)}</div>`;
-  }).join('');
-}
-
 async function loadMCPStatus() {
   try {
     const res = await fetch('/api/mcp/status');
     if (!res.ok) return;
     const data = await res.json();
-    renderMCPStatuses(data.clients || []);
+    updateMCPStatusMap(data.clients || []);
+    renderMCPClientCards();
   } catch (_) {}
 }
 
@@ -1725,7 +1970,8 @@ async function refreshMCPClients() {
       toast(data.error || '刷新 MCP 失败', true);
       return;
     }
-    renderMCPStatuses(data.clients || []);
+    updateMCPStatusMap(data.clients || []);
+    renderMCPClientCards();
     toast('外部 MCP 工具已刷新');
   } catch (err) {
     toast('刷新 MCP 失败: ' + err.message, true);

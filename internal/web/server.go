@@ -86,6 +86,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/tts", s.handleTTS)
 	s.mux.HandleFunc("/api/mcp/status", s.handleMCPStatus)
 	s.mux.HandleFunc("/api/mcp/refresh", s.handleMCPRefresh)
+	s.mux.HandleFunc("/api/mcp/clients", s.handleMCPClients)
+	s.mux.HandleFunc("/api/mcp/test", s.handleMCPTest)
 	if h := s.ctrl.MCPHandler(); h != nil {
 		s.mux.Handle("/mcp", h)
 	}

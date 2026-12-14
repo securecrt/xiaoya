@@ -101,6 +101,54 @@ func (m *Manager) Configure(clients []config.MCPClientConfig) {
 	m.mu.Unlock()
 }
 
+// TestOne performs a live initialize + tools/list probe against a single
+// MCPClientConfig without mutating the manager's active server registry.
+func (m *Manager) TestOne(ctx context.Context, cfg config.MCPClientConfig) ServerStatus {
+	st := ServerStatus{
+		Name:    cfg.Name,
+		URL:     cfg.URL,
+		Enabled: cfg.Enabled,
+	}
+	if strings.TrimSpace(cfg.URL) == "" {
+		st.LastError = "URL 不能为空"
+		return st
+	}
+	timeout := time.Duration(cfg.TimeoutSec) * time.Second
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	tctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	initParams, _ := json.Marshal(mcpproto.InitializeParams{
+		ProtocolVersion: mcpproto.ProtocolVersion,
+		Capabilities:    map[string]any{},
+		ClientInfo:      mcpproto.Implementation{Name: "xiaoya-mini", Version: "1.0.0"},
+	})
+	_, sessionID, err := m.rpcCall(tctx, cfg, "", "initialize", initParams)
+	if err != nil {
+		st.LastError = fmt.Sprintf("initialize: %v", err)
+		return st
+	}
+	rawResult, _, err := m.rpcCall(tctx, cfg, sessionID, "tools/list", nil)
+	if err != nil {
+		st.LastError = fmt.Sprintf("tools/list: %v", err)
+		return st
+	}
+	var listRes mcpproto.ListToolsResult
+	if err := json.Unmarshal(rawResult, &listRes); err != nil {
+		st.LastError = fmt.Sprintf("decode tools/list: %v", err)
+		return st
+	}
+	st.Connected = true
+	st.ToolCount = len(listRes.Tools)
+	st.UpdatedAt = time.Now().Format(time.RFC3339)
+	for _, t := range listRes.Tools {
+		st.Tools = append(st.Tools, t.Name)
+	}
+	return st
+}
+
 // RefreshAll queries initialize + tools/list on every enabled external MCP server.
 func (m *Manager) RefreshAll(ctx context.Context) []ServerStatus {
 	m.mu.RLock()
