@@ -155,6 +155,38 @@ type BluetoothConfig struct {
 	Enabled bool `json:"enabled"`
 }
 
+// TTSConfig configures a self-hosted OpenAI-compatible TTS server
+// (e.g. Kokoro-FastAPI on PVE :8880) for verbatim speech announcements.
+type TTSConfig struct {
+	Enabled     bool    `json:"enabled"`
+	BaseURL     string  `json:"base_url"`
+	APIKey      string  `json:"api_key"`
+	Model       string  `json:"model"`
+	Voice       string  `json:"voice"`
+	Format      string  `json:"format"` // "pcm" (24kHz mono) or "wav"
+	Speed       float64 `json:"speed"`
+	UseForTasks bool    `json:"use_for_tasks"`
+}
+
+// MCPClientConfig describes one external MCP server mounted into Xiaoya's
+// backend decider tool registry.
+type MCPClientConfig struct {
+	Name         string   `json:"name"`
+	URL          string   `json:"url"`
+	Token        string   `json:"token"`
+	Enabled      bool     `json:"enabled"`
+	TimeoutSec   int      `json:"timeout_sec"`
+	AllowedTools []string `json:"allowed_tools,omitempty"`
+}
+
+// MCPConfig configures Xiaoya's bidirectional MCP server (/mcp) and external
+// MCP client connections.
+type MCPConfig struct {
+	ServerEnabled bool              `json:"server_enabled"`
+	ServerToken   string            `json:"server_token"`
+	Clients       []MCPClientConfig `json:"clients"`
+}
+
 type Config struct {
 	Gemini    GeminiConfig    `json:"gemini"`
 	Audio     AudioConfig     `json:"audio"`
@@ -162,6 +194,8 @@ type Config struct {
 	WakeWord  WakeWordConfig  `json:"wake_word"`
 	Music     MusicConfig     `json:"music"`
 	Bluetooth BluetoothConfig `json:"bluetooth"`
+	TTS       TTSConfig       `json:"tts"`
+	MCP       MCPConfig       `json:"mcp"`
 }
 
 // BuiltInPresets returns the curated persona presets for Xiaoya Mini.
@@ -265,6 +299,19 @@ func DefaultConfig() Config {
 			SherpaConfirm: false,
 			WakeRecord:    true,
 			FrontendMode:  "xiaoya",
+		},
+		TTS: TTSConfig{
+			Enabled:     false,
+			BaseURL:     "http://10.0.0.20:8880/v1/audio/speech",
+			Model:       "kokoro",
+			Voice:       "zf_xiaoxiao",
+			Format:      "pcm",
+			Speed:       1.0,
+			UseForTasks: true,
+		},
+		MCP: MCPConfig{
+			ServerEnabled: true,
+			Clients:       []MCPClientConfig{},
 		},
 	}
 }
@@ -383,6 +430,31 @@ func (c *Config) normalize() {
 	if c.LED.NightEnd == "" {
 		c.LED.NightEnd = def.LED.NightEnd
 	}
+	if strings.TrimSpace(c.TTS.BaseURL) == "" {
+		c.TTS.BaseURL = def.TTS.BaseURL
+	}
+	if strings.TrimSpace(c.TTS.Model) == "" {
+		c.TTS.Model = def.TTS.Model
+	}
+	if strings.TrimSpace(c.TTS.Voice) == "" {
+		c.TTS.Voice = def.TTS.Voice
+	}
+	if c.TTS.Format != "wav" {
+		c.TTS.Format = "pcm"
+	}
+	if c.TTS.Speed < 0.25 || c.TTS.Speed > 4.0 {
+		c.TTS.Speed = def.TTS.Speed
+	}
+	if c.MCP.Clients == nil {
+		c.MCP.Clients = []MCPClientConfig{}
+	}
+	for i := range c.MCP.Clients {
+		if c.MCP.Clients[i].TimeoutSec <= 0 {
+			c.MCP.Clients[i].TimeoutSec = 10
+		} else if c.MCP.Clients[i].TimeoutSec > 60 {
+			c.MCP.Clients[i].TimeoutSec = 60
+		}
+	}
 
 }
 
@@ -409,6 +481,16 @@ func cloneConfig(c Config) Config {
 	if c.Gemini.ResumeTTLMinutes != nil {
 		c.Gemini.ResumeTTLMinutes = intPtr(*c.Gemini.ResumeTTLMinutes)
 	}
+	if c.MCP.Clients != nil {
+		cl := make([]MCPClientConfig, len(c.MCP.Clients))
+		for i, item := range c.MCP.Clients {
+			if item.AllowedTools != nil {
+				item.AllowedTools = append([]string(nil), item.AllowedTools...)
+			}
+			cl[i] = item
+		}
+		c.MCP.Clients = cl
+	}
 	return c
 }
 
@@ -417,6 +499,17 @@ func (c Config) Masked() Config {
 	c = cloneConfig(c)
 	if c.Gemini.APIKey != "" {
 		c.Gemini.APIKey = maskSecret(c.Gemini.APIKey)
+	}
+	if c.TTS.APIKey != "" {
+		c.TTS.APIKey = maskSecret(c.TTS.APIKey)
+	}
+	if c.MCP.ServerToken != "" {
+		c.MCP.ServerToken = maskSecret(c.MCP.ServerToken)
+	}
+	for i := range c.MCP.Clients {
+		if c.MCP.Clients[i].Token != "" {
+			c.MCP.Clients[i].Token = maskSecret(c.MCP.Clients[i].Token)
+		}
 	}
 	return c
 }

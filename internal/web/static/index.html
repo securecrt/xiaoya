@@ -475,6 +475,71 @@
       <div class="kv" style="margin-top:8px;"><span>蓝牙状态</span><span id="bluetoothStatus">检测中</span></div>
     </div>
 
+    <!-- Self-hosted OpenAI-compatible TTS -->
+    <div class="card">
+      <h2>自托管 TTS 朗读 (Kokoro / OpenAI 兼容)</h2>
+      <div class="switch-row">
+        <span>启用自托管 TTS（供 /api/tts 与 MCP speak_tts 使用）</span>
+        <input id="ttsEnabled" type="checkbox" />
+      </div>
+      <div class="switch-row">
+        <span>定时语音提醒优先走本地 TTS（免费、免连 Gemini）</span>
+        <input id="ttsUseForTasks" type="checkbox" />
+      </div>
+      <label style="margin-top:8px;">TTS 接口地址 (OpenAI /v1/audio/speech)</label>
+      <input id="ttsBaseUrl" type="text" placeholder="http://10.0.0.20:8880/v1/audio/speech" />
+      <div class="row2" style="margin-top:8px;">
+        <div><label>模型 (model)</label><input id="ttsModel" type="text" placeholder="kokoro" /></div>
+        <div>
+          <label>音色 (voice)</label>
+          <input id="ttsVoice" type="text" list="ttsVoiceList" placeholder="zf_xiaoxiao" />
+          <datalist id="ttsVoiceList">
+            <option value="zf_xiaoxiao"></option>
+            <option value="zf_xiaobei"></option>
+            <option value="zf_xiaoni"></option>
+            <option value="zf_xiaoyi"></option>
+            <option value="zm_yunxi"></option>
+            <option value="zm_yunjian"></option>
+            <option value="zm_yunxia"></option>
+            <option value="zm_yunyang"></option>
+          </datalist>
+        </div>
+      </div>
+      <div class="row2" style="margin-top:8px;">
+        <div>
+          <label>音频格式</label>
+          <select id="ttsFormat">
+            <option value="pcm">pcm (24kHz 流式直通)</option>
+            <option value="wav">wav (自动重采样)</option>
+          </select>
+        </div>
+        <div><label>语速 (0.25~4.0)</label><input id="ttsSpeed" type="number" min="0.25" max="4" step="0.05" value="1.0" /></div>
+      </div>
+      <label style="margin-top:8px;">API Key（可选，留空保持不变）<small id="ttsKeyHint" style="color:var(--muted);"></small></label>
+      <input id="ttsApiKey" type="password" placeholder="无鉴权可留空" autocomplete="off" />
+      <form class="speak-row" onsubmit="sendTTSTest(event)" style="margin-top:10px;">
+        <input id="ttsTestInput" type="text" placeholder="输入文字试听自托管 TTS 朗读..." />
+        <button type="submit" class="primary sm">朗读</button>
+      </form>
+    </div>
+
+    <!-- Bidirectional MCP (Server + Client) -->
+    <div class="card full">
+      <h2>
+        <span>双向 MCP 接口 (Streamable HTTP)</span>
+        <button type="button" class="sm" onclick="refreshMCPClients()">刷新外部 MCP 工具</button>
+      </h2>
+      <div class="switch-row">
+        <span>启用小雅 MCP Server（供外部 Agent 调用：<code>POST /mcp</code>）</span>
+        <input id="mcpServerEnabled" type="checkbox" />
+      </div>
+      <label style="margin-top:8px;">Server Bearer Token（可选，留空局域网免鉴权）<small id="mcpTokenHint" style="color:var(--muted);"></small></label>
+      <input id="mcpServerToken" type="password" placeholder="留空表示免鉴权（输入 __CLEAR__ 清除）" autocomplete="off" />
+      <label style="margin-top:10px;">外部 MCP Client 列表（JSON 数组，工具自动注入语音后台 decider）</label>
+      <textarea id="mcpClientsJson" rows="5" style="font-family:monospace;font-size:0.8rem;" placeholder='[{"name":"ha","url":"http://10.0.0.20:8123/mcp","token":"","enabled":true,"timeout_sec":10,"allowed_tools":[]}]'></textarea>
+      <div id="mcpClientStatusList" style="margin-top:8px;font-size:0.82rem;color:var(--muted);">暂无外部 MCP 连接</div>
+    </div>
+
   </div>
 
   <div class="tab-panel" id="panel-music">
@@ -1086,7 +1151,7 @@ function updateSystem(sys, bt, wake, dbg) {
     const prob = dbg.mww_prob || 0;
     document.getElementById('dbgMww').textContent = prob.toFixed(3);
     document.getElementById('dbgMwwSub').textContent =
-      `滑窗平均 ${(dbg.mww_avg || 0).toFixed(3)} · 触发 ${dbg.mww_triggers || 0} · ${dbg.sherpa_confirm ? 'sherpa 确认开 · 拒绝 ' + (dbg.mww_rejects || 0) : 'cutoff 0.85 直通判定'}`;
+      `滑窗平均 ${(dbg.mww_avg || 0).toFixed(3)} · 触发 ${dbg.mww_triggers || 0} · ${dbg.sherpa_confirm ? 'sherpa 确认开 · 拒绝 ' + (dbg.mww_rejects || 0) : 'cutoff 0.92 直通判定'}`;
     document.getElementById('dbgMwwBar').style.width = Math.min(100, prob * 100) + '%';
     document.getElementById('dbgKws').textContent = `唤醒 ${dbg.wakes || 0} 次`;
     document.getElementById('dbgKwsSub').textContent = `语音段 ${dbg.segments || 0} · 电平 RMS/峰值 ${Math.round(dbg.mic_rms || 0)}/${Math.round(dbg.mic_peak || 0)}`;
@@ -1464,6 +1529,24 @@ function populateForm(s) {
 
   const b = s.config.bluetooth || {};
   document.getElementById('bluetoothEnabled').checked = !!b.enabled;
+
+  const ttsCfg = s.config.tts || {};
+  document.getElementById('ttsEnabled').checked = !!ttsCfg.enabled;
+  document.getElementById('ttsUseForTasks').checked = ttsCfg.use_for_tasks !== false;
+  document.getElementById('ttsBaseUrl').value = ttsCfg.base_url || 'http://10.0.0.20:8880/v1/audio/speech';
+  document.getElementById('ttsModel').value = ttsCfg.model || 'kokoro';
+  document.getElementById('ttsVoice').value = ttsCfg.voice || 'zf_xiaoxiao';
+  document.getElementById('ttsFormat').value = ttsCfg.format === 'wav' ? 'wav' : 'pcm';
+  document.getElementById('ttsSpeed').value = ttsCfg.speed || 1.0;
+  document.getElementById('ttsKeyHint').textContent = ttsCfg.api_key ? ` (已配置: ${ttsCfg.api_key})` : '';
+  document.getElementById('ttsApiKey').value = '';
+
+  const mcpCfg = s.config.mcp || {};
+  document.getElementById('mcpServerEnabled').checked = mcpCfg.server_enabled !== false;
+  document.getElementById('mcpTokenHint').textContent = mcpCfg.server_token ? ` (已配置: ${mcpCfg.server_token})` : '';
+  document.getElementById('mcpServerToken').value = '';
+  document.getElementById('mcpClientsJson').value = JSON.stringify(mcpCfg.clients || [], null, 2);
+  loadMCPStatus();
 }
 
 async function saveConfig() {
@@ -1534,8 +1617,24 @@ async function saveConfig() {
     },
     bluetooth: {
       enabled: document.getElementById('bluetoothEnabled').checked
+    },
+    tts: {
+      enabled: document.getElementById('ttsEnabled').checked,
+      use_for_tasks: document.getElementById('ttsUseForTasks').checked,
+      base_url: document.getElementById('ttsBaseUrl').value.trim(),
+      model: document.getElementById('ttsModel').value.trim(),
+      voice: document.getElementById('ttsVoice').value.trim(),
+      format: document.getElementById('ttsFormat').value,
+      speed: parseFloat(document.getElementById('ttsSpeed').value) || 1.0,
+      api_key: document.getElementById('ttsApiKey').value.trim()
+    },
+    mcp: {
+      server_enabled: document.getElementById('mcpServerEnabled').checked,
+      server_token: document.getElementById('mcpServerToken').value.trim(),
+      clients: parseMCPClientsInput()
     }
   };
+  if (payload.mcp.clients === null) return;
   const res = await fetch('/api/config', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
@@ -1548,7 +1647,85 @@ async function saveConfig() {
   }
   document.getElementById('keyHint').textContent = data.config.gemini.api_key ? `(已配置: ${data.config.gemini.api_key})` : '(未配置)';
   document.getElementById('apiKey').value = '';
+  document.getElementById('ttsKeyHint').textContent = (data.config.tts && data.config.tts.api_key) ? ` (已配置: ${data.config.tts.api_key})` : '';
+  document.getElementById('ttsApiKey').value = '';
+  document.getElementById('mcpTokenHint').textContent = (data.config.mcp && data.config.mcp.server_token) ? ` (已配置: ${data.config.mcp.server_token})` : '';
+  document.getElementById('mcpServerToken').value = '';
+  setTimeout(loadMCPStatus, 800);
   toast('配置已保存并生效');
+}
+
+function parseMCPClientsInput() {
+  const raw = (document.getElementById('mcpClientsJson').value || '').trim();
+  if (!raw) return [];
+  try {
+    const arr = JSON.parse(raw);
+    if (!Array.isArray(arr)) throw new Error('必须是 JSON 数组');
+    return arr;
+  } catch (e) {
+    toast('外部 MCP Client JSON 格式错误: ' + e.message, true);
+    return null;
+  }
+}
+
+async function sendTTSTest(e) {
+  e.preventDefault();
+  const inp = document.getElementById('ttsTestInput');
+  const text = (inp.value || '').trim();
+  if (!text) return;
+  try {
+    const res = await fetch('/api/tts', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({text})
+    });
+    const data = await res.json();
+    if (!res.ok || data.error) {
+      toast(data.error || 'TTS 播报失败', true);
+      return;
+    }
+    inp.value = '';
+    toast('TTS 朗读完成');
+  } catch (err) {
+    toast('TTS 请求失败: ' + err.message, true);
+  }
+}
+
+function renderMCPStatuses(clients) {
+  const el = document.getElementById('mcpClientStatusList');
+  if (!el) return;
+  if (!clients || !clients.length) {
+    el.textContent = '暂无已配置的外部 MCP Server';
+    return;
+  }
+  el.innerHTML = clients.map(c => {
+    const badge = !c.enabled ? '已禁用' : (c.connected ? `已连接 · ${c.tool_count} 个工具` : `失败: ${c.last_error || '未连接'}`);
+    return `<div style="padding:4px 0;"><strong>${escHtml(c.name || '(未命名)')}</strong> (${escHtml(c.url || '')}) — ${escHtml(badge)}</div>`;
+  }).join('');
+}
+
+async function loadMCPStatus() {
+  try {
+    const res = await fetch('/api/mcp/status');
+    if (!res.ok) return;
+    const data = await res.json();
+    renderMCPStatuses(data.clients || []);
+  } catch (_) {}
+}
+
+async function refreshMCPClients() {
+  try {
+    const res = await fetch('/api/mcp/refresh', {method: 'POST'});
+    const data = await res.json();
+    if (!res.ok) {
+      toast(data.error || '刷新 MCP 失败', true);
+      return;
+    }
+    renderMCPStatuses(data.clients || []);
+    toast('外部 MCP 工具已刷新');
+  } catch (err) {
+    toast('刷新 MCP 失败: ' + err.message, true);
+  }
 }
 
 function startSSE() {

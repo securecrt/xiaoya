@@ -83,6 +83,12 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/alarm/sounds", s.handleAlarmSounds)
 	s.mux.HandleFunc("/api/alarm/preview", s.handleAlarmPreview)
 	s.mux.HandleFunc("/api/alarm/upload", s.handleAlarmUpload)
+	s.mux.HandleFunc("/api/tts", s.handleTTS)
+	s.mux.HandleFunc("/api/mcp/status", s.handleMCPStatus)
+	s.mux.HandleFunc("/api/mcp/refresh", s.handleMCPRefresh)
+	if h := s.ctrl.MCPHandler(); h != nil {
+		s.mux.Handle("/mcp", h)
+	}
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
@@ -200,6 +206,44 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		c.WakeWord = incoming.WakeWord
 		c.Bluetooth = incoming.Bluetooth
 		c.Music.URL = strings.TrimSpace(incoming.Music.URL)
+
+		// TTS config (preserve masked API key).
+		prevTTSKey := c.TTS.APIKey
+		c.TTS = incoming.TTS
+		ttsKey := strings.TrimSpace(incoming.TTS.APIKey)
+		if ttsKey == "__CLEAR__" {
+			c.TTS.APIKey = ""
+		} else if ttsKey == "" || ttsKey == "***" || strings.Contains(ttsKey, "...") {
+			c.TTS.APIKey = prevTTSKey
+		} else {
+			c.TTS.APIKey = ttsKey
+		}
+
+		// MCP config (preserve masked server token and per-client tokens).
+		prevMCPTok := c.MCP.ServerToken
+		prevClientToks := make(map[string]string, len(c.MCP.Clients))
+		for _, cl := range c.MCP.Clients {
+			prevClientToks[cl.Name] = cl.Token
+		}
+		c.MCP = incoming.MCP
+		srvTok := strings.TrimSpace(incoming.MCP.ServerToken)
+		if srvTok == "__CLEAR__" {
+			c.MCP.ServerToken = ""
+		} else if srvTok == "" || srvTok == "***" || strings.Contains(srvTok, "...") {
+			c.MCP.ServerToken = prevMCPTok
+		} else {
+			c.MCP.ServerToken = srvTok
+		}
+		for i := range c.MCP.Clients {
+			tok := strings.TrimSpace(c.MCP.Clients[i].Token)
+			if tok == "__CLEAR__" {
+				c.MCP.Clients[i].Token = ""
+			} else if tok == "" || tok == "***" || strings.Contains(tok, "...") {
+				c.MCP.Clients[i].Token = prevClientToks[c.MCP.Clients[i].Name]
+			} else {
+				c.MCP.Clients[i].Token = tok
+			}
+		}
 	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())

@@ -242,6 +242,19 @@ func (c *Controller) executeScheduledTask(t tasks.Task) error {
 		if msg == "" {
 			msg = t.Title
 		}
+		if ttsCfg := c.cfgMgr.Get().TTS; ttsCfg.Enabled && ttsCfg.UseForTasks {
+			tctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+			err := c.SpeakTTS(tctx, TTSOptions{
+				Text:           msg,
+				Volume:         t.Volume,
+				InterruptSleep: true,
+			})
+			cancel()
+			if err == nil {
+				return nil
+			}
+			log.Printf("task local tts failed (%v), falling back to gemini speech", err)
+		}
 		prompt := fmt.Sprintf("定时提醒时间到了，请用自然温暖的简短口语播报以下提醒内容（不要追问、不要开启新话题）：%s", msg)
 		if err := c.runOneShotTaskSpeech(prompt, t.Volume); err != nil {
 			log.Printf("task speak failed (%v), falling back to local ringtone", err)

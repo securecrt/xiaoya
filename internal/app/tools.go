@@ -85,16 +85,19 @@ func (c *Controller) builtinSearchOn() bool {
 
 func (c *Controller) actionTools() []toolDef {
 	tools := c.allActionTools()
-	if !c.builtinSearchOn() {
-		return tools
-	}
-	out := tools[:0]
-	for _, t := range tools {
-		if t.decl.Name != "web_search" {
-			out = append(out, t)
+	if c.builtinSearchOn() {
+		out := tools[:0]
+		for _, t := range tools {
+			if t.decl.Name != "web_search" {
+				out = append(out, t)
+			}
 		}
+		tools = out
 	}
-	return out
+	if ext := c.mcpClientActionTools(); len(ext) > 0 {
+		tools = append(tools, ext...)
+	}
+	return tools
 }
 
 func (c *Controller) allActionTools() []toolDef {

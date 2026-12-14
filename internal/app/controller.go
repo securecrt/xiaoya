@@ -25,11 +25,14 @@ import (
 	"xiaoya-ai/internal/gemini"
 	"xiaoya-ai/internal/input"
 	"xiaoya-ai/internal/led"
+	"xiaoya-ai/internal/mcpclient"
+	"xiaoya-ai/internal/mcpserver"
 	"xiaoya-ai/internal/music"
 	"xiaoya-ai/internal/search"
 	"xiaoya-ai/internal/stockquote"
 	"xiaoya-ai/internal/system"
 	"xiaoya-ai/internal/tasks"
+	"xiaoya-ai/internal/tts"
 	"xiaoya-ai/internal/turen"
 	"xiaoya-ai/internal/wake"
 	"xiaoya-ai/internal/weather"
@@ -179,6 +182,10 @@ type Controller struct {
 	musicClient       *music.Client
 	musicPlayer       *music.LocalPlayer
 	taskMgr           *tasks.Manager
+	ttsClient         *tts.Client
+	ttsMu             sync.Mutex
+	mcpClients        *mcpclient.Manager
+	mcpServer         *mcpserver.Server
 
 	lastWakeKeyword string
 	lastWakeAt      time.Time
@@ -370,6 +377,8 @@ func NewController(cfgMgr *config.Manager, hardwareEnabled bool) *Controller {
 		btMgr:          bluetooth.NewManager(),
 		musicClient:    music.NewClient(cfg.Music.URL),
 		musicPlayer:    music.NewLocalPlayer(hardwareEnabled),
+		ttsClient:      tts.NewClient(),
+		mcpClients:     mcpclient.NewManager(),
 		state:          StateIdle,
 		volume:         vol,
 		taskRestoreVol: -1,
@@ -430,6 +439,15 @@ func NewController(cfgMgr *config.Manager, hardwareEnabled bool) *Controller {
 	c.taskMgr = tasks.NewManager(tasksPath, c.executeScheduledTask, func() {
 		c.broadcast("tasks", c.taskMgr.List())
 	})
+	c.mcpServer = c.initMCPServer()
+	c.mcpClients.Configure(cfg.MCP.Clients)
+	if len(cfg.MCP.Clients) > 0 {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			c.mcpClients.RefreshAll(ctx)
+		}()
+	}
 	return c
 }
 
@@ -1123,6 +1141,14 @@ func (c *Controller) ApplyConfig(oldCfg, newCfg config.Config) {
 		_, _ = c.SetVolume(newCfg.Audio.Volume, true)
 	}
 	c.ledCtrl.UpdateConfig(newCfg.LED)
+	if c.mcpClients != nil {
+		c.mcpClients.Configure(newCfg.MCP.Clients)
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			c.mcpClients.RefreshAll(ctx)
+		}()
+	}
 	if oldCfg.Bluetooth.Enabled != newCfg.Bluetooth.Enabled {
 		// Config already persisted by the save; just actuate.
 		// Async: bluez-service start/stop sleeps for seconds.
