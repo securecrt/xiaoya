@@ -1,0 +1,139 @@
+# 小雅接入 Muse（Gadget SDK）设计与进度
+
+> 状态：Phase 0 进行中（2026-12-14，Muse）。本文是本功能
+> 的唯一进度记录：每个 Phase 的改动在同一 commit 里更新本文
+> （改了什么 / 为什么 / 怎么验证的 / 已知限制 / 下一步），
+> 供 Muse 与 Antigravity 轮流接手时参考。
+> 旧文档 `docs/voice-assistants.md` 是 turen 时代的设计，
+> 与现代码（自研 frontend + microWakeWord + Sherpa 快捷词）
+> 已对不上；Muse 相关内容以本文为准。
+
+## 1. 目标与形态
+
+一台音箱两个云端入口并存，互不替换：
+
+| 唤醒词 | 去向 | 形态 |
+| --- | --- | --- |
+| 小雅小雅 | Gemini Live | 实时对话 + 工具（现状不变） |
+| 贾维斯（暂定） | Muse | Gadget SDK 实时语音通话，办事为主 |
+
+- 通道：官方 Muse Gadget SDK（facebookincubator/muse-gadget-sdk，
+  Apache-2.0）的 Linux Device SDK（Python 服务 `musegadget`）。
+  不自研协议客户端：BLE 配对 v5 + Noise XX + token 轮换
+  只在官方 Python 实现里维护。
+- 部署：`musegadget` 不跑音箱（A113X 215MiB RAM，且控制连接
+  带 `system.run`，不能给音箱 root）。先在台式机以无 sudo 的
+  `muse` 账户配对验证（台式机有 BLE peripheral），最终宿主
+  放 NUC（Docker 容器或 LXC，沿 sodam-svc 的 compose 模式），
+  配对状态（identity.json + pairing.json + sdk_token）可从
+  配对机拷贝过去，NUC 本身不需要蓝牙
+  （SDK `linux/docs/raspberry-pi-2-headless.md`）。
+- 音箱是外设：xiaoya-ai 经局域网 WebSocket 把麦克风帧送到
+  NUC 桥服务，桥服务升采样后喂 SDK `VoiceCall`；回复 PCM
+  与转写事件下行回音箱播放/显示。
+
+## 2. 与现代码的接点（2026-12-14 核对 origin/main 1076e66）
+
+- 唤醒路由：`internal/app/controller.go:onWakeWord(keyword)`
+  已按词面分流——先 `handleLocalVoiceCommand`（Sherpa
+  快捷词），不命中才开 Gemini 会话。“贾维斯”在此加分支。
+- 麦克风：`internal/wake` 客户端给 16kHz 单声道 s16le
+  40ms 帧（AEC 已在 frontend 内完成，WebRTC AEC3 实测
+  稳定）。Muse 上行要 24kHz，升采样放 NUC 桥侧。
+- 播放：`internal/audio.Playback` 本就是 24kHz PCM，
+  Muse 回复 PCM 直接 `WritePCM`，零重采样；打断用
+  现有 `Flush()` + SDK `VoiceCall.barge_in()`。
+- 主要改造点：`Controller.session` 现为 `*gemini.Session`
+  写死，`onMicFrame`/空闲超时/LED/音乐暂停恢复都围着它。
+  抽 `voiceSession` 接口（SendAudio/Close/Kind），两后端
+  共用状态机（Connecting/Listening/Thinking/Speaking）、
+  preroll 丢唤醒词规则、45s 空闲退出（与 gadget 客户端
+  默认 45s idle / 300s 总上限对齐）。
+- Muse 主动侧：gadget 广告命令（speaker_say/音乐/音量/
+  状态）转发音箱现成 `/mcp`（鉴权已 fail-close）或
+  `/api/tts`；夜间休眠拦截已在 `Controller.SpeakTTS` 内，
+  不另造。
+
+## 3. 已知限制（设计时已接受）
+
+- 同一 VM 同时只有一个语音通话：音箱呼叫可能顶掉手机端
+  Muse 语音会话，反之亦然，无解。
+- `/voice/realtime` 须服务端准入，客户端绕不过；SDK 为
+  爱好者条款，无 SLA。Gemini 路径保留不动，Muse 是并行
+  入口不是替换；准入不过则退到 send_chat + TTS 异步形态。
+- 通话为有限时长一次性会话（默认 45s idle / 300s 总，
+  无重连）；长任务靠 Muse 后台继续 + 主动播报回音箱。
+- 夜间休眠前端停麦，“贾维斯”同样喊不醒，与小雅小雅一致。
+
+## 4. Phase 计划与状态
+
+### Phase 0：验证通道（进行中，2026-12-14）
+
+- [x] SDK 调研笔记更新到上游 ef2a01ac（见 §5）
+- [x] 台式机配对条件核对：蓝牙 hci0 peripheral 角色可用，
+  `muse` 账户无 sudo，Arch 系在 SDK 支持名单
+- [ ] 用户在 gadgets.muse.ai 建 SDK token，台式机跑
+  installer（`--run-as muse`，token 交互式安全输入），
+  Muse app 开发者模式 10 分钟窗口内配对
+- [ ] WAV 进出跑通一次真实 VoiceCall，验证服务端准入、
+  回复音频、转写事件、首声延迟
+- [ ] NUC 最终宿主形态定版（Docker vs LXC）与配对状态
+  迁移路径；注：Muse 目前无 NUC/PVE 的 SSH 权限，
+  部署需用户执行或授权
+
+验收门：真实通话成功才进 Phase 1；准入失败则改走
+send_chat + TTS 形态并更新本文。
+
+### Phase 1：音频桥 + 音箱后端（未开始）
+
+NUC 桥服务（subclass SDK `Service`，局域网 WebSocket +
+token 鉴权）+ 音箱 `internal/muse` 客户端 + Controller
+后端抽象；网页后台按钮手动触发，`config.Muse` 配置
+（开关如实、token 脱敏）。验收：真人 1m/3m、首声延迟、
+播放中打断、音乐暂停/恢复、NUC 断电报错且 Gemini
+不受影响。
+
+### Phase 2：唤醒词（未开始）
+
+先 Sherpa 关键词“贾维斯”验证全链；召回/延迟不够再训
+第二个 microWakeWord 模型（8 lane × 双模型 CPU 实测后
+决定）。验收：真人多方向、放歌中唤醒、长时误触发、
+180/200/220 三档打断不自打断。
+
+### Phase 3：Muse 主动播报与控制（未开始）
+
+gadget 命令转发音箱 MCP（speak_tts/音乐/音量/状态），
+夜间休眠默认拦截、显式 urgent 才打断。
+
+## 5. SDK 调研结论（2026-12-08 首扒，2026-12-14 更新）
+
+2026-12-14 复核上游 ef2a01ac（65 文件变更，大头是测试
+与 command_guard 示例）：**公开 API 完全向后兼容，
+2026-12-08 结论全部成立**——VoiceCall 24kHz PCM16LE
+40ms 帧、服务端断句、回复音频+转写回设备、45s idle /
+300s 总上限、半双工默认 + barge_in、服务端准入、
+一 VM 一通话。增量要点：
+
+- `VoiceCall(screen=False)` 为新默认，无屏音箱正好用
+  默认；电视当通话屏时才考虑 screen=True。
+- 新增 opt-in `examples/command_guard`：GuardedService
+  在每条命令前做确定性策略，system.run 只放行字面
+  只读命令、其余不执行，commands.d 命令放行。桥服务
+  直接套它，再叠加无 sudo 专用账户。
+- owner-guard：unpair/重新配对立即断会话与通话并清空
+  状态目录（只留 identity/token 等）。硬约束：桥自己
+  的状态不能放 /var/lib/musegadget。
+- VM 选择优先配对时 app 所在的 VM：配对当天让 app
+  停在目标 Muse 上。
+- node id 一律 gadget-xxxxxx；app 配对开关改名
+  “Allow community devices”；installer 自解 soft-rfkill；
+  语音播放节奏修复（挂断不切尾字，桥上报排队字节数
+  须如实）。
+- 完整笔记在 Muse 侧 ~/workspace/muse-gadget-re/NOTES.md
+  （含文件级引用），本文只留设计相关结论。
+
+## 6. 变更记录
+
+- 2026-12-14（Muse）：建本文；Phase 0 启动。核对现代码
+  接点（§2）与台式机配对条件；NUC 无 SSH 权限一事记录
+  在 Phase 0 待办。未改任何代码，未部署，未发声测试。
