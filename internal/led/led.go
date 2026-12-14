@@ -161,13 +161,15 @@ type Controller struct {
 	volUntil    time.Time
 	demoUntil   time.Time
 	errorUntil  time.Time
-	frameCount  int
-	flashUntil  map[string]time.Time
-	lastStatus  map[string]uint8
-	cacheInit   bool
-	stopCh      chan struct{}
-	doneCh      chan struct{}
-	nowFunc     func() time.Time
+	frameCount   int
+	lastReassert time.Time
+	flashUntil   map[string]time.Time
+	lastStatus   map[string]uint8
+	cacheInit    bool
+	wakeCh       chan struct{}
+	stopCh       chan struct{}
+	doneCh       chan struct{}
+	nowFunc      func() time.Time
 }
 
 // New creates an LED controller. If sysfsPath is empty, /sys/class/leds is used.
@@ -186,6 +188,7 @@ func New(sysfsPath string, cfg config.LEDConfig) *Controller {
 		volLevel:   180,
 		flashUntil: make(map[string]time.Time),
 		lastStatus: make(map[string]uint8),
+		wakeCh:     make(chan struct{}, 1),
 		stopCh:     make(chan struct{}),
 		doneCh:     make(chan struct{}),
 		nowFunc:    time.Now,
@@ -267,16 +270,25 @@ func (c *Controller) Stop() {
 	c.TurnOff()
 }
 
+func (c *Controller) notify() {
+	select {
+	case c.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
 func (c *Controller) UpdateConfig(cfg config.LEDConfig) {
 	c.mu.Lock()
 	c.cfg = cfg
 	c.mu.Unlock()
+	c.notify()
 }
 
 func (c *Controller) SetState(st State) {
 	c.mu.Lock()
 	c.state = st
 	c.mu.Unlock()
+	c.notify()
 }
 
 // SetBluetoothConnected drives the Bluetooth ring signal:
@@ -286,6 +298,7 @@ func (c *Controller) SetBluetoothConnected(connected bool) {
 	c.mu.Lock()
 	c.btConnected = connected
 	c.mu.Unlock()
+	c.notify()
 }
 
 // SetAudioLevel is retained for callers that report playback/mic
@@ -315,6 +328,7 @@ func (c *Controller) ShowVolumeOverlay(vol int) {
 	c.volLevel = vol
 	c.volUntil = c.nowFunc().Add(1500 * time.Millisecond)
 	c.mu.Unlock()
+	c.notify()
 }
 
 // FlashButton lights a button's backlight LED briefly as press feedback.
@@ -324,6 +338,7 @@ func (c *Controller) FlashButton(ledName string) {
 	c.mu.Lock()
 	c.flashUntil[ledName] = c.nowFunc().Add(buttonFlashDuration)
 	c.mu.Unlock()
+	c.notify()
 }
 
 // buttonLEDState computes the four button-backlight values for one
@@ -354,6 +369,7 @@ func (c *Controller) TriggerError() {
 	c.mu.Lock()
 	c.errorUntil = c.nowFunc().Add(2 * time.Second)
 	c.mu.Unlock()
+	c.notify()
 }
 
 // RunDemo triggers a 2.5-second rainbow rotation demo overlay.
@@ -361,6 +377,7 @@ func (c *Controller) RunDemo() {
 	c.mu.Lock()
 	c.demoUntil = c.nowFunc().Add(2500 * time.Millisecond)
 	c.mu.Unlock()
+	c.notify()
 }
 
 // TurnOff forces all RGB and status LEDs off immediately.
@@ -379,18 +396,50 @@ func (c *Controller) TurnOff() {
 	})
 }
 
+func (c *Controller) frameInterval(now time.Time) time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.state == StateMusic || c.state == StateAlarming || c.state == StateError ||
+		c.state == StateConnecting || c.state == StateThinking ||
+		(c.state == StateBluetooth && !c.btConnected) ||
+		now.Before(c.demoUntil) || now.Before(c.volUntil) || now.Before(c.errorUntil) {
+		return 25 * time.Millisecond // 40 FPS silky animations
+	}
+	for _, until := range c.flashUntil {
+		if now.Before(until) {
+			return 25 * time.Millisecond
+		}
+	}
+	if c.state == StateSleep {
+		return 1000 * time.Millisecond // 1 Hz in low-power sleep
+	}
+	return 500 * time.Millisecond // 2 Hz for steady states (woken instantly via wakeCh)
+}
+
 func (c *Controller) loop() {
 	defer close(c.doneCh)
-	ticker := time.NewTicker(25 * time.Millisecond) // 40 FPS silky liquid animation
-	defer ticker.Stop()
 	start := c.nowFunc()
+	timer := time.NewTimer(0)
+	defer timer.Stop()
 
 	for {
 		select {
 		case <-c.stopCh:
 			return
-		case now := <-ticker.C:
+		case <-c.wakeCh:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			now := c.nowFunc()
 			c.renderFrame(now, now.Sub(start).Seconds())
+			timer.Reset(c.frameInterval(now))
+		case <-timer.C:
+			now := c.nowFunc()
+			c.renderFrame(now, now.Sub(start).Seconds())
+			timer.Reset(c.frameInterval(now))
 		}
 	}
 }
@@ -774,7 +823,8 @@ func (c *Controller) renderFrame(now time.Time, elapsed float64) {
 
 	c.mu.Lock()
 	c.frameCount++
-	if c.frameCount%40 == 0 { // ~2s: re-assert vs external writers
+	if now.Sub(c.lastReassert) >= 2*time.Second { // ~2s: re-assert vs external writers
+		c.lastReassert = now
 		c.ringCache = make(map[string]uint8)
 		c.cacheInit = false
 	}

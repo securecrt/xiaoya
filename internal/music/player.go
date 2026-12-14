@@ -231,6 +231,19 @@ func (p *LocalPlayer) current() *playSession {
 // playing or paused) — the wake-barge-in and LED gates key on it.
 func (p *LocalPlayer) IsActive() bool { return p.current() != nil }
 
+// IsPlaying reports whether a track is actively outputting audio
+// (session exists and is not paused).
+func (p *LocalPlayer) IsPlaying() bool {
+	s := p.current()
+	if s == nil {
+		return false
+	}
+	s.pauseMu.Lock()
+	paused := s.paused
+	s.pauseMu.Unlock()
+	return !paused
+}
+
 func (p *LocalPlayer) IsPaused() bool {
 	s := p.current()
 	if s == nil {

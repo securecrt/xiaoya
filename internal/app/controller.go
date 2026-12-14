@@ -2500,7 +2500,7 @@ func (c *Controller) syncLEDState() {
 		c.ledCtrl.SetState(led.StateClosing)
 		return
 	}
-	if st == StateIdle && c.musicPlayer != nil && c.musicPlayer.IsActive() {
+	if st == StateIdle && c.musicPlayer != nil && c.musicPlayer.IsPlaying() {
 		c.ledCtrl.SetState(led.StateMusic)
 		return
 	}
@@ -2720,17 +2720,20 @@ func (c *Controller) syncWakeMode() {
 	}
 	now := time.Now()
 	ledCfg := c.cfgMgr.Get().LED
-	inNightSleepWindow := led.IsNightWindow(
+	// Never enter night sleep before NTP has synced a plausible wall clock
+	// (no RTC battery on A113X; unsynced boot clock sits in 2019).
+	clockTrusted := now.Year() >= 2025
+	inNightSleepWindow := clockTrusted && led.IsNightWindow(
 		now,
 		ledCfg.NightSleepEnabled,
 		ledCfg.NightStart,
 		ledCfg.NightEnd,
 	)
-	musicActive := c.musicPlayer != nil && c.musicPlayer.IsActive()
+	musicPlaying := c.musicPlayer != nil && c.musicPlayer.IsPlaying()
 	btActive := c.btMgr != nil && c.btMgr.IsActive()
 
 	c.mu.Lock()
-	busy := c.state != StateIdle || c.session != nil || c.alarming || c.muted || musicActive || btActive
+	busy := c.state != StateIdle || c.session != nil || c.alarming || c.muted || musicPlaying || btActive
 	sleepChanged := false
 	if busy {
 		if inNightSleepWindow {
@@ -2759,7 +2762,7 @@ func (c *Controller) syncWakeMode() {
 		mode = "muted"
 	case c.session != nil || c.state == StateConnecting:
 		mode = "session"
-	case musicActive:
+	case musicPlaying:
 		mode = "music"
 	case c.nightSleeping:
 		mode = "sleep"
