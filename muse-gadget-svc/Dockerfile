@@ -14,7 +14,7 @@ RUN pip install --no-cache-dir /wheels/*.whl && rm -rf /wheels \
  && mkdir -p /var/lib/musegadget /etc/musegadget/commands.d \
  && chown -R gadget:gadget /var/lib/musegadget /home/gadget
 
-COPY bin/speaker-say /usr/local/bin/speaker-say
+COPY scripts/speaker-say /usr/local/bin/speaker-say
 COPY commands.d/ /etc/musegadget/commands.d/
 RUN chmod 755 /usr/local/bin/speaker-say \
  && chmod 644 /etc/musegadget/commands.d/*.json

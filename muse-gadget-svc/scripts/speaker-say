@@ -1,0 +1,52 @@
+#!/usr/bin/env python3
+"""speaker.say gadget command: announce text on the Xiaoya speaker.
+
+Reads the command parameters as JSON on stdin (musegadget drop-in
+contract), forwards to the speaker's POST /api/tts, prints a JSON
+result. Identity (whose reminder) comes from the container env:
+SPEAKER_VOICE picks the TTS voice, SPEAKER_NAME_PREFIX is spoken
+first when set.
+"""
+import json
+import os
+import sys
+import urllib.request
+
+
+def main() -> int:
+    try:
+        params = json.load(sys.stdin)
+    except Exception:
+        params = {}
+    text = str(params.get("text", "")).strip()
+    if not text:
+        print("text is required", file=sys.stderr)
+        return 1
+    prefix = os.environ.get("SPEAKER_NAME_PREFIX", "").strip()
+    if prefix and not text.startswith(prefix):
+        text = f"{prefix}，{text}"
+    body = {"text": text}
+    voice = str(params.get("voice") or os.environ.get("SPEAKER_VOICE", "")).strip()
+    if voice:
+        body["voice"] = voice
+    if params.get("urgent"):
+        body["interrupt_sleep"] = True
+    url = os.environ.get("XIAOYA_URL", "http://10.0.0.111:8080").rstrip("/")
+    req = urllib.request.Request(
+        url + "/api/tts",
+        data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=50) as resp:
+            resp.read()
+    except Exception as exc:  # speaker busy, night sleep, offline...
+        print(f"speaker announce failed: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps({"ok": True, "spoken": text}, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
