@@ -18,8 +18,9 @@ type spectrumAnalyzer struct {
 // Sub-bass / Kick (80), Bass (200), Low-mid (480), Vocal-mid (1050), Presence (2100), Brilliance (3500).
 var eqFreqs = [6]float64{80, 200, 480, 1050, 2100, 3500}
 
-// Pink-noise perceptual tilt so mid/high melody and cymbals aren't drowned by bass.
-var eqTilt = [6]float64{0.78, 0.92, 1.08, 1.28, 1.60, 2.05}
+// Pink-noise perceptual tilt with vocal-formant presence (480/1050/2100 Hz)
+// so gentle vocals and melody aren't drowned out by bass.
+var eqTilt = [6]float64{0.78, 0.92, 1.18, 1.48, 1.75, 2.00}
 
 func (a *spectrumAnalyzer) analyzePCM48kStereo(pcm []byte) [6]float64 {
 	// 1 stereo frame = 4 bytes (L int16 + R int16). Decimate by 6 -> 8kHz mono.
@@ -84,17 +85,17 @@ func (a *spectrumAnalyzer) analyzePCM48kStereo(pcm []byte) [6]float64 {
 	var out [6]float64
 	for b := 0; b < 6; b++ {
 		rel := mags[b] / a.globalPeak
-		if rel < 0.08 {
+		if rel < 0.04 {
 			rel = 0
 		} else {
-			rel = (rel - 0.08) / 0.92
+			rel = (rel - 0.04) / 0.96
 		}
 		if rel > 1 {
 			rel = 1
 		}
-		// High-contrast perceptual curve: quiet passages drop cleanly while
-		// melodic peaks and chorus punch hard.
-		norm := math.Pow(rel, 1.25)
+		// Balanced perceptual curve: preserves soft vocal dynamics while
+		// still giving chorus peaks strong punch.
+		norm := math.Pow(rel, 1.05)
 		// Tight attack for beats/notes, crisp natural decay.
 		if norm > a.smooth[b] {
 			a.smooth[b] = a.smooth[b]*0.15 + norm*0.85

@@ -141,6 +141,7 @@ type Controller struct {
 	auroraBreath    float64 // rhythmic loudness breath (0..1)
 	auroraWarmth   float64 // melody-driven tone shift (0..1)
 	auroraPulse    float64 // soft pearl-rose beat bloom (0..1)
+	auroraVocal    float64 // adaptive vocal-formant shimmer & swell (0..1)
 	auroraMoodE    float64 // slow ~5s energy average for Auto-Mood palette selection
 	auroraMoodW    float64 // slow ~5s spectral warmth average for Auto-Mood selection
 	auroraCurPal    auroraPalette
@@ -151,6 +152,8 @@ type Controller struct {
 	musicPitchAvg  float64
 	musicPrevBass  float64
 	musicBassAvg   float64
+	musicPrevVocal float64
+	musicVocalRef  float64
 	musicBeatAt    time.Time
 	musicBeatPower float64
 	volLevel    int
@@ -459,10 +462,49 @@ func (c *Controller) renderFrame(now time.Time, elapsed float64) {
 			beatHit = true
 		}
 
+		// 3b. Dedicated adaptive vocal-formant tracker (480 / 1050 / 2100 Hz)
+		// so soft/gentle singing without heavy drums still produces vivid,
+		// expressive breath swells and harmonic shimmer on the ring.
+		vocal := delayedBands[2]*0.32 + delayedBands[3]*0.46 + delayedBands[4]*0.22
+		vocalFlux := vocal - c.musicPrevVocal
+		c.musicPrevVocal = vocal
+		const minVocalRef = 0.08
+		if c.musicVocalRef < minVocalRef {
+			c.musicVocalRef = minVocalRef
+		}
+		if vocal > c.musicVocalRef {
+			c.musicVocalRef = c.musicVocalRef*0.75 + vocal*0.25
+		} else {
+			c.musicVocalRef = c.musicVocalRef*0.985 + minVocalRef*0.015
+		}
+		// Presence gate: only react when there's real vocal energy above noise floor.
+		vocalNorm := 0.0
+		if vocal > 0.035 {
+			vocalNorm = (vocal - 0.035) / (c.musicVocalRef - 0.025)
+			if vocalNorm > 1.0 {
+				vocalNorm = 1.0
+			}
+			// Boost syllable/phrase attacks so each sung word visibly lifts the light.
+			if vocalFlux > 0.015 {
+				vocalNorm += vocalFlux * 3.2
+				if vocalNorm > 1.0 {
+					vocalNorm = 1.0
+				}
+			}
+		}
+		if vocalNorm > c.auroraVocal {
+			c.auroraVocal = c.auroraVocal*0.38 + vocalNorm*0.62 // ~35ms crisp vocal attack
+		} else {
+			c.auroraVocal = c.auroraVocal*0.84 + vocalNorm*0.16 // ~140ms velvety phrase decay
+		}
+
 		// 4. Liquid Aurora fluid dynamics (40 FPS rhythmic groove & swirl):
 		// Fast attack (~45ms) + smooth release (~160ms) so every beat & vocal
 		// accent produces a clear, velvety "pull-in -> bloom" groove.
 		scaledE := rawEnergy * 2.4
+		if vocalBreath := c.auroraVocal * 0.78; vocalBreath > scaledE {
+			scaledE = vocalBreath
+		}
 		if scaledE > 1.0 {
 			scaledE = 1.0
 		}
@@ -490,9 +532,16 @@ func (c *Controller) renderFrame(now time.Time, elapsed float64) {
 		} else {
 			c.auroraPulse *= 0.86
 		}
+		// Subtle melodic glide on vocal phrase onset even in drumless ballads.
+		if vocalFlux > 0.025 {
+			c.auroraSwirlVel += vocalFlux * 0.65
+			if c.auroraSwirlVel > 0.24 {
+				c.auroraSwirlVel = 0.24
+			}
+		}
 		c.auroraSwirlVel *= 0.88
 		c.auroraPhase1 += 0.018 + c.auroraBreath*0.055 + c.auroraSwirlVel
-		c.auroraPhase2 -= 0.012 + c.auroraBreath*0.032 + c.auroraSwirlVel*0.55
+		c.auroraPhase2 -= 0.012 + c.auroraBreath*0.032 + c.auroraVocal*0.042 + c.auroraSwirlVel*0.55
 
 		// 5. Musical Auto-Mood palette journey: smoothly crossfade (~3s) to a
 		//    mood-matched palette every ~14-16s (or right on a strong beat after 12s)
@@ -523,6 +572,9 @@ func (c *Controller) renderFrame(now time.Time, elapsed float64) {
 		c.musicDelayBuf = [16][6]float64{}
 		c.auroraBreath = 0
 		c.auroraPulse = 0
+		c.auroraVocal = 0
+		c.musicPrevVocal = 0
+		c.musicVocalRef = 0
 		c.auroraPalInit = false
 		c.musicDelayIdx = 0
 	}
@@ -532,6 +584,7 @@ func (c *Controller) renderFrame(now time.Time, elapsed float64) {
 	auroraBreath := c.auroraBreath
 	auroraWarmth := c.auroraWarmth
 	auroraPulse := c.auroraPulse
+	auroraVocal := c.auroraVocal
 	volLvl := c.volLevel
 	showVol := now.Before(c.volUntil)
 	showDemo := now.Before(c.demoUntil)
@@ -675,6 +728,16 @@ func (c *Controller) renderFrame(now time.Time, elapsed float64) {
 			r *= lum
 			g *= lum
 			b *= lum
+
+			if auroraVocal > 0.05 {
+				// Silky vocal-formant luminous shimmer riding the counter-flowing
+				// harmonic wave (w2) so every sung phrase visibly lifts and
+				// breathes on the ring even during gentle acoustic passages.
+				vGlow := auroraVocal * (0.18 + 0.82*w2) * 0.44
+				r += (255.0 - r) * vGlow
+				g += (246.0 - g) * vGlow
+				b += (232.0 - b) * vGlow
+			}
 
 			if auroraPulse > 0.02 {
 				bloom := auroraPulse * (0.20 + 0.80*w1) * 0.65

@@ -169,6 +169,7 @@ type Controller struct {
 	turenClient       *turen.Client
 	lastWakeMode      string
 	lastSherpaConfirm *bool
+	musicSherpaUntil  time.Time
 	lastWakeRecord    *bool
 	lastWakeVolume    *int
 	lastAECEngine     string
@@ -2312,7 +2313,7 @@ func (c *Controller) wakeStatus() WakeStatus {
 		}
 	} else {
 		st.Engine = "microWakeWord (wake-daemon)"
-		st.CapturePath = "PDM 4麦 → SpeexDSP AEC → microWakeWord" + map[bool]string{true: " + sherpa 二级确认", false: "（直通判定）"}[cfg.SherpaConfirm]
+		sherpaActive := cfg.SherpaConfirm
 		if c.wakeClient != nil {
 			ws := c.wakeClient.Stats()
 			if ws.Engine != "" {
@@ -2320,7 +2321,11 @@ func (c *Controller) wakeStatus() WakeStatus {
 			}
 			st.DaemonConnected = ws.Connected
 			st.Ready = enabled && ws.Connected
+			if ws.Connected {
+				sherpaActive = ws.SherpaConfirm
+			}
 		}
+		st.CapturePath = "PDM 4麦 → SpeexDSP AEC → microWakeWord" + map[bool]string{true: " + sherpa 二级确认", false: "（直通判定）"}[sherpaActive]
 		if enabled && !st.DaemonConnected {
 			st.Detail = "xiaoya-frontend 未连接（启动中，或已崩溃；查 xiaoya-frontend-service status）"
 		}
@@ -2661,14 +2666,34 @@ func (c *Controller) syncWakeMode() {
 		c.mu.Lock()
 		c.lastWakeMode = ""
 		c.lastSherpaConfirm = nil
+		c.musicSherpaUntil = time.Time{}
 		c.lastWakeRecord = nil
 		c.lastWakeVolume = nil
 		c.lastAECEngine = ""
 		c.mu.Unlock()
 		return
 	}
-	confirm := c.cfgMgr.Get().WakeWord.SherpaConfirm
 	c.mu.Lock()
+	mode := "idle"
+	switch {
+	case c.muted:
+		mode = "muted"
+	case c.session != nil || c.state == StateConnecting:
+		mode = "session"
+	case c.musicPlayer != nil && c.musicPlayer.IsActive():
+		mode = "music"
+	}
+	modeChanged := mode != c.lastWakeMode
+	c.lastWakeMode = mode
+	now := time.Now()
+	// Automatically enable Sherpa second-stage confirmation whenever music is
+	// playing to suppress false wakes from residual singing/accompaniment.
+	// Hold for 15s across track transitions and music-paused sessions so
+	// xiaoya-frontend does not thrash dlopen/dlclose between songs.
+	if mode == "music" || (mode == "session" && now.Before(c.musicSherpaUntil)) {
+		c.musicSherpaUntil = now.Add(15 * time.Second)
+	}
+	confirm := c.cfgMgr.Get().WakeWord.SherpaConfirm || now.Before(c.musicSherpaUntil)
 	confirmChanged := c.lastSherpaConfirm == nil ||
 		*c.lastSherpaConfirm != confirm
 	if confirmChanged {
@@ -2712,20 +2737,7 @@ func (c *Controller) syncWakeMode() {
 	if aecChanged {
 		c.wakeClient.SetAECEngine(aecEngine)
 	}
-	c.mu.Lock()
-	mode := "idle"
-	switch {
-	case c.muted:
-		mode = "muted"
-	case c.session != nil || c.state == StateConnecting:
-		mode = "session"
-	case c.musicPlayer != nil && c.musicPlayer.IsActive():
-		mode = "music"
-	}
-	changed := mode != c.lastWakeMode
-	c.lastWakeMode = mode
-	c.mu.Unlock()
-	if changed {
+	if modeChanged {
 		c.wakeClient.SetMode(mode)
 	}
 }
