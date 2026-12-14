@@ -398,6 +398,10 @@
         <input id="nightModeEnabled" type="checkbox" />
       </div>
       <div class="switch-row">
+        <span>夜间低功耗休眠 (停麦/按任意键唤醒15分)</span>
+        <input id="nightSleepEnabled" type="checkbox" />
+      </div>
+      <div class="switch-row">
         <span>按键 / 对话提示音</span>
         <input id="chimeEnabled" type="checkbox" />
       </div>
@@ -897,7 +901,7 @@ setInterval(renderGeminiBadge, 1000);
 
 function applySnapshot(s) {
   currentSnap = s;
-  updateStateUI(s.state, s.gemini_connected, s.muted, s.bluetooth_active, s.last_error, s.idle, s.last_error_detail);
+  updateStateUI(s.state, s.gemini_connected, s.muted, s.bluetooth_active, s.last_error, s.idle, s.last_error_detail, s.night_sleeping);
   const volRange = applyVolRange(s);
   if (!volDragging) {
     showVol(s.volume, volRange);
@@ -936,8 +940,12 @@ function dismissErrBanner() {
   document.getElementById('errBanner').style.display = 'none';
 }
 
-function updateStateUI(st, connected, muted, bt, lastErr, idle, lastErrDetail) {
-  const [label, color] = STATE_MAP[st] || [st, '#64748b'];
+function updateStateUI(st, connected, muted, bt, lastErr, idle, lastErrDetail, nightSleeping) {
+  let [label, color] = STATE_MAP[st] || [st, '#64748b'];
+  if (st === 'idle' && nightSleeping) {
+    label = '夜间休眠';
+    color = '#475569';
+  }
   document.getElementById('stateBadge').textContent = label;
   const dot = document.getElementById('stateDot');
   dot.style.background = color;
@@ -1442,6 +1450,7 @@ function populateForm(s) {
   document.getElementById('nightEnd').value = l.night_end;
   document.getElementById('idleGlow').checked = !!l.idle_glow;
   document.getElementById('nightModeEnabled').checked = !!l.night_mode_enabled;
+  document.getElementById('nightSleepEnabled').checked = !!l.night_sleep_enabled;
 
   const k = s.config.wake_word || {};
   document.getElementById('wakeEnabled').checked = k.enabled !== false;
@@ -1509,6 +1518,7 @@ async function saveConfig() {
       thinking_color: document.getElementById('thinkingColor').value.trim(),
       speaking_color: document.getElementById('speakingColor').value.trim(),
       night_mode_enabled: document.getElementById('nightModeEnabled').checked,
+      night_sleep_enabled: document.getElementById('nightSleepEnabled').checked,
       night_start: document.getElementById('nightStart').value,
       night_end: document.getElementById('nightEnd').value,
       night_brightness: Number.isNaN(rawNightBrightness) ? 0 : Math.min(255, Math.max(0, rawNightBrightness))
@@ -1550,7 +1560,9 @@ function startSSE() {
     updateMeters(m.mic_level, m.speaker_level);
     if (currentSnap) {
       const connected = typeof m.gemini_connected === 'boolean' ? m.gemini_connected : currentSnap.gemini_connected;
-      updateStateUI(m.state, connected, currentSnap.muted, currentSnap.bluetooth_active, currentSnap.last_error, m.idle, currentSnap.last_error_detail);
+      const sleeping = typeof m.night_sleeping === 'boolean' ? m.night_sleeping : currentSnap.night_sleeping;
+      currentSnap.night_sleeping = sleeping;
+      updateStateUI(m.state, connected, currentSnap.muted, currentSnap.bluetooth_active, currentSnap.last_error, m.idle, currentSnap.last_error_detail, sleeping);
     }
   });
   es.addEventListener('system', e => {

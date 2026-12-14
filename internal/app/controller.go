@@ -145,6 +145,7 @@ type StatusSnapshot struct {
 	Transcripts     []TranscriptEntry `json:"transcripts"`
 	Alarming        bool              `json:"alarming"`
 	AlarmTitle      string            `json:"alarm_title,omitempty"`
+	NightSleeping   bool              `json:"night_sleeping"`
 	// LastErrorDetail carries the raw underlying error text behind
 	// LastError (shown as the banner tooltip); LastError itself is
 	// the plain-language version.
@@ -170,6 +171,8 @@ type Controller struct {
 	lastWakeMode      string
 	lastSherpaConfirm *bool
 	musicSherpaUntil  time.Time
+	nightSleeping     bool
+	nightWakeUntil    time.Time
 	lastWakeRecord    *bool
 	lastWakeVolume    *int
 	lastAECEngine     string
@@ -658,6 +661,7 @@ func (c *Controller) Snapshot() StatusSnapshot {
 	lastErrDetail := c.lastErrorDetail
 	alarming := c.alarming
 	alarmTitle := c.alarmTitle
+	nightSleeping := c.nightSleeping
 	tx := make([]TranscriptEntry, len(c.transcripts))
 	copy(tx, c.transcripts)
 	c.mu.Unlock()
@@ -694,6 +698,7 @@ func (c *Controller) Snapshot() StatusSnapshot {
 		Transcripts:     tx,
 		Alarming:        alarming,
 		AlarmTitle:      alarmTitle,
+		NightSleeping:   nightSleeping,
 		LastErrorDetail: lastErrDetail,
 	}
 }
@@ -1678,8 +1683,39 @@ func (c *Controller) onMicFrame(f wake.Frame) {
 	c.mu.Unlock()
 }
 
+const nightWakeHold = 15 * time.Minute
+
+func buttonLEDForEvent(ev input.EventType) string {
+	switch ev {
+	case input.EventVolUp:
+		return led.ButtonVolUp
+	case input.EventVolDown:
+		return led.ButtonVolDown
+	case input.EventMute:
+		return led.ButtonMic
+	default:
+		return led.ButtonPlayPause
+	}
+}
+
 func (c *Controller) onButtonEvent(ev input.EventType) {
 	log.Printf("button event: %s", ev)
+	now := time.Now()
+	c.mu.Lock()
+	wasSleeping := c.nightSleeping
+	c.nightWakeUntil = now.Add(nightWakeHold)
+	if wasSleeping {
+		c.nightSleeping = false
+	}
+	c.mu.Unlock()
+	if wasSleeping {
+		log.Printf("night sleep: woken by button %s (15m idle hold)", ev)
+		c.ledCtrl.FlashButton(buttonLEDForEvent(ev))
+		c.syncLEDState()
+		c.syncWakeMode()
+		c.broadcastStatus()
+		return
+	}
 	switch ev {
 	case input.EventPowerShort:
 		c.ledCtrl.FlashButton(led.ButtonPlayPause)
@@ -2450,6 +2486,7 @@ func (c *Controller) syncLEDState() {
 	c.mu.Lock()
 	st := c.state
 	alarming := c.alarming
+	nightSleeping := c.nightSleeping
 	closing := c.endSessionPending && st != StateSpeaking && st != StateIdle
 	c.mu.Unlock()
 	if st != StateIdle || alarming || closing {
@@ -2465,6 +2502,10 @@ func (c *Controller) syncLEDState() {
 	}
 	if st == StateIdle && c.musicPlayer != nil && c.musicPlayer.IsActive() {
 		c.ledCtrl.SetState(led.StateMusic)
+		return
+	}
+	if st == StateIdle && nightSleeping {
+		c.ledCtrl.SetState(led.StateSleep)
 		return
 	}
 	c.ledCtrl.SetState(led.State(st))
@@ -2628,8 +2669,12 @@ func (c *Controller) onMeterTick() {
 	c.lastMeterMic, c.lastMeterSpk = micLvl, spkLvl
 	c.lastMeterState, c.lastMeterConnected = st, sess != nil
 	c.lastMeterAt = now
+	c.mu.Lock()
+	nightSleeping := c.nightSleeping
+	c.mu.Unlock()
 	c.broadcast("meters", map[string]any{
 		"state":            st,
+		"night_sleeping":   nightSleeping,
 		"mic_level":        micLvl,
 		"speaker_level":    spkLvl,
 		"gemini_connected": sess != nil,
@@ -2673,19 +2718,54 @@ func (c *Controller) syncWakeMode() {
 		c.mu.Unlock()
 		return
 	}
+	now := time.Now()
+	ledCfg := c.cfgMgr.Get().LED
+	inNightSleepWindow := led.IsNightWindow(
+		now,
+		ledCfg.NightSleepEnabled,
+		ledCfg.NightStart,
+		ledCfg.NightEnd,
+	)
+	musicActive := c.musicPlayer != nil && c.musicPlayer.IsActive()
+	btActive := c.btMgr != nil && c.btMgr.IsActive()
+
 	c.mu.Lock()
+	busy := c.state != StateIdle || c.session != nil || c.alarming || c.muted || musicActive || btActive
+	sleepChanged := false
+	if busy {
+		if inNightSleepWindow {
+			// Keep a fresh 15-minute grace window after any active usage.
+			c.nightWakeUntil = now.Add(nightWakeHold)
+		}
+		if c.nightSleeping {
+			c.nightSleeping = false
+			sleepChanged = true
+		}
+	} else {
+		shouldSleep := inNightSleepWindow && !now.Before(c.nightWakeUntil)
+		if shouldSleep != c.nightSleeping {
+			c.nightSleeping = shouldSleep
+			sleepChanged = true
+			if shouldSleep {
+				log.Printf("night sleep: entered low-power idle (window %s-%s)", ledCfg.NightStart, ledCfg.NightEnd)
+			} else {
+				log.Printf("night sleep: exited low-power idle")
+			}
+		}
+	}
 	mode := "idle"
 	switch {
 	case c.muted:
 		mode = "muted"
 	case c.session != nil || c.state == StateConnecting:
 		mode = "session"
-	case c.musicPlayer != nil && c.musicPlayer.IsActive():
+	case musicActive:
 		mode = "music"
+	case c.nightSleeping:
+		mode = "sleep"
 	}
 	modeChanged := mode != c.lastWakeMode
 	c.lastWakeMode = mode
-	now := time.Now()
 	// Automatically enable Sherpa second-stage confirmation whenever music is
 	// playing to suppress false wakes from residual singing/accompaniment.
 	// Hold for 15s across track transitions and music-paused sessions so
@@ -2739,5 +2819,8 @@ func (c *Controller) syncWakeMode() {
 	}
 	if modeChanged {
 		c.wakeClient.SetMode(mode)
+	}
+	if sleepChanged {
+		c.syncLEDState()
 	}
 }

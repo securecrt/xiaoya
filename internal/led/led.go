@@ -71,6 +71,7 @@ const (
 	StateMusic      State = "music"
 	StateClosing    State = "closing"
 	StateAlarming   State = "alarming"
+	StateSleep      State = "sleep"
 	StateError      State = "error"
 )
 
@@ -758,6 +759,8 @@ func (c *Controller) renderFrame(now time.Time, elapsed float64) {
 		for i := 0; i < numRingLEDs; i++ {
 			ring[i] = [3]uint8{45, 45, 45}
 		}
+	case st == StateSleep:
+		// Pure low-power night sleep: LED ring completely dark.
 	default: // StateIdle
 		// Dim idle glow in the configured colour, dark when disabled.
 		// (Was fixed full white: the ring looked permanently white.)
@@ -794,6 +797,11 @@ func (c *Controller) applyFrameLocked(ring [numRingLEDs][3]uint8, global uint8, 
 func (c *Controller) writeValue(ledName string, val uint8) error {
 	p := filepath.Join(c.sysfsDir, ledName, "brightness")
 	return os.WriteFile(p, []byte(strconv.Itoa(int(val))+"\n"), 0o644)
+}
+
+// IsNightWindow reports whether now falls inside [startStr, endStr) when enabled.
+func IsNightWindow(now time.Time, enabled bool, startStr, endStr string) bool {
+	return isNightWindow(now, enabled, startStr, endStr)
 }
 
 func isNightWindow(now time.Time, enabled bool, startStr, endStr string) bool {

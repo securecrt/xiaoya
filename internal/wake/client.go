@@ -372,6 +372,16 @@ func (c *Client) handle(typ byte, seq uint32, payload []byte) {
 		}
 	case msgAck:
 		log.Printf("wake daemon: ack %s", payload)
+		var ack struct {
+			Cmd  string `json:"cmd"`
+			Mode string `json:"mode"`
+			OK   bool   `json:"ok"`
+		}
+		if json.Unmarshal(payload, &ack) == nil && ack.OK && ack.Cmd == "set_mode" && ack.Mode != "" {
+			c.mu.Lock()
+			c.daemonMode = ack.Mode
+			c.mu.Unlock()
+		}
 	default:
 		// Unknown types are ignored for forward compatibility.
 	}

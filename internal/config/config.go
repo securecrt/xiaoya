@@ -115,10 +115,11 @@ type LEDConfig struct {
 	ListeningColor   string `json:"listening_color"`
 	ThinkingColor    string `json:"thinking_color"`
 	SpeakingColor    string `json:"speaking_color"`
-	NightModeEnabled bool   `json:"night_mode_enabled"`
-	NightStart       string `json:"night_start"`
-	NightEnd         string `json:"night_end"`
-	NightBrightness  int    `json:"night_brightness"`
+	NightModeEnabled  bool   `json:"night_mode_enabled"`
+	NightSleepEnabled bool   `json:"night_sleep_enabled"`
+	NightStart        string `json:"night_start"`
+	NightEnd          string `json:"night_end"`
+	NightBrightness   int    `json:"night_brightness"`
 }
 
 // WakeWordConfig controls whether wake-daemon keyword hits
@@ -253,7 +254,8 @@ func DefaultConfig() Config {
 			ListeningColor:   "#00ff00",
 			ThinkingColor:    "#2078ff",
 			SpeakingColor:    "#2078ff",
-			NightModeEnabled: false,
+			NightModeEnabled:  false,
+			NightSleepEnabled: false,
 			NightStart:       "23:00",
 			NightEnd:         "07:00",
 			NightBrightness:  0,
