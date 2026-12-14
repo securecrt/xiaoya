@@ -2469,9 +2469,9 @@ func (c *Controller) onWakeWord(keyword string) {
 		return
 	}
 	log.Printf("wake word triggered: %q", keyword)
-	// Fast-path wake-free local music control commands spotted by Sherpa
-	// while music is actively playing: execute locally with zero Gemini call.
-	if c.handleLocalMusicCommand(keyword) {
+	// Fast-path wake-free local Sherpa commands (global + music-only):
+	// execute directly without invoking Gemini.
+	if c.handleLocalVoiceCommand(keyword) {
 		c.lastWakeKeyword = keyword
 		c.lastWakeAt = origin
 		c.mu.Unlock()
@@ -2511,9 +2511,64 @@ func (c *Controller) onWakeWord(keyword string) {
 	}
 }
 
-// handleLocalMusicCommand handles wake-free Sherpa music control commands
-// directly without invoking Gemini. Caller holds c.mu.
-func (c *Controller) handleLocalMusicCommand(keyword string) bool {
+// handleLocalVoiceCommand handles wake-free Sherpa commands (global shortcuts
+// and music-only controls) directly without invoking Gemini. Caller holds c.mu.
+func (c *Controller) handleLocalVoiceCommand(keyword string) bool {
+	if c.muted || c.btMgr.IsActive() {
+		return false
+	}
+	switch keyword {
+	case "小雅播放音乐":
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			if c.musicPlayer != nil && c.musicPlayer.IsActive() && c.musicPlayer.IsPaused() {
+				if err := c.MusicResume(ctx); err == nil {
+					return
+				}
+			}
+			modes, err := c.MusicModes(ctx)
+			if err == nil && len(modes) > 0 {
+				if _, _, err := c.MusicPlayMode(ctx, modes[0].Text); err == nil {
+					return
+				}
+			}
+			if err := c.MusicPlayQuery(ctx, "热门歌曲"); err != nil {
+				log.Printf("local cmd %q failed: %v", keyword, err)
+			}
+		}()
+		return true
+	case "小雅今天天气怎么样":
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			wcl, err := c.getWeatherClient()
+			if err != nil {
+				log.Printf("local weather cmd client error: %v", err)
+				return
+			}
+			rep, err := wcl.Fetch(ctx, "")
+			if err != nil {
+				log.Printf("local weather cmd fetch error: %v", err)
+				return
+			}
+			speech := fmt.Sprintf("%s当前%s，%d度，湿度百分之%d。",
+				rep.Location, rep.Condition, rep.TempC, rep.HumidityPct)
+			if len(rep.Days) > 0 {
+				d := rep.Days[0]
+				speech += fmt.Sprintf("今天最高%d度，最低%d度。", d.TempMaxC, d.TempMinC)
+				if d.PrecipProbMax > 0 {
+					speech += fmt.Sprintf("降水概率百分之%d。", d.PrecipProbMax)
+				}
+			}
+			if err := c.SpeakTTS(ctx, TTSOptions{Text: speech}); err != nil {
+				log.Printf("local weather TTS failed (%v); speech=%q", err, speech)
+			}
+		}()
+		return true
+	}
+
+	// Playback-only commands: strictly gated on active music playback.
 	if c.musicPlayer == nil || !c.musicPlayer.IsPlaying() {
 		return false
 	}

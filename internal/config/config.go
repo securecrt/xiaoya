@@ -296,7 +296,7 @@ func DefaultConfig() Config {
 		},
 		WakeWord: WakeWordConfig{
 			Enabled:       true,
-			SherpaConfirm: false,
+			SherpaConfirm: true,
 			WakeRecord:    true,
 			FrontendMode:  "xiaoya",
 		},
