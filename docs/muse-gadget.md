@@ -22,12 +22,20 @@
   不自研协议客户端：BLE 配对 v5 + Noise XX + token 轮换
   只在官方 Python 实现里维护。
 - 部署：`musegadget` 不跑音箱（A113X 215MiB RAM，且控制连接
-  带 `system.run`，不能给音箱 root）。先在台式机以无 sudo 的
-  `muse` 账户配对验证（台式机有 BLE peripheral），最终宿主
-  放 NUC（Docker 容器或 LXC，沿 sodam-svc 的 compose 模式），
-  配对状态（identity.json + pairing.json + sdk_token）可从
-  配对机拷贝过去，NUC 本身不需要蓝牙
+  带 `system.run`，不能给音箱 root）。官方无 Docker 镜像/
+  compose，installer 假设 systemd 宿主。定版形态：
+  **宿主机配对一次 + Docker 容器常驻运行**。配对走 BLE，
+  容器里做要 host 网络 + D-Bus 挂载 + 特权，属自找麻烦；
+  配对后运行期只走 wss，不需要蓝牙。先在台式机以无 sudo
+  的 `muse` 账户 installer 配对验证（台式机有 BLE
+  peripheral），最终把配对状态（identity.json +
+  pairing.json + sdk_token）拷进 NUC 的 Docker 容器
+  （沿 sodam-svc 的 compose 模式，状态目录与 commands.d
+  挂 volume），NUC 本身不需要蓝牙
   （SDK `linux/docs/raspberry-pi-2-headless.md`）。
+  多用户即一人一个容器。容器镜像自建：pip 装 musegadget
+  包、入口直接跑 service（不用 systemd），桥服务同
+  compose 或同容器，实施时定。
 - 音箱是外设：xiaoya-ai 经局域网 WebSocket 把麦克风帧送到
   NUC 桥服务，桥服务升采样后喂 SDK `VoiceCall`；回复 PCM
   与转写事件下行回音箱播放/显示。
