@@ -240,3 +240,9 @@ SDK 原生单主人（一配对绑一账号一 VM），多用户靠桥层
   台式机实测镜像构建成功、容器内 musegadget info
   正常（未配对）、commands.load 识别 speaker.say、
   compose config 通过。未配对、未发声、未部署 NUC。
+- 2026-12-14（Muse）：评估用音箱本身配对——不可行/
+  不划算：音箱无 Python 与 dbus/gi 绑定（musegadget
+  配对依赖 BlueZ GATT + GLib），蓝牙默认断电按需
+  加载，AP6212A 的 BLE peripheral 能力未验证；且
+  配对仍须手机在音箱旁，不解决人不在家的问题。
+  维持台式机配对 + 状态拷容器。
