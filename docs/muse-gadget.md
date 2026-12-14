@@ -261,3 +261,11 @@ SDK 原生单主人（一配对绑一账号一 VM），多用户靠桥层
   Sherpa；模式开关照现行规则，夜间自然不听；
   电平用 score hook 离线扫 gain 标定。许可证
   Apache-2.0 + CC BY 署名，自用无障碍。
+- 2026-12-14（Muse，用户拍板先记计划）：后台 TTS
+  可换 Edge TTS——NUC 起 openai-edge-tts 容器
+  （OpenAI 兼容 /v1/audio/speech，pcm 输出需
+  ffmpeg tag），音箱 TTS 配置 base_url 改
+  :5050、voice 用 zh-CN 神经音色（每人一音色
+  正好做提醒身份区分）。代价：云端合成断网无声、
+  文本出家门、延迟高于本地、接口条款灰色；
+  Kokoro 留离线兜底。用户决定暂不部署。
