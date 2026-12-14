@@ -2469,6 +2469,15 @@ func (c *Controller) onWakeWord(keyword string) {
 		return
 	}
 	log.Printf("wake word triggered: %q", keyword)
+	// Fast-path wake-free local music control commands spotted by Sherpa
+	// while music is actively playing: execute locally with zero Gemini call.
+	if c.handleLocalMusicCommand(keyword) {
+		c.lastWakeKeyword = keyword
+		c.lastWakeAt = origin
+		c.mu.Unlock()
+		c.broadcast("wake", map[string]any{"keyword": keyword, "local_command": true})
+		return
+	}
 	canStart := c.cfgMgr.Get().WakeWord.Enabled && c.state == StateIdle && !c.muted && !c.btMgr.IsActive()
 	if canStart {
 		// The wake word is a known local signal: audio from
@@ -2499,6 +2508,56 @@ func (c *Controller) onWakeWord(keyword string) {
 				log.Printf("warn: wake start conversation: %v", err)
 			}
 		}()
+	}
+}
+
+// handleLocalMusicCommand handles wake-free Sherpa music control commands
+// directly without invoking Gemini. Caller holds c.mu.
+func (c *Controller) handleLocalMusicCommand(keyword string) bool {
+	if c.musicPlayer == nil || !c.musicPlayer.IsPlaying() {
+		return false
+	}
+	volNow := c.volume
+	switch keyword {
+	case "下一首":
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := c.MusicNext(ctx); err != nil {
+				log.Printf("local music cmd %q failed: %v", keyword, err)
+			}
+		}()
+		return true
+	case "上一首":
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := c.MusicPrev(ctx); err != nil {
+				log.Printf("local music cmd %q failed: %v", keyword, err)
+			}
+		}()
+		return true
+	case "暂停播放":
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := c.MusicPause(ctx); err != nil {
+				log.Printf("local music cmd %q failed: %v", keyword, err)
+			}
+		}()
+		return true
+	case "声音大一点":
+		go func() {
+			_, _ = c.SetVolume(clampVolume(volNow+15), true)
+		}()
+		return true
+	case "声音小一点":
+		go func() {
+			_, _ = c.SetVolume(clampVolume(volNow-15), true)
+		}()
+		return true
+	default:
+		return false
 	}
 }
 
