@@ -135,9 +135,10 @@ type Controller struct {
 	musicBands     [6]float64
 	musicDelayBuf  [16][6]float64 // 16 frames @ 40 FPS = 400ms AV sync delay (pipe + ALSA buf)
 	musicDelayIdx  int
-	auroraPhase1   float64 // HomePod liquid aurora primary fluid phase
-	auroraPhase2   float64 // HomePod liquid aurora counter-flowing harmonic phase
-	auroraBreath   float64 // silky-smooth loudness breath (0..1)
+	auroraPhase1    float64 // HomePod liquid aurora primary fluid phase
+	auroraPhase2    float64 // HomePod liquid aurora counter-flowing harmonic phase
+	auroraSwirlVel  float64 // rhythmic beat-driven angular surge velocity
+	auroraBreath    float64 // rhythmic loudness breath (0..1)
 	auroraWarmth   float64 // melody-driven tone shift (0..1)
 	auroraPulse    float64 // soft pearl-rose beat bloom (0..1)
 	auroraMoodE    float64 // slow ~5s energy average for Auto-Mood palette selection
@@ -458,32 +459,40 @@ func (c *Controller) renderFrame(now time.Time, elapsed float64) {
 			beatHit = true
 		}
 
-		// 4. Liquid Aurora fluid dynamics (40 FPS silky breathing & swirl).
-		// Scale rawEnergy (~0.15..0.40 on real music) so breath spans 0.30..0.95
-		// cleanly through the Gamma 2.2 curve.
-		scaledE := rawEnergy * 2.2
+		// 4. Liquid Aurora fluid dynamics (40 FPS rhythmic groove & swirl):
+		// Fast attack (~45ms) + smooth release (~160ms) so every beat & vocal
+		// accent produces a clear, velvety "pull-in -> bloom" groove.
+		scaledE := rawEnergy * 2.4
 		if scaledE > 1.0 {
 			scaledE = 1.0
 		}
 		if scaledE > c.auroraBreath {
-			c.auroraBreath = c.auroraBreath*0.84 + scaledE*0.16
+			c.auroraBreath = c.auroraBreath*0.45 + scaledE*0.55
 		} else {
-			c.auroraBreath = c.auroraBreath*0.94 + scaledE*0.06
+			c.auroraBreath = c.auroraBreath*0.86 + scaledE*0.14
 		}
-		targetWarmth := 0.5 + (c.musicPitch-c.musicPitchAvg)*2.0
+		targetWarmth := 0.5 + (c.musicPitch-c.musicPitchAvg)*2.4
 		if targetWarmth < 0 {
 			targetWarmth = 0
 		} else if targetWarmth > 1 {
 			targetWarmth = 1
 		}
-		c.auroraWarmth = c.auroraWarmth*0.94 + targetWarmth*0.06
-		if beatHit && c.musicBeatPower > c.auroraPulse {
-			c.auroraPulse = c.musicBeatPower
+		c.auroraWarmth = c.auroraWarmth*0.88 + targetWarmth*0.12
+		if beatHit {
+			if c.musicBeatPower > c.auroraPulse {
+				c.auroraPulse = c.musicBeatPower
+			}
+			// Smooth rotational velocity surge on each drum beat.
+			c.auroraSwirlVel += 0.14 * c.musicBeatPower
+			if c.auroraSwirlVel > 0.24 {
+				c.auroraSwirlVel = 0.24
+			}
 		} else {
-			c.auroraPulse *= 0.90
+			c.auroraPulse *= 0.86
 		}
-		c.auroraPhase1 += 0.022 + c.auroraBreath*0.048
-		c.auroraPhase2 -= 0.015 + c.auroraBreath*0.026
+		c.auroraSwirlVel *= 0.88
+		c.auroraPhase1 += 0.018 + c.auroraBreath*0.055 + c.auroraSwirlVel
+		c.auroraPhase2 -= 0.012 + c.auroraBreath*0.032 + c.auroraSwirlVel*0.55
 
 		// 5. Musical Auto-Mood palette journey: smoothly crossfade (~3s) to a
 		//    mood-matched palette every ~14-16s (or right on a strong beat after 12s)
@@ -658,8 +667,8 @@ func (c *Controller) renderFrame(now time.Time, elapsed float64) {
 			t := 0.15 + 0.55*w1 + 0.25*w2 + (auroraWarmth-0.5)*0.22
 			r, g, b := samplePalette(t)
 
-			spatial := 0.42 + 0.58*(0.65*w1+0.35*w3)
-			lum := (0.34 + 0.66*auroraBreath) * spatial
+			spatial := 0.24 + 0.76*(0.65*w1+0.35*w3)
+			lum := (0.18 + 0.82*auroraBreath) * spatial
 			if lum > 1.0 {
 				lum = 1.0
 			}
@@ -668,10 +677,10 @@ func (c *Controller) renderFrame(now time.Time, elapsed float64) {
 			b *= lum
 
 			if auroraPulse > 0.02 {
-				bloom := auroraPulse * (0.25 + 0.75*w1) * 0.42
+				bloom := auroraPulse * (0.20 + 0.80*w1) * 0.65
 				r += (255.0 - r) * bloom
-				g += (232.0 - g) * bloom
-				b += (250.0 - b) * bloom
+				g += (238.0 - g) * bloom
+				b += (252.0 - b) * bloom
 			}
 
 			ring[i] = [3]uint8{
