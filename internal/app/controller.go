@@ -2541,27 +2541,58 @@ func (c *Controller) handleLocalVoiceCommand(keyword string) bool {
 			}
 		}()
 		return true
-	case "小雅今天天气", "小雅今天天气怎么样":
+	case "小雅今天天气", "小雅今天天气怎么样", "小雅明天天气", "小雅明天天气怎么样":
+		isTomorrow := strings.Contains(keyword, "明天")
 		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 			defer cancel()
-			wcl, err := c.getWeatherClient()
-			if err != nil {
-				log.Printf("local weather cmd client error: %v", err)
+			// Fetch weather in parallel while immediately speaking "我来查一下"
+			// so the response feels natural with zero dead air.
+			type weatherRes struct {
+				rep weather.Report
+				err error
+			}
+			resCh := make(chan weatherRes, 1)
+			go func() {
+				wcl, err := c.getWeatherClient()
+				if err != nil {
+					resCh <- weatherRes{err: err}
+					return
+				}
+				rep, err := wcl.Fetch(ctx, "")
+				resCh <- weatherRes{rep: rep, err: err}
+			}()
+
+			if c.cfgMgr.Get().TTS.Enabled {
+				_ = c.SpeakTTS(ctx, TTSOptions{Text: "我来查一下"})
+			}
+
+			r := <-resCh
+			if r.err != nil {
+				log.Printf("local weather cmd fetch error: %v", r.err)
+				if c.cfgMgr.Get().TTS.Enabled {
+					_ = c.SpeakTTS(ctx, TTSOptions{Text: "抱歉，暂时查不到天气信息。"})
+				}
 				return
 			}
-			rep, err := wcl.Fetch(ctx, "")
-			if err != nil {
-				log.Printf("local weather cmd fetch error: %v", err)
-				return
-			}
-			speech := fmt.Sprintf("%s当前%s，%d度，湿度百分之%d。",
-				rep.Location, rep.Condition, rep.TempC, rep.HumidityPct)
-			if len(rep.Days) > 0 {
-				d := rep.Days[0]
-				speech += fmt.Sprintf("今天最高%d度，最低%d度。", d.TempMaxC, d.TempMinC)
+			rep := r.rep
+			var speech string
+			if isTomorrow && len(rep.Days) > 1 {
+				d := rep.Days[1]
+				speech = fmt.Sprintf("%s明天%s，最高%d度，最低%d度。",
+					rep.Location, d.Condition, d.TempMaxC, d.TempMinC)
 				if d.PrecipProbMax > 0 {
 					speech += fmt.Sprintf("降水概率百分之%d。", d.PrecipProbMax)
+				}
+			} else {
+				speech = fmt.Sprintf("%s当前%s，%d度，湿度百分之%d。",
+					rep.Location, rep.Condition, rep.TempC, rep.HumidityPct)
+				if len(rep.Days) > 0 {
+					d := rep.Days[0]
+					speech += fmt.Sprintf("今天最高%d度，最低%d度。", d.TempMaxC, d.TempMinC)
+					if d.PrecipProbMax > 0 {
+						speech += fmt.Sprintf("降水概率百分之%d。", d.PrecipProbMax)
+					}
 				}
 			}
 			if err := c.SpeakTTS(ctx, TTSOptions{Text: speech}); err != nil {
