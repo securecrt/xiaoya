@@ -48,10 +48,10 @@
     .tab-btn { padding: 8px 18px; border-radius: 999px; font-size: 0.9rem; }
     .tab-btn.active { background: linear-gradient(135deg, #0ea5e9, #2563eb); border-color: transparent; color: #fff; }
     .tab-panel { display: none; }
-    .tab-panel.active { display: grid; grid-template-columns: repeat(auto-fit, minmax(330px, 1fr)); gap: 14px; }
+    .tab-panel.active { display: grid; grid-template-columns: repeat(auto-fit, minmax(330px, 1fr)); gap: 14px; align-items: start; }
     #panel-chat.active { grid-template-columns: 1fr; }
-    #panel-music.active { grid-template-columns: 1fr 1fr; }
-    @media (max-width: 760px) { #panel-chat.active, #panel-music.active { grid-template-columns: 1fr; } }
+    #panel-music.active, #panel-hardware.active, #panel-mcp.active { grid-template-columns: 1fr 1fr; }
+    @media (max-width: 760px) { #panel-chat.active, #panel-music.active, #panel-hardware.active, #panel-mcp.active { grid-template-columns: 1fr; } }
     .player-stage { display: flex; flex-direction: column; align-items: center; text-align: center; justify-content: center; min-height: 340px; }
     .player-cover {
       width: 184px; height: 184px; border-radius: 16px; object-fit: cover;
@@ -204,6 +204,7 @@
     <button class="tab-btn" onclick="switchTab('tasks', this); refreshTasks()">任务</button>
     <button class="tab-btn" onclick="switchTab('gemini', this)">Gemini 配置</button>
     <button class="tab-btn" onclick="switchTab('hardware', this)">硬件与唤醒</button>
+    <button class="tab-btn" onclick="switchTab('mcp', this); loadMCPStatus()">MCP &amp; TTS</button>
     <button class="tab-btn" onclick="switchTab('system', this)">系统</button>
     <span style="flex:1"></span>
     <button class="primary" style="padding:10px 22px;font-size:0.95rem;" onclick="saveConfig()">保存全部配置</button>
@@ -475,6 +476,9 @@
       <div class="kv" style="margin-top:8px;"><span>蓝牙状态</span><span id="bluetoothStatus">检测中</span></div>
     </div>
 
+  </div>
+
+  <div class="tab-panel" id="panel-mcp">
     <!-- Self-hosted OpenAI-compatible TTS -->
     <div class="card">
       <h2>自托管 TTS 朗读 (Kokoro / OpenAI 兼容)</h2>
@@ -524,7 +528,7 @@
     </div>
 
     <!-- Bidirectional MCP (Server + Client) -->
-    <div class="card full">
+    <div class="card">
       <h2>
         <span>双向 MCP 接口 (Streamable HTTP)</span>
         <button type="button" class="sm" onclick="refreshMCPClients()">刷新外部 MCP 工具</button>
@@ -536,7 +540,7 @@
       <label style="margin-top:8px;">Server Bearer Token（可选，留空局域网免鉴权）<small id="mcpTokenHint" style="color:var(--muted);"></small></label>
       <input id="mcpServerToken" type="password" placeholder="留空表示免鉴权（输入 __CLEAR__ 清除）" autocomplete="off" />
       <label style="margin-top:10px;">外部 MCP Client 列表（JSON 数组，工具自动注入语音后台 decider）</label>
-      <textarea id="mcpClientsJson" rows="5" style="font-family:monospace;font-size:0.8rem;" placeholder='[{"name":"ha","url":"http://10.0.0.20:8123/mcp","token":"","enabled":true,"timeout_sec":10,"allowed_tools":[]}]'></textarea>
+      <textarea id="mcpClientsJson" rows="7" style="font-family:monospace;font-size:0.8rem;" placeholder='[{"name":"ha","url":"http://10.0.0.20:8123/mcp","token":"","enabled":true,"timeout_sec":10,"allowed_tools":[]}]'></textarea>
       <div id="mcpClientStatusList" style="margin-top:8px;font-size:0.82rem;color:var(--muted);">暂无外部 MCP 连接</div>
     </div>
 
