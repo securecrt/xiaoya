@@ -1,0 +1,1 @@
+{"description":"Control music playback on the home Xiaoya speaker: pause, resume, stop, next track, or previous track.","exec":["/usr/local/bin/speaker-music","control"],"required":{"action":{"description":"One of: pause, resume, stop, next, prev.","type":"string"}},"timeout_ms":20000}

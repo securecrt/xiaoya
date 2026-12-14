@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+"""music.play / music.control gadget commands for the Xiaoya speaker.
+
+Usage: speaker-music play|control, parameters as JSON on stdin
+(musegadget drop-in contract). Forwards to the speaker REST API:
+play -> POST /api/music/play {query} or /api/music/play_mode {mode};
+control -> POST /api/music/control {action}.
+"""
+import json
+import os
+import sys
+import urllib.request
+
+
+def post(path: str, body: dict) -> dict:
+    url = os.environ.get("XIAOYA_URL", "http://10.0.0.111:8080").rstrip("/")
+    req = urllib.request.Request(
+        url + path,
+        data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        return json.loads(resp.read() or b"{}")
+
+
+def main() -> int:
+    mode = sys.argv[1] if len(sys.argv) > 1 else ""
+    try:
+        params = json.load(sys.stdin)
+    except Exception:
+        params = {}
+    try:
+        if mode == "play":
+            query = str(params.get("query", "")).strip()
+            listen_mode = str(params.get("mode", "")).strip()
+            if query:
+                result = post("/api/music/play", {"query": query})
+            elif listen_mode:
+                result = post("/api/music/play_mode", {"mode": listen_mode})
+            else:
+                print("query or mode is required", file=sys.stderr)
+                return 1
+        elif mode == "control":
+            action = str(params.get("action", "")).strip().lower()
+            if action not in ("pause", "resume", "stop", "next", "prev"):
+                print(f"unknown action: {action!r}", file=sys.stderr)
+                return 1
+            result = post("/api/music/control", {"action": action})
+        else:
+            print(f"unknown mode: {mode!r}", file=sys.stderr)
+            return 1
+    except Exception as exc:
+        print(f"speaker music failed: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps({"ok": True, **result}, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
