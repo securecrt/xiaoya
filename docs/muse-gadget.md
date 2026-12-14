@@ -84,6 +84,14 @@
 验收门：真实通话成功才进 Phase 1；准入失败则改走
 send_chat + TTS 形态并更新本文。
 
+### Phase 0.5：提醒播报先行（配对后即可，未开始）
+
+核心用例不需要唤醒词和声纹：配对一通，gadget 命令
+speaker_say（commands.d drop-in，exec 转发音箱
+/api/tts）就能让 Muse 到点出声播报，零音箱代码。
+先交付这个验证日常价值，语音通话桥（Phase 1）随后。
+太太的实例同理，配对后即有她自己的提醒播报。
+
 ### Phase 1：音频桥 + 音箱后端（未开始）
 
 NUC 桥服务（subclass SDK `Service`，局域网 WebSocket +
