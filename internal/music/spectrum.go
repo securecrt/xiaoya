@@ -5,16 +5,21 @@ import (
 	"math"
 )
 
-// spectrumAnalyzer computes 6 real-time frequency bands (bass -> treble) from
-// 48kHz stereo S16_LE PCM chunks using lightweight Goertzel filters + adaptive
-// peak tracking.
+// spectrumAnalyzer computes 6 real-time musical frequency bands (bass -> treble)
+// from 48kHz stereo S16_LE PCM chunks using Hann-windowed Goertzel filters and
+// a slow global loudness reference so within-song volume dynamics (quiet intro
+// vs loud chorus) and spectral pitch balance are both preserved.
 type spectrumAnalyzer struct {
-	smooth [6]float64
-	peak   [6]float64
+	smooth     [6]float64
+	globalPeak float64
 }
 
-// 6 target frequencies (Hz) analyzed at 8kHz decimated mono (6x decimation from 48kHz).
-var eqFreqs = [6]float64{90, 220, 520, 1100, 2200, 3400}
+// 6 logarithmically spaced musical bands (Hz) analyzed at 8kHz mono (6x decimation).
+// Sub-bass / Kick (80), Bass (200), Low-mid (480), Vocal-mid (1050), Presence (2100), Brilliance (3500).
+var eqFreqs = [6]float64{80, 200, 480, 1050, 2100, 3500}
+
+// Pink-noise perceptual tilt so mid/high melody and cymbals aren't drowned by bass.
+var eqTilt = [6]float64{0.78, 0.92, 1.08, 1.28, 1.60, 2.05}
 
 func (a *spectrumAnalyzer) analyzePCM48kStereo(pcm []byte) [6]float64 {
 	// 1 stereo frame = 4 bytes (L int16 + R int16). Decimate by 6 -> 8kHz mono.
@@ -34,14 +39,21 @@ func (a *spectrumAnalyzer) analyzePCM48kStereo(pcm []byte) [6]float64 {
 		return a.smooth
 	}
 
-	var out [6]float64
-	invN := 1.0 / float64(count)
+	// Apply a Hann window to prevent low-frequency leakage into melody bands.
+	denom := float64(count - 1)
+	for i := 0; i < count; i++ {
+		w := 0.5 * (1.0 - math.Cos(2.0*math.Pi*float64(i)/denom))
+		samples[i] *= w
+	}
+
+	var mags [6]float64
+	framePeak := 0.0
+	invN := 2.0 / float64(count) // *2 compensates Hann coherent gain (0.5)
 	for b, freq := range eqFreqs {
 		omega := 2.0 * math.Pi * freq / sampleRate
 		coeff := 2.0 * math.Cos(omega)
 		var s0, s1, s2 float64
 		for i := 0; i < count; i++ {
-			// Simple Hann-like windowing isn't needed for LED visuals; raw Goertzel is crisp and fast.
 			s0 = samples[i] + coeff*s1 - s2
 			s2 = s1
 			s1 = s0
@@ -50,27 +62,44 @@ func (a *spectrumAnalyzer) analyzePCM48kStereo(pcm []byte) [6]float64 {
 		if power < 0 {
 			power = 0
 		}
-		mag := math.Sqrt(power) * invN
-
-		// Adaptive per-band peak tracker so quiet and loud songs both dance vividly.
-		if a.peak[b] < 0.015 {
-			a.peak[b] = 0.015
+		mag := math.Sqrt(power) * invN * eqTilt[b]
+		mags[b] = mag
+		if mag > framePeak {
+			framePeak = mag
 		}
-		if mag > a.peak[b] {
-			a.peak[b] = mag
+	}
+
+	// Slow global loudness reference (~6-8s release): adapts to different song
+	// mastering levels while preserving real intro/verse/chorus volume dynamics.
+	const minRef = 0.035
+	if a.globalPeak < minRef {
+		a.globalPeak = minRef
+	}
+	if framePeak > a.globalPeak {
+		a.globalPeak = a.globalPeak*0.55 + framePeak*0.45
+	} else {
+		a.globalPeak = a.globalPeak*0.996 + minRef*0.004
+	}
+
+	var out [6]float64
+	for b := 0; b < 6; b++ {
+		rel := mags[b] / a.globalPeak
+		if rel < 0.08 {
+			rel = 0
 		} else {
-			a.peak[b] = a.peak[b]*0.985 + 0.015*0.015
+			rel = (rel - 0.08) / 0.92
 		}
-
-		norm := mag / a.peak[b]
-		if norm > 1 {
-			norm = 1
+		if rel > 1 {
+			rel = 1
 		}
-		// Fast attack, smooth decay.
+		// High-contrast perceptual curve: quiet passages drop cleanly while
+		// melodic peaks and chorus punch hard.
+		norm := math.Pow(rel, 1.25)
+		// Tight attack for beats/notes, crisp natural decay.
 		if norm > a.smooth[b] {
-			a.smooth[b] = a.smooth[b]*0.30 + norm*0.70
+			a.smooth[b] = a.smooth[b]*0.15 + norm*0.85
 		} else {
-			a.smooth[b] = a.smooth[b]*0.72 + norm*0.28
+			a.smooth[b] = a.smooth[b]*0.62 + norm*0.38
 		}
 		out[b] = a.smooth[b]
 	}

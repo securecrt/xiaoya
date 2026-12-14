@@ -72,8 +72,21 @@ type Controller struct {
 	cfg         config.LEDConfig
 	state       State
 	btConnected bool
-	musicBands  [6]float64
-	musicHue    float64
+	musicBands     [6]float64
+	musicDelayBuf  [8][6]float64 // 8 frames @ 20 FPS = 400ms AV sync delay (pipe + ALSA buf)
+	musicDelayIdx  int
+	musicScroll    [numRingLEDs][3]float64 // scrolling melody ribbon buffer (Scroll effect)
+	musicGravPos   float64                 // WLED Gravcentric peak star position (0..6)
+	musicGravVel   float64                 // WLED Gravcentric peak star velocity
+	musicHue       float64
+	musicRot       float64 // continuous angular position 0..12 (sub-pixel smooth)
+	musicEnergy    float64
+	musicPitch     float64
+	musicPitchAvg  float64
+	musicPrevBass  float64
+	musicBassAvg   float64
+	musicBeatAt    time.Time
+	musicBeatPower float64
 	volLevel    int
 	volUntil    time.Time
 	demoUntil   time.Time
@@ -100,6 +113,7 @@ func New(sysfsPath string, cfg config.LEDConfig) *Controller {
 		ringCache:  make(map[string]uint8),
 		cfg:        cfg,
 		state:      StateIdle,
+		volLevel:   180,
 		flashUntil: make(map[string]time.Time),
 		lastStatus: make(map[string]uint8),
 		stopCh:     make(chan struct{}),
@@ -217,6 +231,14 @@ func (c *Controller) SetMusicSpectrum(bands [6]float64) {
 	c.mu.Unlock()
 }
 
+// SetVolumeLevel records the current hardware speaker volume (0..255) without
+// triggering the volume bar overlay (used to scale music ring brightness).
+func (c *Controller) SetVolumeLevel(vol int) {
+	c.mu.Lock()
+	c.volLevel = clampInt(vol, 0, 255)
+	c.mu.Unlock()
+}
+
 // ShowVolumeOverlay displays a 12-LED volume bar for 1.5 seconds.
 func (c *Controller) ShowVolumeOverlay(vol int) {
 	c.mu.Lock()
@@ -309,13 +331,154 @@ func (c *Controller) renderFrame(now time.Time, elapsed float64) {
 	st := c.state
 	btConnected := c.btConnected
 	bands := c.musicBands
+	var delayedBands [6]float64
 	if st == StateMusic {
-		// Advance melody-reactive hue smoothly: slow base drift plus an extra
-		// push proportional to mid/treble melodic energy.
-		melody := (bands[2] + bands[3] + bands[4]) / 3.0
-		c.musicHue = math.Mod(c.musicHue+1.1+melody*4.2, 360.0)
+		// Delay spectrum by 400ms (8 frames @ 20 FPS) so LEDs align with the
+		// acoustic output leaving the speaker after the Linux pipe + ALSA buffer.
+		delayedBands = c.musicDelayBuf[c.musicDelayIdx]
+		c.musicDelayBuf[c.musicDelayIdx] = bands
+		c.musicDelayIdx = (c.musicDelayIdx + 1) % len(c.musicDelayBuf)
+
+		// 1. Real loudness envelope: real music concentrates energy in 1-2
+		//    narrow Goertzel bands at a time (not all 6 simultaneously), so
+		//    combine peak band + RMS across bands instead of dividing by 6.
+		var sumSq, maxBand float64
+		for b := 0; b < 6; b++ {
+			v := delayedBands[b]
+			sumSq += v * v
+			if v > maxBand {
+				maxBand = v
+			}
+		}
+		rmsBand := math.Sqrt(sumSq / 2.2)
+		if rmsBand > 1 {
+			rmsBand = 1
+		}
+		rawEnergy := maxBand*0.55 + rmsBand*0.45
+		if rawEnergy > 1 {
+			rawEnergy = 1
+		}
+		if rawEnergy > c.musicEnergy {
+			c.musicEnergy = c.musicEnergy*0.25 + rawEnergy*0.75
+		} else {
+			c.musicEnergy = c.musicEnergy*0.70 + rawEnergy*0.30
+		}
+
+		// 2. Dominant melody pitch (0..1) using squared weights so the loudest
+		//    melodic register dominates instead of averaging to 0.5.
+		var wSum, idxSum float64
+		for b := 0; b < 6; b++ {
+			w := delayedBands[b] * delayedBands[b]
+			wSum += w
+			idxSum += w * float64(b)
+		}
+		if wSum > 0.015 {
+			p := (idxSum / wSum) / 5.0
+			c.musicPitch = c.musicPitch*0.55 + p*0.45
+			if c.musicPitchAvg == 0 {
+				c.musicPitchAvg = p
+			} else {
+				c.musicPitchAvg = c.musicPitchAvg*0.97 + p*0.03
+			}
+		}
+
+		// Map relative pitch movement directly to color temperature (ZERO fake
+		// time drift): low notes -> warm amber/orange (20 deg), mid vocals ->
+		// emerald/cyan (170 deg), high notes -> electric blue/violet (265 deg).
+		relPitch := 0.5 + (c.musicPitch-c.musicPitchAvg)*2.4
+		if relPitch < 0 {
+			relPitch = 0
+		} else if relPitch > 1 {
+			relPitch = 1
+		}
+		targetHue := 18.0 + relPitch*252.0 // 18 (warm red-orange) -> 144 (green) -> 200 (cyan) -> 270 (violet)
+		c.musicHue = c.musicHue*0.65 + targetHue*0.35
+
+		// 3. Tight bass-flux onset detector for crisp kick-drum pulses.
+		bass := delayedBands[0]*0.70 + delayedBands[1]*0.30
+		flux := bass - c.musicPrevBass
+		c.musicPrevBass = bass
+		c.musicBassAvg = c.musicBassAvg*0.90 + bass*0.10
+		beatKick := 0.0
+		if flux > 0.08 && bass > c.musicBassAvg*1.22 && bass > 0.20 && now.Sub(c.musicBeatAt) > 200*time.Millisecond {
+			c.musicBeatAt = now
+			pwr := flux * 4.0
+			if pwr > 1.0 {
+				pwr = 1.0
+			}
+			if pwr < 0.50 {
+				pwr = 0.50
+			}
+			c.musicBeatPower = pwr
+			beatKick = 0.22 * pwr
+		}
+		// Advance ring rotation smoothly: velocity follows loudness + beat impulse
+		// (~0.08 LED/frame in quiet parts -> ~0.32 LED/frame in energetic chorus).
+		c.musicRot = math.Mod(c.musicRot+0.06+c.musicEnergy*0.24+beatKick, float64(numRingLEDs))
+		// Advance Scroll ribbon buffer: shift clockwise with smooth trail decay
+		// and inject current Bass(R) / Melody-Mid(G) / Treble(B) energy at LED 0.
+		for i := numRingLEDs - 1; i > 0; i-- {
+			c.musicScroll[i][0] = c.musicScroll[i-1][0] * 0.80
+			c.musicScroll[i][1] = c.musicScroll[i-1][1] * 0.80
+			c.musicScroll[i][2] = c.musicScroll[i-1][2] * 0.80
+		}
+		bassE := math.Max(delayedBands[0], delayedBands[1]*0.90)
+		midE := math.Max(delayedBands[2], delayedBands[3])
+		highE := math.Max(delayedBands[4], delayedBands[5])
+		// Punchy contrast: accentuate the strongest register so colors stay vivid
+		// instead of muddying to grey-white.
+		headR := math.Pow(bassE, 1.35) * 255.0
+		headG := math.Pow(midE, 1.35) * 255.0
+		headB := math.Pow(highE, 1.30) * 255.0
+		if beatKick > 0 {
+			// Crisp white-gold spark on strong kick-drum hits.
+			spark := c.musicBeatPower * 120.0
+			headR += spark
+			headG += spark * 0.75
+			headB += spark * 0.45
+		}
+		c.musicScroll[0] = [3]float64{headR, headG, headB}
+
+		// WLED Gravcentric physics: loudness + beats launch the symmetric peak
+		// star upward (0..6); gravity pulls it smoothly back down with bounce.
+		targetPeak := 6.0 * math.Pow(c.musicEnergy, 0.95)
+		if beatKick > 0 {
+			targetPeak = math.Min(6.0, targetPeak+1.8*c.musicBeatPower)
+		}
+		if targetPeak > c.musicGravPos {
+			// Launch upward smoothly with momentum.
+			push := (targetPeak - c.musicGravPos) * 0.55
+			if push > c.musicGravVel {
+				c.musicGravVel = push
+			}
+		} else {
+			// Gravity pulls the peak star down.
+			c.musicGravVel -= 0.095
+		}
+		c.musicGravPos += c.musicGravVel
+		if c.musicGravPos > 6.0 {
+			c.musicGravPos = 6.0
+			c.musicGravVel *= -0.20 // crisp top collision recoil
+		} else if c.musicGravPos < 0 {
+			c.musicGravPos = 0
+			c.musicGravVel = 0
+		}
+	} else {
+		c.musicDelayBuf = [8][6]float64{}
+		c.musicScroll = [numRingLEDs][3]float64{}
+		c.musicGravPos = 0
+		c.musicGravVel = 0
+		c.musicDelayIdx = 0
+		c.musicEnergy = 0
 	}
+	bands = delayedBands
+	musicScroll := c.musicScroll
+	musicGravPos := c.musicGravPos
 	musicHue := c.musicHue
+	musicRot := c.musicRot
+	musicEnergy := c.musicEnergy
+	beatAge := now.Sub(c.musicBeatAt).Seconds()
+	beatPower := c.musicBeatPower
 	volLvl := c.volLevel
 	showVol := now.Before(c.volUntil)
 	showDemo := now.Before(c.demoUntil)
@@ -425,31 +588,178 @@ func (c *Controller) renderFrame(now time.Time, elapsed float64) {
 			ring[i] = [3]uint8{r, g, b}
 		}
 	case st == StateMusic:
-		// Symmetrical 6-band dynamic neon equalizer across the 12-LED ring:
-		// LEDs 0..5 (left arc) and 11..6 (right arc) mirror bass -> treble,
-		// with melody-driven hue rotation and punchy peak highlights.
-		for b := 0; b < 6; b++ {
-			lvl := bands[b]
-			if lvl < 0 {
-				lvl = 0
-			} else if lvl > 1 {
-				lvl = 1
-			}
-			// Vivid gradient across bands (bass -> mid -> treble) that shifts
-			// continuously with the melody.
-			hue := math.Mod(musicHue+float64(b)*36.0, 360.0)
-			val := 0.10 + 0.90*math.Pow(lvl, 1.1)
-			sat := 1.0
-			if lvl > 0.80 {
-				// Crisp white-hot sparkle on strong beats.
-				sat = 1.0 - (lvl-0.80)*1.6
-				if sat < 0.55 {
-					sat = 0.55
+		// Rotating liquid-light acoustic ring (400ms AV-synced):
+		//   - Volume (musicEnergy) -> rotating arc half-span (tight comet in quiet
+		//     passages -> full 12-LED radiant ring in loud chorus).
+		//   - Melody (musicHue)    -> pitch-driven color temperature with gentle
+		//     gradient from arc center to trailing edges.
+		//   - Rotation (musicRot)  -> sub-pixel smooth orbital motion whose speed
+		//     breathes with loudness and kicks slightly on every drum beat.
+		//   - Beat (kick onset)    -> crisp 180ms luminous highlight at arc center.
+		// Perceptual gamma-2.0 brightness curve tied to hardware speaker volume
+		// (0.14 cozy glow at min volume -> 1.00 full 255 peak at max volume).
+		normVol := float64(volLvl) / 255.0
+		volScale := 0.14 + 0.86*(normVol*normVol)
+		// In music mode (outside night mode), allow full 255 dynamic range at
+		// high volume so chorus/beats genuinely reach peak LED brightness.
+		if !inNight && global > 0 {
+			global = 255
+		}
+		effect := strings.ToLower(strings.TrimSpace(cfg.MusicEffect))
+		if effect == "" {
+			effect = "scroll"
+		}
+
+		switch effect {
+		case "scroll":
+			// LedFx/scottlawsonbc-inspired scrolling melody ribbon:
+			// Bass(R) / Melody-Mid(G) / Treble(B) flow continuously clockwise
+			// around the 12-LED ring with smooth trailing decay and beat sparks.
+			for i := 0; i < numRingLEDs; i++ {
+				ring[i] = [3]uint8{
+					uint8(clampInt(int(math.Round(musicScroll[i][0]*volScale)), 0, 255)),
+					uint8(clampInt(int(math.Round(musicScroll[i][1]*volScale)), 0, 255)),
+					uint8(clampInt(int(math.Round(musicScroll[i][2]*volScale)), 0, 255)),
 				}
 			}
-			r, g, bl := hsvToRGB(hue, sat, val)
-			ring[b] = [3]uint8{r, g, bl}
-			ring[numRingLEDs-1-b] = [3]uint8{r, g, bl}
+
+		case "energy":
+			// LedFx Energy-inspired 3-band additive RGB aurora:
+			// Bass (red), Melody-Mid (green/cyan), Treble (blue/violet) each
+			// independently expand from the rotating origin and blend live.
+			bassE := math.Max(bands[0], bands[1]*0.9)
+			midE := math.Max(bands[2], bands[3])
+			highE := math.Max(bands[4], bands[5])
+			spanR := 6.0 * math.Pow(bassE, 1.15)
+			spanG := 6.0 * math.Pow(midE, 1.15)
+			spanB := 6.0 * math.Pow(highE, 1.10)
+			beatFlash := 0.0
+			if beatAge >= 0 && beatAge < 0.16 && beatPower > 0 {
+				beatFlash = (1.0 - beatAge/0.16) * beatPower
+			}
+			for i := 0; i < numRingLEDs; i++ {
+				d := math.Abs(float64(i) - musicRot)
+				if d > float64(numRingLEDs)/2.0 {
+					d = float64(numRingLEDs) - d
+				}
+				cov := func(span float64) float64 {
+					e := span - d
+					if e <= 0 {
+						return 0
+					}
+					if e > 1 {
+						return 1
+					}
+					return e
+				}
+				r := cov(spanR) * (0.45 + 0.55*bassE) * 255.0
+				g := cov(spanG) * (0.45 + 0.55*midE) * 255.0
+				b := cov(spanB) * (0.45 + 0.55*highE) * 255.0
+				if beatFlash > 0 && d < 2.0 {
+					boost := beatFlash * (1.0 - d/2.0) * 140.0
+					r += boost
+					g += boost * 0.85
+					b += boost * 0.85
+				}
+				ring[i] = [3]uint8{
+					uint8(clampInt(int(math.Round(r*volScale)), 0, 255)),
+					uint8(clampInt(int(math.Round(g*volScale)), 0, 255)),
+					uint8(clampInt(int(math.Round(b*volScale)), 0, 255)),
+				}
+			}
+
+		case "grav":
+			// WLED SoundReactive Gravcentric-inspired gravity-bounce visualizer:
+			// Loudness & kick beats launch two symmetric white-hot peak stars
+			// around the ring; gravity pulls them back down with a vivid
+			// melody-colored gradient body underneath and top-collision flash.
+			beatFlash := 0.0
+			if beatAge >= 0 && beatAge < 0.16 && beatPower > 0 {
+				beatFlash = (1.0 - beatAge/0.16) * beatPower
+			}
+			// Gentle slow base drift so the launch/collision axis orbits slowly.
+			basePos := math.Mod(musicRot*0.35, float64(numRingLEDs))
+			for i := 0; i < numRingLEDs; i++ {
+				d := math.Abs(float64(i) - basePos)
+				if d > float64(numRingLEDs)/2.0 {
+					d = float64(numRingLEDs) - d
+				}
+				var r, g, bl float64
+				// Body gradient underneath the bouncing gravity star.
+				if d < musicGravPos {
+					frac := d / math.Max(musicGravPos, 0.5)
+					bodyHue := math.Mod(musicHue+frac*95.0, 360.0)
+					bodyVal := (0.35 + 0.65*musicEnergy) * (0.45 + 0.55*frac)
+					if beatFlash > 0 && d < 1.5 {
+						bodyVal = math.Min(1.0, bodyVal+beatFlash*0.45)
+					}
+					br, bg, bb := hsvToRGB(bodyHue, 0.95, bodyVal)
+					r, g, bl = float64(br), float64(bg), float64(bb)
+				}
+				// Bright gravity-bouncing peak star with soft halo.
+				starDist := math.Abs(d - musicGravPos)
+				if starDist < 1.25 && musicGravPos > 0.25 {
+					glow := math.Pow(1.0-starDist/1.25, 1.6)
+					sat := 0.18 // crisp white-hot star core
+					if starDist > 0.55 {
+						sat = 0.65
+					}
+					sr, sg, sb := hsvToRGB(math.Mod(musicHue+120.0, 360.0), sat, glow)
+					r += float64(sr)
+					g += float64(sg)
+					bl += float64(sb)
+				}
+				ring[i] = [3]uint8{
+					uint8(clampInt(int(math.Round(r*volScale)), 0, 255)),
+					uint8(clampInt(int(math.Round(g*volScale)), 0, 255)),
+					uint8(clampInt(int(math.Round(bl*volScale)), 0, 255)),
+				}
+			}
+
+		default: // "arc"
+			halfSpan := 0.8 + 5.2*math.Pow(musicEnergy, 1.05) // 0.8 .. 6.0 LEDs each side
+			beatFlash := 0.0
+			if beatAge >= 0 && beatAge < 0.18 && beatPower > 0 {
+				beatFlash = (1.0 - beatAge/0.18) * beatPower
+			}
+
+			for i := 0; i < numRingLEDs; i++ {
+				d := math.Abs(float64(i) - musicRot)
+				if d > float64(numRingLEDs)/2.0 {
+					d = float64(numRingLEDs) - d
+				}
+				if d >= halfSpan {
+					continue
+				}
+				edge := halfSpan - d
+				if edge > 1.0 {
+					edge = 1.0
+				}
+				bIdx := int(d)
+				if bIdx > 5 {
+					bIdx = 5
+				}
+				bandLvl := bands[bIdx]
+				if bandLvl < 0 {
+					bandLvl = 0
+				} else if bandLvl > 1 {
+					bandLvl = 1
+				}
+				profile := 1.0 - 0.30*(d/halfSpan)
+				val := edge * profile * (0.45 + 0.55*(0.55*musicEnergy+0.45*bandLvl))
+				if val > 1.0 {
+					val = 1.0
+				}
+				hue := math.Mod(musicHue+d*16.0, 360.0)
+				sat := 1.0
+				if beatFlash > 0 && d < 2.2 {
+					boost := beatFlash * (1.0 - d/2.2)
+					sat = math.Max(0.22, sat-boost*0.75)
+					val = math.Min(1.0, val+boost*0.55)
+				}
+				r, g, bl := hsvToRGB(hue, sat, val*volScale)
+				ring[i] = [3]uint8{r, g, bl}
+			}
 		}
 	case st == StateClosing:
 		// Dim white: farewell finished, session is winding down before

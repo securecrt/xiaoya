@@ -119,6 +119,7 @@ type LEDConfig struct {
 	NightStart       string `json:"night_start"`
 	NightEnd         string `json:"night_end"`
 	NightBrightness  int    `json:"night_brightness"`
+	MusicEffect      string `json:"music_effect,omitempty"` // "scroll" | "energy" | "arc"
 }
 
 // WakeWordConfig controls whether wake-daemon keyword hits

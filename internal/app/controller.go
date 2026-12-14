@@ -375,6 +375,7 @@ func NewController(cfgMgr *config.Manager, hardwareEnabled bool) *Controller {
 		stopCh:         make(chan struct{}),
 		doneCh:         make(chan struct{}),
 	}
+	c.ledCtrl.SetVolumeLevel((volumeRawToPct(vol)*255 + 50) / 100)
 
 	c.playback.OnTaggedWrite = c.onPlaybackTaggedWrite
 
